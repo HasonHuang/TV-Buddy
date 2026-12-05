@@ -476,6 +476,8 @@ export function GroupsPage() {
   const [healthEnabled, setHealthEnabled] = useState(true);
   /** 质量结果，键为 `gid/cid`。读取失败时保持空，不影响分组页。 */
   const [quality, setQuality] = useState<Record<string, QualityResult>>({});
+  /** 最近一次质量任务 ID，用于标记「上次结果」。 */
+  const [qualityLastRunId, setQualityLastRunId] = useState('');
   /** 正在发起单频道质量校验的 `gid/cid`。 */
   const [checkingQuality, setCheckingQuality] = useState('');
   const [qualityConfirm, setQualityConfirm] = useState<{
@@ -580,6 +582,7 @@ export function GroupsPage() {
       fetchQualityResults({ limit: 500 })
         .then((body) => {
           if (!active) return;
+          setQualityLastRunId(body.last_run_id ?? '');
           setQuality(
             Object.fromEntries(
               (body.items ?? []).map((item) => [`${item.gid}/${item.cid}`, item]),
@@ -587,7 +590,10 @@ export function GroupsPage() {
           );
         })
         .catch(() => {
-          if (active) setQuality({});
+          if (active) {
+            setQuality({});
+            setQualityLastRunId('');
+          }
         });
     };
     loadQuality();
@@ -1727,6 +1733,7 @@ export function GroupsPage() {
                       <PrefetchBadge raw={channel.prefetch} />
                       <QualityBadges
                         result={qualityResult}
+                        latestRunId={qualityLastRunId}
                         onClick={
                           multi
                             ? undefined

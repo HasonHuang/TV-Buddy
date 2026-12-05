@@ -1117,7 +1117,7 @@ impl Default for QualityCfg {
             max_remove_ratio: 0.5,
             min_remove_count: 10,
             result_retention_days: 7,
-            gate_time_budget_secs: 300,
+            gate_time_budget_secs: 0,
             timeout_secs: 10,
             concurrency: 2,
             speed_timeout_secs: 10,
@@ -1131,7 +1131,7 @@ impl Default for QualityCfg {
             sample_secs: 2.0,
             sample_segments: 2,
             max_playlist_kb: 2048,
-            budget_mb_per_run: 64,
+            budget_mb_per_run: 0,
             max_channels_per_run: 0,
             stale_keep_secs: 0,
             probe_passthrough: false,
@@ -2566,7 +2566,8 @@ mod tests {
         assert_eq!(quality.max_remove_ratio, 0.5);
         assert_eq!(quality.min_remove_count, 10);
         assert_eq!(quality.result_retention_days, 7);
-        assert_eq!(quality.gate_time_budget_secs, 300);
+        assert_eq!(quality.gate_time_budget_secs, 0, "默认不限制单轮时限");
+        assert_eq!(quality.budget_mb_per_run, 0, "默认不限制单轮流量");
     }
 
     #[test]

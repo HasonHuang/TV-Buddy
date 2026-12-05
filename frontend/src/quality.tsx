@@ -79,13 +79,22 @@ function checkedText(epoch: number): string {
  */
 export function QualityBadges({
   result,
+  latestRunId,
   onClick,
 }: {
   result?: QualityResult;
+  /** 最近一次校验任务 ID。结果来自更早任务时显示「上次结果」。 */
+  latestRunId?: string;
   onClick?: () => void;
 }) {
   if (!result) return null;
   const hidden = result.hidden === true || result.action === 'hidden';
+  const staleRun =
+    result.run_id !== undefined &&
+    result.run_id !== '' &&
+    latestRunId !== undefined &&
+    latestRunId !== '' &&
+    result.run_id !== latestRunId;
   const label = hidden ? '已隐藏' : REASON_LABEL[result.reason] ?? result.reason;
   const tone = hidden ? 'danger' : resultTone(result.reason);
   const resolution = result.resolution.split('x')[1] ?? '';
@@ -94,6 +103,7 @@ export function QualityBadges({
     `最近校验：${checkedText(result.checked_at)}`,
     `原因：${REASON_LABEL[result.reason] ?? result.reason}`,
     hidden ? '当前规则下会从订阅清单隐藏' : '',
+    staleRun ? '结果来自上一轮校验，本轮未覆盖该频道' : '',
     result.stale ? '结果已超过两个周期未更新' : '',
   ]
     .filter((line) => line !== '')
@@ -110,6 +120,7 @@ export function QualityBadges({
           {ACTION_LABEL[result.action] ?? result.action}
         </Badge>
       ) : null}
+      {staleRun ? <Badge tone="muted">上次结果</Badge> : null}
       <HoverTip text={tip}>
         <Badge tone={tone}>{label}</Badge>
       </HoverTip>

@@ -64,6 +64,9 @@ pub struct RunSummary {
     pub skipped: usize,
     pub hidden: usize,
     pub paused_by_guard: bool,
+    pub truncated: bool,
+    pub remaining: usize,
+    pub truncate_reason: String,
 }
 
 /// 判定结果。
@@ -82,6 +85,14 @@ pub struct EngineDecision {
     pub paused: bool,
 }
 
+/// 本轮选中的目标与截断前的到期总数。
+#[derive(Debug, Clone)]
+pub struct DueTargets {
+    pub items: Vec<Candidate>,
+    /// 通过全部过滤、尚未按单轮上限截断的目标数。
+    pub total: usize,
+}
+
 /// 选出到期目标。
 // 处理器签名由路由参数决定。
 #[allow(clippy::too_many_arguments)]
@@ -94,7 +105,7 @@ pub fn due_targets(
     measure_only: bool,
     include_not_due: bool,
     probe: &ProbeSignature,
-) -> Result<Vec<Candidate>> {
+) -> Result<DueTargets> {
     let mut items = Vec::new();
     let mut order = 0usize;
     for group in &config.groups {
@@ -149,9 +160,14 @@ pub fn due_targets(
             if !include_not_due && !next_due && !stale_hash {
                 continue;
             }
+            let retry = !measure_only
+                && previous.as_ref().is_some_and(|result| {
+                    matches!(result.action.as_str(), "held" | "removal_paused")
+                });
             items.push((
                 next_check_at,
                 order,
+                retry,
                 Candidate {
                     key,
                     scope: if manual {
@@ -186,15 +202,24 @@ pub fn due_targets(
             order += 1;
         }
     }
-    items.sort_by_key(|(next, order, _)| (*next, *order));
-    let mut targets: Vec<Candidate> = items
+    // 手动全量校验先重测上次暂停的频道，避免它们再次被预算截断留在队尾。
+    // 按 next_check_at 轮转：刚测过的暂停频道让位给更久未测的频道。
+    items.sort_by_key(|(next, order, retry, _)| {
+        if include_not_due && *retry {
+            (0u8, *next, *order)
+        } else {
+            (1u8, *next, *order)
+        }
+    });
+    let mut items: Vec<Candidate> = items
         .into_iter()
-        .map(|(_, _, candidate)| candidate)
+        .map(|(_, _, _, candidate)| candidate)
         .collect();
+    let total = items.len();
     if limit > 0 {
-        targets.truncate(limit);
+        items.truncate(limit);
     }
-    Ok(targets)
+    Ok(DueTargets { items, total })
 }
 
 /// 移出提交前复核。
@@ -363,7 +388,7 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
     };
-    let targets = due_targets(
+    let due = due_targets(
         &config,
         &state.quality_store,
         &spec.scope,
@@ -373,9 +398,11 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         spec.trigger == RunTrigger::Manual,
         &probe,
     )?;
+    let due_total = due.total;
+    let targets = due.items;
     state.quality.update_run(|run| {
         run.phase = "probing".into();
-        run.total = targets.len();
+        run.total = due_total;
         run.measure_only = measure_only;
         run.trigger = spec.trigger.as_str().into();
     });
@@ -393,11 +420,18 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
     let memo = std::sync::Mutex::new(RunMemo::default());
     let mut outcomes = Vec::new();
     let mut bytes = 0u64;
+    let mut stop_reason: Option<&'static str> = None;
     for chunk in targets.chunks(concurrency) {
-        if state.quality.is_cancelled()
-            || budget_reached(bytes, budget_bytes)
-            || time_budget_reached(started, time_budget)
-        {
+        if state.quality.is_cancelled() {
+            stop_reason = Some("cancelled");
+            break;
+        }
+        if budget_reached(bytes, budget_bytes) {
+            stop_reason = Some("budget");
+            break;
+        }
+        if time_budget_reached(started, time_budget) {
+            stop_reason = Some("time");
             break;
         }
         let memo_ref = &memo;
@@ -420,6 +454,17 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
             run.bytes = bytes;
         });
     }
+
+    // 预算、时限、取消或单轮频道上限导致未测完时，未测频道保持原结果。
+    let remaining = due_total.saturating_sub(outcomes.len());
+    let truncated = remaining > 0;
+    let truncate_reason = stop_reason.map(str::to_string).unwrap_or_else(|| {
+        if due_total > targets.len() {
+            "limit".into()
+        } else {
+            String::new()
+        }
+    });
 
     let decision = decide(&outcomes, measure_only, &guard, &probe);
     let EngineDecision {
@@ -447,6 +492,9 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         skipped,
         hidden,
         paused_by_guard: paused,
+        truncated,
+        remaining,
+        truncate_reason: truncate_reason.clone(),
     };
     let mut meta = vec![
         ("last_run_at".to_string(), now.to_string()),
@@ -462,6 +510,9 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
                 "hidden": hidden,
                 "kept": kept,
                 "paused": paused,
+                "truncated": truncated,
+                "remaining": remaining,
+                "truncate_reason": truncate_reason,
             })
             .to_string(),
         ),
@@ -520,8 +571,10 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
     state.quality.update_run(|run| {
         run.phase = if paused {
             "paused_by_guard".into()
-        } else if run.cancelled {
+        } else if stop_reason == Some("cancelled") || (run.cancelled && !truncated) {
             "cancelled".into()
+        } else if truncated {
+            "truncated".into()
         } else {
             "done".into()
         };
@@ -531,6 +584,9 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         run.skipped = skipped;
         run.hidden = hidden;
         run.paused_by_guard = paused;
+        run.truncated = truncated;
+        run.remaining = remaining;
+        run.truncate_reason = truncate_reason;
         run.measure_only = measure_only;
         run.tested = tested;
         run.bytes = bytes;
@@ -995,7 +1051,8 @@ mod tests {
             false,
             &ProbeSignature::from_config(&config, false),
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert_eq!(due.len(), 1);
         assert_eq!(
             due[0].proxy.as_ref().map(|proxy| proxy.addr.as_str()),
@@ -1028,7 +1085,8 @@ mod tests {
             false,
             &ProbeSignature::from_config(&config, false),
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert!(due.is_empty(), "源门控关闭后不得周期移出");
         assert_eq!(
             guard_base_channels(&config, &RunScope::All),
@@ -1317,7 +1375,8 @@ mod tests {
             false,
             &ProbeSignature::from_config(&config, false),
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert!(due.is_empty(), "暂停的新地址尚不应按旧地址重测");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1354,10 +1413,12 @@ mod tests {
             false,
             &probe,
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert!(due.is_empty(), "未到期不进入周期校验");
         let forced = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标");
+            .expect("手动目标")
+            .items;
         assert_eq!(forced.len(), 1, "手动校验忽略下次检查时间");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1393,7 +1454,8 @@ mod tests {
             false,
             &probe,
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert_eq!(due.len(), 1, "哈希不一致必须到期");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1430,7 +1492,8 @@ mod tests {
             false,
             &probe,
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert!(due.is_empty(), "哈希一致且未到期时跳过");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1457,8 +1520,188 @@ mod tests {
         let config = config_with_sync_channel();
         let probe = ProbeSignature::from_config(&config, false);
         let due = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标");
+            .expect("手动目标")
+            .items;
         assert_eq!(due.len(), 1, "手动运行忽略到期与哈希");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_run_retests_paused_channels_first() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let mut config = config_with_sync_channel();
+        config.groups[0].channels.push(Channel {
+            id: "c2".into(),
+            url: "http://up/other.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "c2".into(),
+            ..Channel::default()
+        });
+        let probe = ProbeSignature::from_config(&config, false);
+        let group = &config.groups[0];
+        let rules_paused = effective_rules(&config, group, &group.channels[0]);
+        let rules_ok = effective_rules(&config, group, &group.channels[1]);
+        store
+            .upsert(&QualityResult {
+                key: "sync:s1:c2".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "c2".into(),
+                gid: "g".into(),
+                cid: "c2".into(),
+                url_hash: url_hash_hex("http://up/other.m3u8"),
+                action: "admitted".into(),
+                next_check_at: 0,
+                rule_hash: rule_hash(&rules_ok, &probe),
+                ..QualityResult::default()
+            })
+            .expect("写结果");
+        store
+            .upsert(&QualityResult {
+                key: "sync:s1:c".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "c".into(),
+                gid: "g".into(),
+                cid: "c".into(),
+                url_hash: url_hash_hex("http://up/live.m3u8"),
+                action: "removal_paused".into(),
+                next_check_at: 9_999_999_999,
+                rule_hash: rule_hash(&rules_paused, &probe),
+                ..QualityResult::default()
+            })
+            .expect("写结果");
+        let due = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
+            .expect("手动目标")
+            .items;
+        assert_eq!(due.len(), 2, "手动全量包含全部频道");
+        assert_eq!(due[0].key, "sync:s1:c", "上次暂停移出的频道先重测");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn add_sync_channel(config: &mut Config, id: &str, url: &str) {
+        config.groups[0].channels.push(Channel {
+            id: id.into(),
+            url: url.into(),
+            source_id: "s1".into(),
+            source_key: id.into(),
+            ..Channel::default()
+        });
+    }
+
+    #[test]
+    fn manual_run_rotates_paused_channels_by_next_check() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let mut config = config_with_sync_channel();
+        add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
+        let probe = ProbeSignature::from_config(&config, false);
+        let group = &config.groups[0];
+        let rules = effective_rules(&config, group, &group.channels[0]);
+        for (cid, next) in [("c", 50i64), ("c2", 100i64)] {
+            store
+                .upsert(&QualityResult {
+                    key: format!("sync:s1:{cid}"),
+                    scope: "sync".into(),
+                    source_id: "s1".into(),
+                    source_key: cid.into(),
+                    gid: "g".into(),
+                    cid: cid.into(),
+                    url_hash: url_hash_hex(if cid == "c" {
+                        "http://up/live.m3u8"
+                    } else {
+                        "http://up/other.m3u8"
+                    }),
+                    action: "removal_paused".into(),
+                    next_check_at: next,
+                    checked_at: 1,
+                    rule_hash: rule_hash(&rules, &probe),
+                    ..QualityResult::default()
+                })
+                .expect("写结果");
+        }
+        let first = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
+            .expect("手动目标")
+            .items;
+        assert_eq!(first[0].key, "sync:s1:c", "更久未测的暂停频道先测");
+
+        // 模拟 c 刚被重测，next_check_at 推到更晚。
+        store
+            .upsert(&QualityResult {
+                key: "sync:s1:c".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "c".into(),
+                gid: "g".into(),
+                cid: "c".into(),
+                url_hash: url_hash_hex("http://up/live.m3u8"),
+                action: "removal_paused".into(),
+                next_check_at: 200,
+                checked_at: 2,
+                rule_hash: rule_hash(&rules, &probe),
+                ..QualityResult::default()
+            })
+            .expect("写结果");
+        let second = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
+            .expect("手动目标")
+            .items;
+        assert_eq!(second[0].key, "sync:s1:c2", "刚测过的暂停频道让位");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn due_targets_reports_total_before_limit() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let mut config = config_with_sync_channel();
+        add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
+        add_sync_channel(&mut config, "c3", "http://up/third.m3u8");
+        let probe = ProbeSignature::from_config(&config, false);
+        let due = due_targets(&config, &store, &RunScope::All, 100, 1, false, true, &probe)
+            .expect("手动目标");
+        assert_eq!(due.total, 3, "上限截断前统计全部到期频道");
+        assert_eq!(due.items.len(), 1, "单轮上限只返回 1 个");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn measure_only_does_not_prioritize_paused_channels() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let mut config = config_with_sync_channel();
+        add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
+        let probe = ProbeSignature::from_config(&config, false);
+        let group = &config.groups[0];
+        let rules = effective_rules(&config, group, &group.channels[0]);
+        for (cid, action, url) in [
+            ("c", "admitted", "http://up/live.m3u8"),
+            ("c2", "removal_paused", "http://up/other.m3u8"),
+        ] {
+            store
+                .upsert(&QualityResult {
+                    key: format!("sync:s1:{cid}"),
+                    scope: "sync".into(),
+                    source_id: "s1".into(),
+                    source_key: cid.into(),
+                    gid: "g".into(),
+                    cid: cid.into(),
+                    url_hash: url_hash_hex(url),
+                    action: action.into(),
+                    next_check_at: 0,
+                    checked_at: 1,
+                    rule_hash: rule_hash(&rules, &probe),
+                    ..QualityResult::default()
+                })
+                .expect("写结果");
+        }
+        let due = due_targets(&config, &store, &RunScope::All, 100, 0, true, true, &probe)
+            .expect("仅测量目标")
+            .items;
+        assert_eq!(
+            due[0].key, "sync:s1:c",
+            "仅测量不写结果，不启用暂停优先排序"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1493,7 +1736,8 @@ mod tests {
             false,
             &probe,
         )
-        .expect("到期目标");
+        .expect("到期目标")
+        .items;
         assert_eq!(due.len(), 1, "空哈希必须到期一次");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1521,7 +1765,8 @@ mod tests {
             false,
             &probe,
         )
-        .expect("第一轮");
+        .expect("第一轮")
+        .items;
         assert_eq!(first.len(), 1, "单轮上限截断");
         let rules = effective_rules(&config, &config.groups[0], &config.groups[0].channels[0]);
         store
@@ -1549,7 +1794,8 @@ mod tests {
             false,
             &probe,
         )
-        .expect("第二轮");
+        .expect("第二轮")
+        .items;
         assert_eq!(second.len(), 1, "剩余频道下一轮仍到期");
         assert_eq!(second[0].cid, "c2");
         let _ = std::fs::remove_dir_all(dir);

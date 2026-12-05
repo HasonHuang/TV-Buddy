@@ -91,6 +91,10 @@ type Status = {
   syncing: boolean;
   queued: boolean;
   next_sync: number;
+  /** 门控阶段与进度。 */
+  gate_phase: string;
+  gate_tested: number;
+  gate_remaining: number;
 };
 
 type GroupCount = { name: string; count: number };
@@ -408,11 +412,20 @@ function statusView(status?: Status, warnRatio = 0.2): StatusView | null {
   if (!status) return null;
   const sync = status.mode === 'sync';
   if (status.syncing) {
+    const gating = status.gate_phase === 'gating';
+    const tested = status.gate_tested ?? 0;
     return {
       tone: 'info',
       label: '同步中',
-      hint: '正在抓取上游并写入本地频道。',
-      note: '正在抓取上游',
+      hint: gating
+        ? '正在执行质量门控探测。停用源可中止本轮。'
+        : '正在抓取上游并写入本地频道。',
+      note:
+        gating && tested > 0
+          ? `已探测 ${tested} 个频道`
+          : gating
+            ? '质量门控探测中'
+            : '正在抓取上游',
     };
   }
   if (status.queued) {

@@ -271,7 +271,8 @@ fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> 
                delay_ms=excluded.delay_ms, speed_kib=excluded.speed_kib, width=excluded.width,
                height=excluded.height, http_status=excluded.http_status, checked_at=excluded.checked_at,
                next_check_at=excluded.next_check_at, first_fail_at=excluded.first_fail_at,
-               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms"
+               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms
+             WHERE excluded.checked_at >= quality_results.checked_at"
         ),
         params![
             item.key,
@@ -313,7 +314,8 @@ fn upsert_tx(tx: &Transaction<'_>, item: &QualityResult) -> Result<()> {
                delay_ms=excluded.delay_ms, speed_kib=excluded.speed_kib, width=excluded.width,
                height=excluded.height, http_status=excluded.http_status, checked_at=excluded.checked_at,
                next_check_at=excluded.next_check_at, first_fail_at=excluded.first_fail_at,
-               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms"
+               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms
+             WHERE excluded.checked_at >= quality_results.checked_at"
         ),
         params![
             item.key,
@@ -431,6 +433,21 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(items[0].action, "removed");
         assert!(store.get("sync:s1:name:CCTV-5").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn older_result_does_not_overwrite_newer() {
+        let (store, dir) = store();
+        store
+            .upsert(&result("sync:s1:name:CCTV-5", "admitted", 20))
+            .unwrap();
+        store
+            .upsert(&result("sync:s1:name:CCTV-5", "removed", 10))
+            .unwrap();
+        let item = store.get("sync:s1:name:CCTV-5").unwrap().expect("结果");
+        assert_eq!(item.action, "admitted", "旧结果不得覆盖新结果");
+        assert_eq!(item.checked_at, 20);
         let _ = std::fs::remove_dir_all(dir);
     }
 

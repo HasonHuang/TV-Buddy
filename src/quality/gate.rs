@@ -467,6 +467,36 @@ pub fn gate_expired(started: Instant, budget_secs: u64) -> bool {
     budget_secs > 0 && started.elapsed() >= Duration::from_secs(budget_secs)
 }
 
+/// 门控进度写入间隔。每 N 个候选更新一次源状态。
+const GATE_PROGRESS_EVERY: usize = 8;
+
+/// 源仍启用且存在。停用源会中止本轮门控探测。
+fn gate_source_active(state: &AppState, source_id: &str) -> bool {
+    state
+        .snapshot()
+        .playlist
+        .sources
+        .iter()
+        .any(|source| source.id == source_id && source.enabled)
+}
+
+fn report_gate_progress(state: &AppState, source_id: &str, tested: usize, remaining: usize) {
+    state.sources.update_status(source_id, |status| {
+        status.gate_phase = "gating".into();
+        status.gate_tested = tested;
+        status.gate_remaining = remaining;
+        status.gate_paused = false;
+    });
+}
+
+fn cancelled_outcome(outcomes: &[CandidateOutcome], targets: &GateTargets) -> GateOutcome {
+    GateOutcome::Paused {
+        reason: "cancelled".into(),
+        results: Vec::new(),
+        stats: stats_for(outcomes, targets),
+    }
+}
+
 /// 探测计划中的新候选与 URL 变化频道，并应用门控判定。
 pub async fn filter_plan(
     state: &Arc<AppState>,
@@ -474,6 +504,13 @@ pub async fn filter_plan(
     source: &PlaylistSource,
     plan: Plan,
 ) -> GateOutcome {
+    if !source.enabled {
+        return GateOutcome::Paused {
+            reason: "cancelled".into(),
+            results: Vec::new(),
+            stats: GateStats::default(),
+        };
+    }
     let source_enabled = source
         .quality
         .as_ref()
@@ -531,8 +568,21 @@ pub async fn filter_plan(
     let budget_secs = config.quality.gate_time_budget_secs;
     let memo = std::sync::Mutex::new(RunMemo::default());
     let mut outcomes = Vec::new();
+    let probe_total = targets.url_changed.len() + targets.new.len();
+    report_gate_progress(state, &source.id, 0, probe_total);
 
     for candidate in &targets.url_changed {
+        if outcomes.len() % GATE_PROGRESS_EVERY == 0 {
+            if !gate_source_active(state, &source.id) {
+                return cancelled_outcome(&outcomes, &targets);
+            }
+            report_gate_progress(
+                state,
+                &source.id,
+                outcomes.len(),
+                probe_total.saturating_sub(outcomes.len()),
+            );
+        }
         if gate_expired(started, budget_secs) {
             return paused_outcome("budget", &outcomes, &targets, &probe);
         }
@@ -548,7 +598,18 @@ pub async fn filter_plan(
 
     let mut processed = 0usize;
     for candidate in targets.new.clone() {
-        if state.quality.is_cancelled() || gate_expired(started, budget_secs) {
+        if outcomes.len() % GATE_PROGRESS_EVERY == 0 {
+            if !gate_source_active(state, &source.id) {
+                return cancelled_outcome(&outcomes, &targets);
+            }
+            report_gate_progress(
+                state,
+                &source.id,
+                outcomes.len(),
+                probe_total.saturating_sub(outcomes.len()),
+            );
+        }
+        if gate_expired(started, budget_secs) {
             break;
         }
         let mut candidate = candidate;

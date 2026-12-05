@@ -67,6 +67,11 @@ async fn status_body(state: Arc<AppState>) -> Json<Value> {
                 "syncing": status.syncing,
                 "queued": status.queued,
                 "next_sync": next_sync,
+                "gate_phase": status.gate_phase,
+                "gate_tested": status.gate_tested,
+                "gate_remaining": status.gate_remaining,
+                "gate_paused": status.gate_paused,
+                "gate_pause_reason": status.gate_pause_reason,
                 "ttl": crate::subs::effective_ttl_secs(source.ttl_secs),
                 "backfill_count": subscription::backfill_count(&config, &source.id),
             })

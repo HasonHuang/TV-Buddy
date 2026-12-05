@@ -987,8 +987,9 @@ pub async fn sync_locked(
         }
     };
     let entries = m3u::parse(&text);
-    let _admission = state.admission_lock.lock().await;
-    // 抓取期间配置可能变化。持准入锁后取最新快照，重新规划并用它做门控。
+    // 抓取期间配置可能变化。取最新快照，重新规划并用它做门控。
+    // 门控探测是网络 I/O，不持 admission_lock，避免阻塞质量校验。
+    // 应用前再取锁，并用 revision 复核。
     let config = state.snapshot();
     let Some(source) = config
         .playlist
@@ -1033,6 +1034,40 @@ pub async fn sync_locked(
     }
 
     let gate = filter_plan(state, &config, &source, plan).await;
+    // 源被停用或删除时，门控立即返回取消。先处理，不等待准入锁。
+    if let GateOutcome::Paused { reason, stats, .. } = &gate {
+        if reason == "cancelled" {
+            let stats = stats.clone();
+            let now = now_secs();
+            state.sources.update_status(id, |status| {
+                status.syncing = false;
+                status.mode = "sync".into();
+                status.last_try = now;
+                status.duration_ms = started.elapsed().as_millis() as u64;
+                status.error = None;
+                status.gate_phase = "cancelled".into();
+                status.gate_tested = stats.tested;
+                status.gate_admitted = stats.admitted;
+                status.gate_rejected = stats.rejected;
+                status.gate_removed = 0;
+                status.gate_paused = false;
+                status.gate_pause_reason.clear();
+                status.gate_truncated = false;
+                status.gate_remaining = 0;
+                status.gate_last_at = now;
+            });
+            tracing::info!(source = id, "同步门控已中止");
+            return Ok(SyncReport {
+                blocked: false,
+                gate_paused: false,
+                gate_admitted: stats.admitted,
+                gate_rejected: stats.rejected,
+                ..SyncReport::default()
+            });
+        }
+    }
+    // 探测结束后才拿准入锁。锁内只做结果提交与成员变更。
+    let _admission = state.admission_lock.lock().await;
     let (plan, gate_results, mut gate_stats, gate_cursor, gate_truncated, gate_remaining) =
         match gate {
             GateOutcome::Paused {
@@ -1040,13 +1075,24 @@ pub async fn sync_locked(
                 results,
                 stats,
             } => {
+                let mut stale = false;
                 if let Err(error) = state.commit_quality_results(&[], results, |config, results| {
+                    // 探测期间配置可能被保存或质量任务修改。旧结果不得写入。
+                    if config.revision != revision {
+                        stale = true;
+                        results.clear();
+                        return Vec::new();
+                    }
                     results.retain(|result| paused_result_current(config, result));
                     Vec::new()
                 }) {
                     let message = format!("写入质量结果失败: {error:#}");
                     finish_error(state, id, message);
                     return Err(error);
+                }
+                if stale {
+                    finish_error(state, id, "配置已变更，下一轮重试".into());
+                    bail!("配置已变更，下一轮重试");
                 }
                 let still_current = state
                     .snapshot()

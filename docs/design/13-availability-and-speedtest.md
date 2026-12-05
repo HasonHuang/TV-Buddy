@@ -291,7 +291,7 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
     "sample_secs": 2.0,
     "sample_segments": 2,
     "max_playlist_kb": 2048,
-    "budget_mb_per_run": 64,
+    "budget_mb_per_run": 0,
     "max_channels_per_run": 0,
     "max_ffprobe_per_run": 32,
     "ffprobe_min_speed_mib": 0.5,
@@ -338,7 +338,7 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
 | `sample_secs` | f64 | `2.0` | 单流采样时长上限。 |
 | `sample_segments` | u32 | `2` | HLS 每次采样的切片数。大清单可设为 1。 |
 | `max_playlist_kb` | u64 | `2048` | 清单正文上限。 |
-| `budget_mb_per_run` | u64 | `64` | 单轮总下载预算。`0` 表示不限。 |
+| `budget_mb_per_run` | u64 | `0` | 单轮总下载预算。`0` 表示不限。 |
 | `max_channels_per_run` | u64 | `0` | 单轮频道上限。`0` 表示全部。 |
 | `max_ffprobe_per_run` | u64 | `32` | 单轮 `ffprobe` 尝试上限。失败的尝试也计数。`0` 表示不限。 |
 | `ffprobe_min_speed_mib` | f64 | `0.5` | 速率达到该值才运行 `ffprobe`。低于门槛时用兜底速率判定。`0` 表示不设门槛。 |
@@ -1234,17 +1234,17 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 | `ffprobe_timeout_secs` | 5 | 单次进程超时。范围 1–30。 |
 | `ffprobe_sample_kb` | 512 | 送给 `ffprobe` 的字节上限。范围 64–2048。 |
 | `sample_segments` | 2 | HLS 每次采样的切片数。低配可设为 1。 |
-| `budget_mb_per_run` | 64 | 限制单轮下载。 |
-| `max_channels_per_run` | 0 | 由预算与超时自然限制。 |
+| `budget_mb_per_run` | 0 | 单轮下载不限。需要控制出网流量时再设上限。 |
+| `max_channels_per_run` | 0 | 0 = 不限。大源建议设上限，避免单轮过长。 |
 | `stale_keep_secs` | 0 | 默认立即隐藏。设为正数可避免单次抖动下线。 |
-| `sample_bytes_kb` | 4096 | 单流 4 MiB。 |
+| `sample_bytes_kb` | 4096 | 每个切片 4 MiB。HLS 总量约为采样段数 × 该值。 |
 
 建议：
 
 - 首次启用先用 `reachability` 观察一周。
 - 需要测速时，把周期设为夜间低频，例如 6 小时一次。
 - 大清单使用 `max_channels_per_run` 分批轮转。不要一次测完。
-- 不把 `budget_mb_per_run` 设得过大。测速流量会进入服务器出网账单。
+- 默认不限制 `budget_mb_per_run`。需要控制出网流量时，设为 64 MB 等上限。测速流量会进入服务器出网账单。
 
 ### 10.4 资源占用模型
 
@@ -1299,7 +1299,7 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 
 ```text
 per_channel_mb = 该档位最近一次实测平均值
-limit_by_budget = budget_mb_per_run / per_channel_mb
+limit_by_budget = budget_mb_per_run = 0 ? 不限 : budget_mb_per_run / per_channel_mb
 limit_by_count  = max_channels_per_run（0 表示不限）
 本轮频道数 = min(到期频道数, limit_by_budget, limit_by_count)
 ```

@@ -76,7 +76,8 @@
 | `max_remove_ratio` | f64 | `0.5` | 将移出数 / 完成判定数。 |
 | `min_remove_count` | u64 | `10` | 小于该数量不触发。 |
 | `result_retention_days` | u64 | `7` | 0 = 不自动清理。 |
-| `gate_time_budget_secs` | u64 | `300` | 单轮墙钟上限。同步门控与周期/手动校验共用。0 = 不限制。 |
+| `gate_time_budget_secs` | u64 | `0` | 单轮墙钟上限。同步门控与周期/手动校验共用。0 = 不限制。 |
+| `budget_mb_per_run` | u64 | `0` | 单轮下载预算。0 = 不限制。 |
 
 ### 3.2 判定范围
 
@@ -162,7 +163,7 @@ CREATE INDEX IF NOT EXISTS quality_results_action_idx
 - `rejected`：新候选未准入。
 - `hidden`：手工频道下线。
 - `kept`：手工频道保留。
-- `skipped`：预算或取消，未完成判定。
+- `skipped`：探测错误；移出前复核失败（`source_changed`）。未测频道不写 `skipped`。
 - `held`：判定合格，但因安全阀暂停，本轮未准入。
 - `removal_paused`：判定不合格，但因安全阀暂停，本轮未移出。
 - `source_removed`：源不再提供该频道，或源删除导致移除。
@@ -260,6 +261,14 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 8. 安全阀触发：返回 `Paused`，不应用任何成员变更。
 9. 未触发：返回过滤后的计划与结果，由 `sync_locked` 原子应用。
 
+探测期间：
+
+- 不持有 `admission_lock`。探测结束后再取锁，提交结果与应用成员变更。
+- 每 8 个候选更新源状态 `gate_phase=gating`、`gate_tested`、`gate_remaining`。
+- 源被停用或删除：中止本轮。`gate_phase=cancelled`，不应用成员变更。
+- 配置 revision 变化：`Apply` 路径放弃本轮；`Paused` 路径丢弃旧结果并记失败，下一轮重试。
+- 质量任务取消不影响同步门控。门控不读质量运行状态。
+
 截断与恢复：
 
 - 被截断的只有新候选。它们尚未进入配置，不会造成已有频道误删。
@@ -307,7 +316,9 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 
 - 每个分块前检查取消标志。
 - 已完成判定照常处理并提交。
-- 未开始频道记录 `skipped`。
+- 未开始频道保留原结果，不写 `skipped`。
+- 还有未测频道时，运行状态写 `truncated=true`、`remaining` 与 `truncate_reason=cancelled`。
+- 提交阶段才收到取消、且没有未测频道时，`phase=cancelled`，不写截断字段。
 - 取消不回滚已提交的移出。
 
 启动水合：
@@ -325,7 +336,7 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 - 周期校验的触发记在 `quality_meta.guard_tripped_kind=quality`、`guard_tripped_at` 与 `last_run_summary`。
 - `guard_tripped_kind` 是周期校验告警是否显示的判据。
 - 旧版本没有 `guard_tripped_kind`。升级后旧提示不显示。下一次触发安全阀的校验会重新写入。
-- 同步门控的暂停记在源状态 `gate_paused` 与 `gate_pause_reason`。
+- 同步门控的暂停记在源状态 `gate_paused` 与 `gate_pause_reason`（`guard` / `budget` / `probe_error` / `cancelled`）。
 - 状态接口只在质量校验与安全阀都开启时报告 `guard.tripped`。
 - 状态接口用 `guard.quality_tripped` 与 `guard.sync_tripped` 区分来源。
 - 管理员关闭安全阀或调整阈值后重新运行。
@@ -403,8 +414,13 @@ EPG 保持现有公开函数行为，内部改为调用共享模块。质量调�
 ### 6.4 单轮范围
 
 - 每轮按 `next_check_at` 选择到期频道。
+- 手动全量校验先重测上次 `held` 或 `removal_paused` 的频道，并按 `next_check_at` 轮转。
+- `measure_only` 不写同步频道结果，因此不启用暂停优先排序。
 - `budget_mb_per_run`、`max_channels_per_run`、`concurrency` 沿用现有上限。
-- 一轮未覆盖的频道保持原 `next_check_at`，下一轮优先。
+- `total` 在全部过滤之后、单轮上限截断之前统计，表示本轮目标总数。
+- 一轮未覆盖的频道保持原 `next_check_at` 与原结果，下一轮优先。
+- 截断时运行状态写 `truncated=true`、`remaining` 与原因（`budget` / `time` / `cancelled` / `limit`）。
+- 页面显示「本轮未覆盖 N 个，未覆盖频道保留上次结果」。不把未测频道改成 `skipped`，避免覆盖真实结果。
 
 ## 7 并发与锁
 
@@ -421,7 +437,9 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 规则：
 
-- 同步门控在 `sync_lock` 内获取 `admission_lock`，再探测，最后进入 `mutate_admission`。
+- 同步门控在 `sync_lock` 内探测，不持 `admission_lock`。
+- 探测结束后获取 `admission_lock`，再提交结果或进入 `mutate_admission`。
+- 提交前比较 `config.revision`。变化时放弃本轮，避免旧计划覆盖新配置。
 - 周期/手动任务获取 `admission_lock`；拿不到时返回忙碌或等待。
 - 源停用/删除只拿 `config.write_lock`，不拿 `admission_lock`。
 - 质量任务提交前复核源状态与频道 URL，避免与停用/删除竞争。
@@ -471,6 +489,10 @@ sync_lock → admission_lock → config.write_lock → SharedConn
     "bytes": 52428800,
     "cancelled": false,
     "paused_by_guard": false,
+    "truncated": false,
+    "remaining": 0,
+    "truncate_reason": "",
+    "measure_only": false,
     "finished": true
   },
   "counts": { "admitted": 118, "removed_7d": 23, "sources": 4 },
@@ -489,6 +511,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 ```json
 {
   "total": 1,
+  "last_run_id": "q-...",
   "items": [{
     "key": "sync:src-a:name:CCTV-5:1234",
     "scope": "sync",
@@ -505,10 +528,13 @@ sync_lock → admission_lock → config.write_lock → SharedConn
     "resolution": "1280x720",
     "checked_at": 1793500000,
     "first_fail_at": 1793400000,
-    "rule_hash": "sha256:..."
+    "rule_hash": "sha256:...",
+    "run_id": "q-..."
   }]
 }
 ```
+
+结果响应还返回 `last_run_id`（最近一次校验任务 ID）。分组页用它与每行 `run_id` 比较，给旧结果显示「上次结果」。
 
 ### 8.3 发起校验
 
@@ -553,6 +579,10 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 - 标签为「概览、规则、结果、来源」。标签支持方向键、Home 与 End。
 - 概览按「告警、指标、任务、保护」排列。告警卡直接链接到规则、来源或结果页。安全阀告警提供「查看结果」与「调整规则」；同步触发时增加「查看来源」。提示下方按来源显示处理步骤。
 - 规则页的保存按钮在顶部。有未保存更改时，页面底部出现保存条，规则标签显示圆点。离开规则页、切换侧栏分区或关闭页面时先确认。
+- 规则页运行参数提供场景预设：轻量连通巡检、日常清单巡检、测速筛查、完整画质、大源分批巡检。预设只改运行参数，不改判定阈值、调度与安全阀。选中后显示推荐值，点击「套用到草稿」写入；仍需保存规则才生效。
+- 结果页顶部显示「本轮未覆盖 N」；未覆盖频道保留上次结果。
+- 分组页徽章比较 `run_id` 与 `last_run_id`。旧结果显示「上次结果」。
+- 源列表在门控探测期间显示已探测数量。停用源会中止本轮同步。
 - 结果页把筛选条与结果表放在同一张卡片。搜索输入防抖 250 ms。筛选条件写入地址栏。
 - 来源页显示门控开关、同步阶段、移出率与源操作。抓取错误在来源名下截断显示，悬停可看全文。
 
@@ -581,7 +611,9 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 ## 11 可观测性
 
 - 源状态增加：`gate_phase`、`gate_tested`、`gate_admitted`、`gate_rejected`、`gate_removed`、`gate_paused`、`gate_truncated`、`gate_cursor`、`gate_remaining`、`gate_last_at`。
-- 运行状态增加 `phase`：`queued` / `fetching` / `parsing` / `probing` / `applying` / `done` / `cancelled` / `failed` / `paused_by_guard`。
+- 运行状态增加 `phase`：`queued` / `fetching` / `parsing` / `probing` / `applying` / `done` / `truncated` / `cancelled` / `failed` / `paused_by_guard`。
+- 运行状态增加 `truncated`、`remaining`、`truncate_reason`。
+- 结果行增加 `run_id`；结果列表返回 `last_run_id`，供分组页标记「上次结果」。
 - 日志字段：`run_id`、`source`、`gid`、`cid`、`reason`、`action`、`tested`、`removed`、`paused`。
 - 不记录完整地址与查询令牌。
 - 结果页与来源页读取持久记录，不依赖日志。
@@ -639,4 +671,4 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 | 移出后空同步分组 | 质量移出不删分组。下一次完整同步的 `apply` 阶段六会删除空同步分组。分组页暂时显示 0 个频道。 |
 | 源停用/删除与运行中任务竞争 | 提交前复核：频道仍存在、`source_id` 未变、URL 哈希未变、源仍启用、源门控仍开启。不满足则跳过移出，记录 `skipped` / `source_changed`。 |
 | 结果表增长 | 每个稳定键只保留一行。已准入行持续更新；非准入行超过保留期删除。启动时与每天各清理一次。 |
-| 低配环境探测耗时 | 保留预算、并发与进度；`gate_time_budget_secs` 同时限制门控与周期/手动校验，默认 300 秒。超时后未处理频道留到下一轮；门控未判定候选不进入计划，源状态标记截断。 |
+| 低配环境探测耗时 | 保留预算、并发与进度；`gate_time_budget_secs` 同时限制门控与周期/手动校验，默认 0（不限制）。超时后未处理频道留到下一轮；门控未判定候选不进入计划，源状态标记截断。周期/手动校验写 `truncated` 与 `remaining`。 |

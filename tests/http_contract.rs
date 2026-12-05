@@ -4875,6 +4875,8 @@ async fn playlist_dedups_urls_across_sources() {
         .map(|source| source["channels"].as_u64().unwrap_or(0))
         .collect();
     assert_eq!(channels, vec![3, 0], "{status}");
+    assert_eq!(status["sources"][0]["gate_phase"], "", "{status}");
+    assert_eq!(status["sources"][0]["gate_tested"], 0, "{status}");
 }
 
 #[tokio::test]
@@ -8282,6 +8284,10 @@ async fn sync_aborts_when_config_changes_during_gate() {
             async move { tv_buddy::subscription::sync_source(&state, "slow", false).await },
         );
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        fixture.state.admission_lock.try_lock().is_ok(),
+        "门控探测期间不得持有准入锁"
+    );
     fixture
         .state
         .mutate(|config| {

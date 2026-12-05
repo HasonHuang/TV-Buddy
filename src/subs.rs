@@ -123,7 +123,7 @@ pub struct SourceStatus {
     pub duration_ms: u64,
     /// 下次计划时间。0 表示不自动。
     pub next_sync: u64,
-    /// 门控阶段：fetching/parsing/gating/applying/done/paused。
+    /// 门控阶段：fetching/parsing/gating/applying/done/paused/cancelled。
     pub gate_phase: String,
     pub gate_tested: usize,
     pub gate_admitted: usize,

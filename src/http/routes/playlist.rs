@@ -288,6 +288,12 @@ pub async fn disable_source(
     {
         return Err(ApiError::not_found("订阅源不存在"));
     }
+    // 在改配置前记下是否正在同步。停用一个正在同步的源等于取消本轮。
+    let was_syncing = state
+        .sources
+        .statuses()
+        .get(&id)
+        .is_some_and(|status| status.syncing);
     let removed: Vec<(String, String, String, String, String, String)> = snapshot
         .groups
         .iter()
@@ -353,7 +359,13 @@ pub async fn disable_source(
             state.quality.forget(&gid, &cid);
         }
     }
-    state.sources.update_status(&id, clear_gate);
+    state.sources.update_status(&id, |status| {
+        clear_gate(status);
+        // 停用是同步的取消信号。保留取消终态，避免清空后界面显示空阶段。
+        if was_syncing {
+            status.gate_phase = "cancelled".into();
+        }
+    });
     Ok(Json(json!({ "ok": true, "keep_channels": keep_channels })))
 }
 

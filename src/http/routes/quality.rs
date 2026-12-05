@@ -106,6 +106,9 @@ fn run_json(run: &RunState) -> Value {
         "finished": run.finished,
         "paused_by_guard": run.paused_by_guard,
         "measure_only": run.measure_only,
+        "truncated": run.truncated,
+        "remaining": run.remaining,
+        "truncate_reason": run.truncate_reason,
         "status": run_state_label(run),
         "error": run.error,
     })
@@ -274,6 +277,7 @@ fn result_json(item: &QualityResult) -> Value {
         "next_check_at": item.next_check_at,
         "first_fail_at": item.first_fail_at,
         "rule_hash": item.rule_hash,
+        "run_id": item.run_id,
     })
 }
 
@@ -289,11 +293,20 @@ pub async fn results(
         .collect();
     let query = ResultsQuery::from_pairs(&pairs);
     match state.quality_store.list(&query.filter) {
-        Ok((total, items)) => Json(json!({
-            "total": total,
-            "items": items.iter().map(result_json).collect::<Vec<_>>(),
-        })),
-        Err(_) => Json(json!({ "total": 0, "items": [] })),
+        Ok((total, items)) => {
+            let last_run_id = state
+                .quality_store
+                .meta_get("last_run_id")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            Json(json!({
+                "total": total,
+                "last_run_id": last_run_id,
+                "items": items.iter().map(result_json).collect::<Vec<_>>(),
+            }))
+        }
+        Err(_) => Json(json!({ "total": 0, "last_run_id": "", "items": [] })),
     }
 }
 
@@ -582,6 +595,9 @@ mod tests {
             finished: false,
             paused_by_guard: false,
             measure_only: false,
+            truncated: false,
+            remaining: 0,
+            truncate_reason: String::new(),
             error: None,
         };
         assert_eq!(run_json(&run)["status"], "queued");
@@ -591,5 +607,14 @@ mod tests {
         run.phase = "done".into();
         run.finished = true;
         assert_eq!(run_json(&run)["status"], "done");
+        run.phase = "truncated".into();
+        run.truncated = true;
+        run.remaining = 5;
+        run.truncate_reason = "budget".into();
+        let body = run_json(&run);
+        assert_eq!(body["status"], "truncated");
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["remaining"], 5);
+        assert_eq!(body["truncate_reason"], "budget");
     }
 }

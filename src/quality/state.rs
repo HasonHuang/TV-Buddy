@@ -88,6 +88,12 @@ pub struct RunState {
     pub finished: bool,
     pub paused_by_guard: bool,
     pub measure_only: bool,
+    /// 本轮未测完。剩余频道保持原结果。
+    pub truncated: bool,
+    /// 本轮未覆盖的频道数。
+    pub remaining: usize,
+    /// 截断原因：`budget`、`time`、`cancelled` 或 `limit`。空串表示未截断。
+    pub truncate_reason: String,
     pub error: Option<String>,
 }
 
@@ -204,6 +210,9 @@ impl QualityState {
             finished: false,
             paused_by_guard: false,
             measure_only,
+            truncated: false,
+            remaining: 0,
+            truncate_reason: String::new(),
             error: None,
         });
         true

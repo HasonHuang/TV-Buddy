@@ -69,7 +69,132 @@ const PAUSE_LABEL: Record<string, string> = {
   guard: '安全阀已暂停',
   budget: '本轮门控时限用尽',
   probe_error: '地址变化探测错误，本轮已暂停',
+  cancelled: '本轮同步已中止',
 };
+
+/** 场景预设只覆盖运行参数。不改判定阈值、调度与安全阀。 */
+type QualityPreset = {
+  id: string;
+  label: string;
+  desc: string;
+  values: Record<string, string | number | boolean>;
+};
+
+/** 预设的公共运行参数。各场景只覆盖差异项。 */
+function presetValues(
+  overrides: Record<string, string | number | boolean>,
+): Record<string, string | number | boolean> {
+  return {
+    'quality.budget_mb_per_run': 0,
+    'quality.gate_time_budget_secs': 0,
+    'quality.max_channels_per_run': 0,
+    'quality.ffprobe': false,
+    'quality.ffprobe_timeout_secs': 5,
+    'quality.probe_concurrency': 1,
+    'quality.max_ffprobe_per_run': 32,
+    'quality.ffprobe_min_speed_mib': 0.5,
+    'quality.ffprobe_sample_kb': 512,
+    ...overrides,
+  };
+}
+
+const QUALITY_PRESETS: QualityPreset[] = [
+  {
+    id: 'reachability',
+    label: '轻量连通巡检',
+    desc: '只检查能否连接。流量最低。适合首次观察或低配服务器。',
+    values: presetValues({
+      'quality.probe_mode': 'reachability',
+      'quality.timeout_secs': 10,
+      'quality.speed_timeout_secs': 10,
+      'quality.concurrency': 4,
+      'quality.sample_bytes_kb': 512,
+      'quality.sample_secs': 1,
+      'quality.sample_segments': 1,
+    }),
+  },
+  {
+    id: 'playlist',
+    label: '日常清单巡检',
+    desc: '读取清单与首个切片。能发现坏清单。适合日常巡检。',
+    values: presetValues({
+      'quality.probe_mode': 'playlist',
+      'quality.timeout_secs': 10,
+      'quality.speed_timeout_secs': 10,
+      'quality.concurrency': 4,
+      'quality.sample_bytes_kb': 1024,
+      'quality.sample_secs': 1.5,
+      'quality.sample_segments': 1,
+    }),
+  },
+  {
+    id: 'speed',
+    label: '测速筛查',
+    desc: '下载样本并测速。按速率筛选频道时使用。',
+    values: presetValues({
+      'quality.probe_mode': 'speed',
+      'quality.timeout_secs': 10,
+      'quality.speed_timeout_secs': 10,
+      'quality.concurrency': 4,
+      'quality.sample_bytes_kb': 2048,
+      'quality.sample_secs': 2,
+      'quality.sample_segments': 2,
+    }),
+  },
+  {
+    id: 'full',
+    label: '完整画质',
+    desc: '测速后用 ffprobe 识别分辨率。需要画质筛选时使用。',
+    values: presetValues({
+      'quality.probe_mode': 'full',
+      'quality.timeout_secs': 10,
+      'quality.speed_timeout_secs': 10,
+      'quality.concurrency': 4,
+      'quality.sample_bytes_kb': 4096,
+      'quality.sample_secs': 2,
+      'quality.sample_segments': 2,
+      'quality.ffprobe': true,
+      'quality.probe_concurrency': 2,
+      'quality.max_ffprobe_per_run': 0,
+    }),
+  },
+  {
+    id: 'large-source',
+    label: '大源分批巡检',
+    desc: '限制单轮流量、时限与频道数。适合几百个频道的大源。',
+    values: presetValues({
+      'quality.probe_mode': 'speed',
+      'quality.timeout_secs': 10,
+      'quality.speed_timeout_secs': 10,
+      'quality.concurrency': 6,
+      'quality.sample_bytes_kb': 1024,
+      'quality.sample_secs': 1.5,
+      'quality.sample_segments': 1,
+      'quality.budget_mb_per_run': 512,
+      'quality.gate_time_budget_secs': 1800,
+      'quality.max_channels_per_run': 200,
+    }),
+  },
+];
+
+/** 预设推荐值的短标签。 */
+function presetSummary(values: Record<string, string | number | boolean>): string[] {
+  const number = (key: string) => Number(values[key] ?? 0);
+  const mode = PROBE_LABEL[String(values['quality.probe_mode'])] ?? '未设置';
+  const budget = number('quality.budget_mb_per_run');
+  const timeLimit = number('quality.gate_time_budget_secs');
+  const channelLimit = number('quality.max_channels_per_run');
+  return [
+    `档位 ${mode}`,
+    `超时 ${number('quality.timeout_secs')} 秒`,
+    `并发 ${number('quality.concurrency')}`,
+    `采样 ${number('quality.sample_bytes_kb')} KiB / ${number('quality.sample_secs')} 秒 / ${number('quality.sample_segments')} 段`,
+    budget > 0 ? `流量预算 ${budget} MB` : '流量不限',
+    timeLimit > 0 ? `单轮时限 ${timeLimit} 秒` : '时限不限',
+    channelLimit > 0 ? `频道上限 ${channelLimit}` : '频道不限',
+    values['quality.ffprobe'] ? 'ffprobe 开' : 'ffprobe 关',
+  ];
+}
 
 function resultActionText(item: QualityResult): string {
   if (item.reason === 'guard') {
@@ -96,14 +221,31 @@ function resultActionTone(item: QualityResult): string {
   }
 }
 
-/** 运行状态徽章。先看是否进行中，再看结束原因。 */
+/** 截断原因的中文说明。 */
+function truncateReasonText(reason: string): string {
+  switch (reason) {
+    case 'budget':
+      return '流量预算接近上限';
+    case 'time':
+      return '单轮时限用尽';
+    case 'cancelled':
+      return '任务取消';
+    case 'limit':
+      return '单轮频道上限';
+    default:
+      return '资源限制';
+  }
+}
+
+/** 运行状态徽章。先看是否进行中，再看终态。 */
 function runBadge(status: QualityStatus): { tone: string; text: string } {
   const run = status.run;
   if (!run) return { tone: 'muted', text: '未运行' };
   if (status.running) return { tone: 'info', text: '进行中' };
   if (run.phase === 'failed' || run.error) return { tone: 'danger', text: '失败' };
   if (run.paused_by_guard) return { tone: 'warn', text: '安全阀暂停' };
-  if (run.cancelled) return { tone: 'muted', text: '已取消' };
+  if (run.phase === 'cancelled') return { tone: 'muted', text: '已取消' };
+  if (run.truncated) return { tone: 'warn', text: '本轮未覆盖' };
   if (run.measure_only) return { tone: 'info', text: '仅测量' };
   return { tone: 'ok', text: '已完成' };
 }
@@ -156,6 +298,7 @@ const RUN_PHASE_LABEL: Record<string, string> = {
   queued: '排队中',
   probing: '校验中',
   done: '已完成',
+  truncated: '本轮未覆盖',
   failed: '失败',
   cancelled: '已取消',
   paused_by_guard: '安全阀暂停',
@@ -168,6 +311,7 @@ const SOURCE_PHASE_LABEL: Record<string, string> = {
   applying: '应用变更',
   done: '已完成',
   paused: '已暂停',
+  cancelled: '已中止',
 };
 
 const OVERRIDE_LABEL: Record<string, string> = {
@@ -381,7 +525,7 @@ function QualityStatusBar({
             <div className="quality-run-progress-head">
               <span>正在校验</span>
               <span className="mono">
-                {run.tested} / {run.total}
+                {run.tested} / 目标 {run.total}
               </span>
             </div>
             <div
@@ -391,7 +535,7 @@ function QualityStatusBar({
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={percent ?? undefined}
-              aria-valuetext={`已测 ${run.tested} / ${run.total}`}
+              aria-valuetext={`已测 ${run.tested} / 目标 ${run.total}`}
             >
               <span style={{ width: `${percent ?? 0}%` }} />
             </div>
@@ -400,6 +544,7 @@ function QualityStatusBar({
           <span className="quality-status-text">
             上次运行 {relativeText(run.started_at)} · 准入 {run.admitted} / 移出{' '}
             {run.removed}
+            {run.truncated ? ` · 未覆盖 ${run.remaining}` : ''}
           </span>
         ) : (
           <span className="quality-status-text">还没有运行记录</span>
@@ -433,7 +578,7 @@ function RunProgress({ run }: { run: QualityRun }) {
     <div className="quality-run-progress">
       <div className="quality-run-progress-head">
         <span>
-          已测 {run.tested} / {run.total}
+          已测 {run.tested} / 目标 {run.total}
         </span>
         <strong>{percent === null ? '准备中' : `${percent}%`}</strong>
       </div>
@@ -633,8 +778,19 @@ function OverviewTab({
                     本轮移出达到安全阀阈值，成员变更已暂停。
                   </div>
                 ) : null}
-                {run.cancelled ? (
-                  <div className="msg info">任务已取消，已完成的结果保留。</div>
+                {run.truncated && run.phase !== 'cancelled' ? (
+                  <div className="msg warn">
+                    本轮因{truncateReasonText(run.truncate_reason)}提前结束，还有{' '}
+                    {run.remaining} 个频道未校验。未覆盖频道保留上次结果，下一轮优先。
+                  </div>
+                ) : null}
+                {run.phase === 'cancelled' ? (
+                  <div className="msg info">
+                    任务已取消，已完成的结果保留。
+                    {run.remaining > 0
+                      ? `还有 ${run.remaining} 个频道未校验。`
+                      : ''}
+                  </div>
                 ) : null}
                 {run.error ? <div className="msg err">{run.error}</div> : null}
               </>
@@ -741,6 +897,7 @@ function RulesTab({
   const [previewError, setPreviewError] = useState('');
   const [speedRows, setSpeedRows] = useState<SpeedRow[]>([]);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState('');
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -749,6 +906,7 @@ function RulesTab({
       setDraft(config);
       setOriginal(config);
       setSpeedRows(readSpeedRows(config));
+      setSelectedPreset('');
       setConfirmDiscard(false);
       onDirtyChange(false);
     } catch (error) {
@@ -768,7 +926,25 @@ function RulesTab({
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   const update = (path: string, value: unknown) => {
+    setSelectedPreset('');
     setDraft((prev) => (prev ? setPath(prev, path, value) : prev));
+  };
+
+  const preset = QUALITY_PRESETS.find((item) => item.id === selectedPreset) ?? null;
+
+  const applyPreset = () => {
+    if (!preset || busy !== '') return;
+    setDraft((prev) => {
+      if (!prev) return prev;
+      let next = prev;
+      for (const [path, value] of Object.entries(preset.values)) {
+        next = setPath(next, path, value);
+      }
+      return next;
+    });
+    setPreview([]);
+    setPreviewError('');
+    ok(`已套用「${preset.label}」，保存规则后生效`);
   };
 
   const commitSpeedRows = (next: SpeedRow[]) => {
@@ -951,6 +1127,42 @@ function RulesTab({
           </div>
         </div>
         <div className="fields">
+          <Field
+            label="场景预设"
+            tip="只改运行参数，不改判定阈值与调度。套用后仍需保存规则。"
+            hint={preset ? preset.desc : '选择场景后先查看推荐值，再套用到草稿。'}
+            className="quality-field-wide"
+          >
+            <div className="row">
+              <Select
+                ariaLabel="场景预设"
+                value={selectedPreset}
+                placeholder="选择场景"
+                disabled={busy !== ''}
+                options={QUALITY_PRESETS.map((item) => ({
+                  value: item.id,
+                  label: item.label,
+                  desc: item.desc,
+                }))}
+                onChange={setSelectedPreset}
+              />
+              <button type="button" onClick={applyPreset} disabled={busy !== '' || !preset}>
+                套用到草稿
+              </button>
+            </div>
+            {preset ? (
+              <div className="quality-preview">
+                <span className="muted">推荐值</span>
+                <div className="quality-preview-times">
+                  {presetSummary(preset.values).map((text) => (
+                    <span className="badge info" key={text}>
+                      {text}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </Field>
           <Field label="质量校验" tip="关闭后不再自动准入或移出；手动运行只测量。">
             <Switch
               checked={asBool(draft, 'quality.enabled')}
@@ -1046,9 +1258,10 @@ function RulesTab({
               onChange={(next) => update('quality.probe_mode', next)}
             />
           </Field>
-          <Field label="校验超时" tip="单次请求的超时。超时按失败处理。" hint="秒">
+          <Field label="校验超时" tip="单次请求的超时。超时按失败处理。" hint="秒，1–120">
             <NumberInput
               min={1}
+              max={120}
               value={asNumber(draft, 'quality.timeout_secs')}
               onChange={(value) => update('quality.timeout_secs', value)}
             />
@@ -1056,10 +1269,11 @@ function RulesTab({
           <Field
             label="测速超时"
             tip="单个切片或连续流的测速超时。超时停止采样。"
-            hint="秒"
+            hint="秒，1–120"
           >
             <NumberInput
               min={1}
+              max={120}
               value={asNumber(draft, 'quality.speed_timeout_secs')}
               onChange={(value) => update('quality.speed_timeout_secs', value)}
             />
@@ -1101,10 +1315,11 @@ function RulesTab({
           <Field
             label="单轮时限"
             tip="一轮的墙钟上限。门控、周期和手动校验共用；超时后剩余频道留到下一轮。"
-            hint="秒，门控与校验共用；0 = 不限制"
+            hint="秒，门控与校验共用；0 = 不限制，最多 86400"
           >
             <NumberInput
               min={0}
+              max={86400}
               value={asNumber(draft, 'quality.gate_time_budget_secs')}
               onChange={(value) => update('quality.gate_time_budget_secs', value)}
             />
@@ -1112,13 +1327,38 @@ function RulesTab({
           <Field
             label="测速采样时长"
             tip="每个切片的测速采样时长。时间越长，速率越稳定，流量越多。"
-            hint="秒"
+            hint="秒，0.5–30"
           >
             <NumberInput
-              min={0.1}
+              min={0.5}
+              max={30}
               step={0.5}
               value={asNumber(draft, 'quality.sample_secs')}
               onChange={(value) => update('quality.sample_secs', value)}
+            />
+          </Field>
+          <Field
+            label="测速采样字节"
+            tip="每个切片最多下载的测速字节数。HLS 多段时，总量约为段数 × 该值。"
+            hint="KiB，64–65536"
+          >
+            <NumberInput
+              min={64}
+              max={65536}
+              value={asNumber(draft, 'quality.sample_bytes_kb')}
+              onChange={(value) => update('quality.sample_bytes_kb', value)}
+            />
+          </Field>
+          <Field
+            label="测速采样分段"
+            tip="HLS 测速时最多采样多少个切片。段数越多，流量越大，速率越稳定。"
+            hint="1–8"
+          >
+            <NumberInput
+              min={1}
+              max={8}
+              value={asNumber(draft, 'quality.sample_segments')}
+              onChange={(value) => update('quality.sample_segments', value)}
             />
           </Field>
         </div>
@@ -1289,10 +1529,11 @@ function RulesTab({
           <Field
             label="手工下线宽限"
             tip="只对开启「探测失败下线」的手工频道生效。失败后超过该时长才从订阅隐藏。同步源频道立即移出。"
-            hint="秒，0 = 立即下线"
+            hint="秒，0 = 立即下线，最多 86400"
           >
             <NumberInput
               min={0}
+              max={86400}
               value={asNumber(draft, 'quality.stale_keep_secs')}
               onChange={(value) => update('quality.stale_keep_secs', value)}
             />
@@ -1418,10 +1659,11 @@ function RulesTab({
           <Field
             label="最小移出个数"
             tip="移出数低于该值不触发。小范围会按已测数自适应下调。"
-            hint="移出数量低于该值不触发"
+            hint="1–100000"
           >
             <NumberInput
               min={1}
+              max={100000}
               value={asNumber(draft, 'quality.min_remove_count')}
               onChange={(value) => update('quality.min_remove_count', value)}
             />
@@ -1505,6 +1747,7 @@ function RulesTab({
 function ResultsTab({
   running,
   enabled,
+  run,
   onRun,
   initialGid,
   initialCid,
@@ -1515,6 +1758,7 @@ function ResultsTab({
 }: {
   running: boolean;
   enabled: boolean;
+  run: QualityRun | null;
   onRun: () => void;
   initialGid: string;
   initialCid: string;
@@ -1701,6 +1945,11 @@ function ResultsTab({
           </button>
         }
       >
+        {run?.truncated && run.phase !== 'cancelled' ? (
+          <div className="msg warn">
+            本轮未覆盖 {run.remaining} 个频道。未覆盖频道显示上次结果；下一轮优先。
+          </div>
+        ) : null}
         <div className="filter-bar quality-filters">
           <input
             className="search"
@@ -2776,6 +3025,7 @@ export function QualityPage({
           <ResultsTab
             running={status?.running === true}
             enabled={status?.enabled === true}
+            run={status?.run ?? null}
             onRun={() => setConfirmRun(true)}
             initialGid={route.gid}
             initialCid={route.cid}
@@ -2808,7 +3058,7 @@ export function QualityPage({
       {confirmCancel ? (
         <Confirm
           title="取消当前质量任务？"
-          text="已提交的准入与移出不会回滚。未开始的频道会标记为取消。"
+          text="已提交的准入与移出不会回滚。未开始的频道保留上次结果，并在完成后显示未覆盖数量。"
           confirmText="取消任务"
           busy={busy === 'cancel'}
           onCancel={() => setConfirmCancel(false)}

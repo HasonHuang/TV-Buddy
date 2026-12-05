@@ -176,6 +176,8 @@ export type QualityResult = {
   next_check_at: number;
   first_fail_at: number | null;
   rule_hash: string;
+  /** 产生该结果的校验任务。结果接口可能对旧数据返回空串。 */
+  run_id?: string;
   /** 分组页徽章兼容字段；结果接口不返回时按最新结果推导。 */
   hidden?: boolean;
   stale?: boolean;
@@ -200,6 +202,12 @@ export type QualityRun = {
   finished: boolean;
   paused_by_guard: boolean;
   measure_only: boolean;
+  /** 本轮未测完。未覆盖频道保持原结果。 */
+  truncated: boolean;
+  /** 本轮未覆盖的频道数。 */
+  remaining: number;
+  /** `budget`、`time`、`cancelled` 或 `limit`。空串表示未截断。 */
+  truncate_reason: string;
   error: string | null;
 };
 
@@ -289,7 +297,7 @@ export function fetchQualityResults(params: {
   q?: string;
   limit?: number;
   offset?: number;
-} = {}): Promise<{ total: number; items: QualityResult[] }> {
+} = {}): Promise<{ total: number; last_run_id?: string; items: QualityResult[] }> {
   const search = new URLSearchParams();
   if (params.source_id) search.set('source_id', params.source_id);
   if (params.gid) search.set('gid', params.gid);
@@ -300,7 +308,7 @@ export function fetchQualityResults(params: {
   if (params.limit !== undefined) search.set('limit', String(params.limit));
   if (params.offset !== undefined) search.set('offset', String(params.offset));
   const query = search.toString();
-  return api<{ total: number; items: QualityResult[] }>(
+  return api<{ total: number; last_run_id?: string; items: QualityResult[] }>(
     'GET',
     `/quality/results${query ? `?${query}` : ''}`,
   );
