@@ -2971,6 +2971,126 @@ async fn login(fixture: &Fixture) -> String {
     body["token"].as_str().expect("应返回 token").to_string()
 }
 
+/// 读取质量状态。
+async fn quality_status(fixture: &Fixture, auth: &str) -> serde_json::Value {
+    let text = fixture
+        .client
+        .get(format!("{}/api/panel/quality/status", fixture.base))
+        .header("authorization", auth)
+        .send()
+        .await
+        .expect("状态")
+        .text()
+        .await
+        .expect("读正文");
+    serde_json::from_str(&text).expect("解析状态")
+}
+
+/// 读取全量配置。
+async fn panel_config(fixture: &Fixture, auth: &str) -> serde_json::Value {
+    let text = fixture
+        .client
+        .get(format!("{}/api/panel/config", fixture.base))
+        .header("authorization", auth)
+        .send()
+        .await
+        .expect("取配置")
+        .text()
+        .await
+        .expect("读正文");
+    serde_json::from_str(&text).expect("解析配置")
+}
+
+/// 保存全量配置。
+async fn save_panel_config(fixture: &Fixture, auth: &str, config: &serde_json::Value) {
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/config", fixture.base))
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(config.to_string())
+        .send()
+        .await
+        .expect("保存配置");
+    let status = response.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "保存配置失败: {}",
+        response.text().await.unwrap_or_default()
+    );
+}
+
+/// 写入一次周期校验的安全阀触发记录。
+fn seed_quality_guard_trip(fixture: &Fixture, at: i64) {
+    fixture
+        .state
+        .quality_store
+        .meta_set("last_run_at", &at.to_string())
+        .expect("写 last_run_at");
+    fixture
+        .state
+        .quality_store
+        .meta_set("last_run_summary", r#"{"paused":true}"#)
+        .expect("写 last_run_summary");
+    fixture
+        .state
+        .quality_store
+        .meta_set("guard_tripped_at", &at.to_string())
+        .expect("写触发记录");
+    fixture
+        .state
+        .quality_store
+        .meta_set(
+            tv_buddy::quality::GUARD_TRIPPED_KIND,
+            tv_buddy::quality::GUARD_TRIPPED_QUALITY,
+        )
+        .expect("写触发来源");
+}
+
+/// 同步门控安全阀测试配置。
+const SYNC_GUARD_EXTRA: &str = r#"{
+    "quality": {
+        "enabled": true,
+        "probe_mode": "playlist",
+        "max_channels_per_run": 10,
+        "guard_enabled": true,
+        "min_remove_count": 1,
+        "max_remove_ratio": 0.5
+    },
+    "playlist": { "sources": [{
+        "id": "gate", "name": "门控源", "mode": "sync", "enabled": true,
+        "url": "{upstream}/sync.m3u8"
+    }] }
+}"#;
+
+/// 让同步门控触发安全阀。返回原源地址。
+async fn trip_sync_guard(fixture: &Fixture) -> String {
+    let original = format!("{}/sync.m3u8", fixture.upstream);
+    let _ = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
+        .await
+        .expect("首次同步");
+    let changed = format!("{}/sync-changed.m3u8", fixture.upstream);
+    fixture
+        .state
+        .mutate(|config| {
+            let source = config
+                .playlist
+                .sources
+                .iter_mut()
+                .find(|source| source.id == "gate")
+                .expect("门控源");
+            source.url = changed;
+            Ok(())
+        })
+        .expect("改源");
+    let report = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
+        .await
+        .expect("第二次同步");
+    assert!(report.gate_paused, "{report:?}");
+    original
+}
+
 #[tokio::test]
 async fn whoami_reports_last_forwarded_ip() {
     let fixture = fixture().await;
@@ -8793,6 +8913,211 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
         .unwrap();
     assert_eq!(effective["rules"]["enabled"], true);
     assert_eq!(effective["source_layer"], "global");
+}
+
+/// 关闭安全阀或调整阈值后，旧的触发记录必须清除。
+#[tokio::test]
+async fn quality_guard_warning_clears_after_guard_setting_change() {
+    let extra = r#"{
+        "quality": { "enabled": true, "guard_enabled": true },
+        "playlist": { "sources": [{
+            "id": "q-src", "name": "质量源", "mode": "sync", "enabled": true,
+            "url": "{upstream}/sync.m3u8"
+        }] }
+    }"#;
+    let fixture = fixture_with_extra(extra).await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    seed_quality_guard_trip(&fixture, 100);
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(status["guard"]["quality_tripped"], true);
+    assert_eq!(status["guard"]["sync_tripped"], false);
+    assert_eq!(status["guard"]["tripped"], true);
+
+    let mut config = panel_config(&fixture, &auth).await;
+    config["quality"]["guard_enabled"] = json!(false);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(status["guard"]["enabled"], false);
+    assert_eq!(
+        status["guard"]["tripped"], false,
+        "关闭安全阀后旧触发记录不得保留"
+    );
+
+    // 只重新打开安全阀。旧触发记录若未清除，此处会重新出现。
+    let mut config = panel_config(&fixture, &auth).await;
+    config["quality"]["guard_enabled"] = json!(true);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["quality_tripped"], false,
+        "关闭安全阀时必须清除旧记录"
+    );
+    assert_eq!(status["guard"]["tripped"], false);
+
+    // 调整阈值也必须清除旧触发记录。
+    seed_quality_guard_trip(&fixture, 200);
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(status["guard"]["quality_tripped"], true);
+
+    let mut config = panel_config(&fixture, &auth).await;
+    config["quality"]["max_remove_ratio"] = json!(0.8);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["tripped"], false,
+        "调整阈值后旧触发记录不得保留"
+    );
+}
+
+/// 同步门控暂停后，下一次同步成功必须消除提示。
+#[tokio::test]
+async fn sync_guard_pause_clears_after_next_sync() {
+    let fixture = fixture_with_extra(SYNC_GUARD_EXTRA).await;
+    let original_url = trip_sync_guard(&fixture).await;
+
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["tripped"], true,
+        "安全阀暂停必须出现在状态中"
+    );
+    assert_eq!(status["guard"]["sync_tripped"], true);
+    assert_eq!(status["guard"]["quality_tripped"], false);
+
+    fixture
+        .state
+        .mutate(|config| {
+            let source = config
+                .playlist
+                .sources
+                .iter_mut()
+                .find(|source| source.id == "gate")
+                .expect("门控源");
+            source.url = original_url;
+            Ok(())
+        })
+        .expect("还原源");
+    let report = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
+        .await
+        .expect("第三次同步");
+    assert!(!report.gate_paused, "{report:?}");
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["tripped"], false,
+        "同步恢复后安全阀提示必须消失"
+    );
+    assert_eq!(status["guard"]["sync_tripped"], false);
+}
+
+/// 保存安全阀设置必须清除同步门控的暂停标记与阶段。
+#[tokio::test]
+async fn config_save_clears_sync_guard_pause() {
+    let fixture = fixture_with_extra(SYNC_GUARD_EXTRA).await;
+    let _ = trip_sync_guard(&fixture).await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+
+    let mut config = panel_config(&fixture, &auth).await;
+    config["quality"]["max_remove_ratio"] = json!(0.8);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(status["guard"]["sync_tripped"], false);
+    assert_eq!(status["guard"]["tripped"], false);
+
+    let sources: serde_json::Value = fixture
+        .client
+        .get(format!("{}/api/panel/quality/sources", fixture.base))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("来源")
+        .text()
+        .await
+        .map(|text| serde_json::from_str(&text).expect("解析来源"))
+        .unwrap();
+    assert_eq!(sources["items"][0]["paused"], false);
+    assert_ne!(sources["items"][0]["phase"], "paused", "暂停阶段必须清除");
+}
+
+/// 小范围校验不得清除全量校验留下的安全阀告警。
+#[tokio::test]
+async fn scoped_quality_run_keeps_guard_warning() {
+    let extra = r#"{
+        "quality": {
+            "enabled": true,
+            "probe_mode": "playlist",
+            "max_channels_per_run": 10,
+            "guard_enabled": true,
+            "min_remove_count": 1,
+            "max_remove_ratio": 0.5
+        },
+        "playlist": { "sources": [{
+            "id": "src", "name": "源", "mode": "sync", "enabled": true,
+            "url": "{upstream}/sync.m3u8"
+        }] },
+        "groups": [{
+            "id": "scoped-group", "name": "范围组", "mode": "proxy", "access": "public",
+            "origin": "sync", "source_id": "src",
+            "channels": [{
+                "id": "scoped-ok", "name": "正常频道",
+                "url": "{upstream}/gate-live.m3u8",
+                "source_id": "src", "source_key": "scoped-ok"
+            }]
+        }]
+    }"#;
+    let fixture = fixture_with_extra(extra).await;
+    seed_quality_guard_trip(&fixture, 100);
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+
+    let scoped = tv_buddy::quality::engine::run(
+        &fixture.state,
+        tv_buddy::quality::engine::RunSpec {
+            run_id: "q-scoped".into(),
+            trigger: tv_buddy::quality::engine::RunTrigger::Manual,
+            scope: tv_buddy::quality::state::RunScope::Channel(
+                "scoped-group".into(),
+                "scoped-ok".into(),
+            ),
+            measure_only: false,
+        },
+    )
+    .await
+    .expect("小范围运行");
+    assert!(!scoped.paused_by_guard, "{scoped:?}");
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["quality_tripped"], true,
+        "小范围校验不得清除全量告警"
+    );
+
+    let full = tv_buddy::quality::engine::run(
+        &fixture.state,
+        tv_buddy::quality::engine::RunSpec {
+            run_id: "q-full".into(),
+            trigger: tv_buddy::quality::engine::RunTrigger::Manual,
+            scope: tv_buddy::quality::state::RunScope::All,
+            measure_only: false,
+        },
+    )
+    .await
+    .expect("全量运行");
+    assert!(!full.paused_by_guard, "{full:?}");
+
+    let status = quality_status(&fixture, &auth).await;
+    assert_eq!(
+        status["guard"]["quality_tripped"], false,
+        "全量校验不触发安全阀时必须清除"
+    );
 }
 
 #[tokio::test]

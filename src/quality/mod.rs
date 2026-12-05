@@ -11,3 +11,8 @@ pub mod store;
 
 pub mod schedule;
 pub mod state;
+
+/// `quality_meta` 键：最近一次触发安全阀的来源。
+pub const GUARD_TRIPPED_KIND: &str = "guard_tripped_kind";
+/// [`GUARD_TRIPPED_KIND`] 的取值：周期校验触发。
+pub const GUARD_TRIPPED_QUALITY: &str = "quality";

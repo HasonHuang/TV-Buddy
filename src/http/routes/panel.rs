@@ -248,7 +248,13 @@ pub async fn put_config(
     let mut config: config::Config = serde_json::from_value(body)
         .map_err(|err| ApiError::bad_request(format!("配置格式错误: {err}")))?;
     // 全量保存是管理员操作：模式或上游地址真正变化的频道转入手工来源。
-    crate::config::model::Config::mark_manual_mode_changes(&state.snapshot(), &mut config);
+    let previous = state.snapshot();
+    crate::config::model::Config::mark_manual_mode_changes(&previous, &mut config);
+    // 关闭质量校验、关闭安全阀或调整安全阀参数后，旧的暂停提示不再成立。
+    let reset_guard = previous.quality.enabled != config.quality.enabled
+        || previous.quality.guard_enabled != config.quality.guard_enabled
+        || previous.quality.max_remove_ratio != config.quality.max_remove_ratio
+        || previous.quality.min_remove_count != config.quality.min_remove_count;
     // 先校验原始输入。`normalize` 是安全网，不能把本应拒绝的组合静默修复。
     if let Err(err) = config::validate(&config) {
         return Err(ApiError::bad_request(format!("配置不合法: {err}")));
@@ -267,6 +273,14 @@ pub async fn put_config(
             return Err(ApiError::internal(format!("保存失败: {err}")));
         }
     };
+
+    if reset_guard {
+        let _ = state.quality_store.meta_set("guard_tripped_at", "");
+        let _ = state
+            .quality_store
+            .meta_set(crate::quality::GUARD_TRIPPED_KIND, "");
+        state.sources.clear_guard_pause();
+    }
 
     tracing::info!("配置已保存并生效");
     Ok(Json(json!({ "ok": true, "revision": revision })))

@@ -247,6 +247,20 @@ pub async fn update_source(
                 .update_status(&id, |status| status.last_try = 0);
         }
     }
+    // 关闭源级门控后，旧的暂停状态不再成立。
+    let gate_was_on = existing
+        .quality
+        .as_ref()
+        .and_then(|quality| quality.enabled)
+        .unwrap_or(true);
+    let gate_is_on = source
+        .quality
+        .as_ref()
+        .and_then(|quality| quality.enabled)
+        .unwrap_or(true);
+    if gate_was_on && !gate_is_on {
+        state.sources.update_status(&id, clear_gate);
+    }
     Ok(Json(json!({
         "ok": true,
         "source": source,

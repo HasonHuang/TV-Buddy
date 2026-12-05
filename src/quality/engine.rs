@@ -466,14 +466,26 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
             .to_string(),
         ),
     ];
-    meta.push((
-        "guard_tripped_at".to_string(),
-        if paused {
-            now.to_string()
-        } else {
-            String::new()
-        },
-    ));
+    // 只有触发安全阀或全量校验才更新全局记录。
+    // 小范围校验不触发安全阀时，不能清除其他范围留下的告警。
+    if paused || matches!(spec.scope, RunScope::All) {
+        meta.push((
+            "guard_tripped_at".to_string(),
+            if paused {
+                now.to_string()
+            } else {
+                String::new()
+            },
+        ));
+        meta.push((
+            crate::quality::GUARD_TRIPPED_KIND.to_string(),
+            if paused {
+                crate::quality::GUARD_TRIPPED_QUALITY.to_string()
+            } else {
+                String::new()
+            },
+        ));
+    }
 
     let manual_entries = if removals.is_empty() || measure_only {
         state.commit_quality_results(&meta, results, |config, results| {

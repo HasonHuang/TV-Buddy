@@ -226,6 +226,8 @@ export type QualityStatus = {
     max_remove_ratio: number;
     min_remove_count: number;
     tripped: boolean;
+    quality_tripped: boolean;
+    sync_tripped: boolean;
   };
   ffprobe: {
     installed: boolean;

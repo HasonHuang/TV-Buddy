@@ -111,6 +111,18 @@ fn run_json(run: &RunState) -> Value {
     })
 }
 
+/// 周期校验触发的安全阀是否仍然有效。
+///
+/// `guard_tripped_kind` 是唯一判据。旧版本没有该键，升级后旧提示不显示。
+fn quality_guard_tripped(state: &AppState) -> bool {
+    state
+        .quality_store
+        .meta_get(crate::quality::GUARD_TRIPPED_KIND)
+        .ok()
+        .flatten()
+        .is_some_and(|value| value == crate::quality::GUARD_TRIPPED_QUALITY)
+}
+
 /// `GET /api/panel/quality/status`。
 pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
     let config = state.snapshot();
@@ -140,6 +152,30 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
             Some(json!({ "id": source.id, "name": source.name, "error": error }))
         })
         .collect();
+    // 同步门控的暂停记在源状态。周期校验的触发记在 quality_meta。
+    let sync_guard_paused = config
+        .playlist
+        .sources
+        .iter()
+        .filter(|source| {
+            source.mode == "sync"
+                && source.enabled
+                && source
+                    .quality
+                    .as_ref()
+                    .and_then(|quality| quality.enabled)
+                    .unwrap_or(true)
+        })
+        .any(|source| {
+            statuses
+                .get(&source.id)
+                .is_some_and(|status| status.gate_paused && status.gate_pause_reason == "guard")
+        });
+    // 关闭质量校验或安全阀后，旧触发记录不再提示。
+    let quality_tripped =
+        config.quality.enabled && config.quality.guard_enabled && quality_guard_tripped(&state);
+    let sync_tripped = config.quality.enabled && config.quality.guard_enabled && sync_guard_paused;
+    let tripped = quality_tripped || sync_tripped;
     Json(json!({
         "enabled": config.quality.enabled,
         "quality_enabled": config.quality.enabled,
@@ -172,7 +208,9 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
             "enabled": config.quality.guard_enabled,
             "max_remove_ratio": config.quality.max_remove_ratio,
             "min_remove_count": config.quality.min_remove_count,
-            "tripped": state.quality_store.meta_get("guard_tripped_at").ok().flatten().is_some_and(|value| !value.is_empty()),
+            "tripped": tripped,
+            "quality_tripped": quality_tripped,
+            "sync_tripped": sync_tripped,
         },
     }))
 }

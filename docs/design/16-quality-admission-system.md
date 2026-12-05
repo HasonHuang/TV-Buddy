@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 );
 ```
 
-键：`last_run_at`、`last_run_id`、`last_run_summary`、`next_run_at`、`guard_tripped_at`。
+键：`last_run_at`、`last_run_id`、`last_run_summary`、`next_run_at`、`guard_tripped_at`、`guard_tripped_kind`。
 
 ### 4.2 保留与清理
 
@@ -322,8 +322,25 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 - 触发时不改变成员，包括新候选准入。
 - 结果记录照常写入。
 - 数量阈值按可移出频道数自适应：3 个及以上且全部失败时取 `min_remove_count` 与 30% 的较小值；部分失败仍按原阈值。
-- `quality_meta.guard_tripped_at` 与 `last_run_summary` 记录。
+- 周期校验的触发记在 `quality_meta.guard_tripped_kind=quality`、`guard_tripped_at` 与 `last_run_summary`。
+- `guard_tripped_kind` 是周期校验告警是否显示的判据。
+- 旧版本没有 `guard_tripped_kind`。升级后旧提示不显示。下一次触发安全阀的校验会重新写入。
+- 同步门控的暂停记在源状态 `gate_paused` 与 `gate_pause_reason`。
+- 状态接口只在质量校验与安全阀都开启时报告 `guard.tripped`。
+- 状态接口用 `guard.quality_tripped` 与 `guard.sync_tripped` 区分来源。
 - 管理员关闭安全阀或调整阈值后重新运行。
+- 保存安全阀设置或关闭质量校验时，清除旧触发记录与源暂停标记。
+- 关闭源级门控时，清除该源的暂停标记与阶段。
+- 同步成功时，源暂停标记自动清除。
+- 小范围校验不触发安全阀时，不清除全量校验留下的告警。
+
+提示消除条件：
+
+- 通用：保存安全阀设置。
+- 周期校验触发：完成一次不触发安全阀的全量校验。
+- 同步门控触发：同步成功。
+
+概览提示提供「查看结果」与「调整规则」。同步触发时增加「查看来源」。提示下方按来源显示处理步骤。
 
 ### 5.5 手工频道
 
@@ -534,7 +551,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 - 页头下方是状态条。状态条显示开关、调度、下次运行、本轮进度与告警数。所有标签共用状态条。
 - 标签为「概览、规则、结果、来源」。标签支持方向键、Home 与 End。
-- 概览按「告警、指标、任务、保护」排列。告警卡直接链接到规则、来源或结果页。
+- 概览按「告警、指标、任务、保护」排列。告警卡直接链接到规则、来源或结果页。安全阀告警提供「查看结果」与「调整规则」；同步触发时增加「查看来源」。提示下方按来源显示处理步骤。
 - 规则页的保存按钮在顶部。有未保存更改时，页面底部出现保存条，规则标签显示圆点。离开规则页、切换侧栏分区或关闭页面时先确认。
 - 结果页把筛选条与结果表放在同一张卡片。搜索输入防抖 250 ms。筛选条件写入地址栏。
 - 来源页显示门控开关、同步阶段、移出率与源操作。抓取错误在来源名下截断显示，悬停可看全文。

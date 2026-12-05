@@ -1087,11 +1087,6 @@ pub async fn sync_locked(
                     status.gate_remaining = 0;
                     status.gate_last_at = now;
                 });
-                if reason == "guard" {
-                    let _ = state
-                        .quality_store
-                        .meta_set("guard_tripped_at", &now.to_string());
-                }
                 tracing::warn!(
                     source = id,
                     reason,

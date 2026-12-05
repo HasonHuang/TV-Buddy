@@ -208,6 +208,41 @@ impl SourceCache {
             &serde_json::to_vec(&snapshot).unwrap_or_default(),
         );
     }
+
+    /// 清除安全阀暂停标记。调整安全阀设置后调用。
+    ///
+    /// 返回是否有改动。没有改动时不落盘。
+    pub fn clear_guard_pause(&self) -> bool {
+        let snapshot = {
+            let mut guard = self
+                .status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut changed = false;
+            for status in guard.values_mut() {
+                if status.gate_paused && status.gate_pause_reason == "guard" {
+                    status.gate_paused = false;
+                    status.gate_pause_reason.clear();
+                    // 阶段也要清。否则来源页显示“已暂停”但没有原因。
+                    status.gate_phase.clear();
+                    changed = true;
+                }
+            }
+            if !changed {
+                return false;
+            }
+            guard.clone()
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = write_atomic(
+            &self.status_path,
+            &serde_json::to_vec(&snapshot).unwrap_or_default(),
+        );
+        true
+    }
 }
 
 fn now_secs() -> u64 {

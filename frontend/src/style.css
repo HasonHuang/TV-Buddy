@@ -2259,8 +2259,22 @@ button.chip[aria-expanded='true']:not(:disabled) {
   overflow-wrap: anywhere;
 }
 
-.quality-warnings li > .quality-link {
+/* 警告动作组：多个链接靠右排列。 */
+.quality-warning-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 12px;
   margin-left: auto;
+}
+
+/* 安全阀处理指引：跟在警告列表下方。 */
+.quality-guard-hint {
+  margin: 10px 0 0;
+  color: var(--text2);
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 
 .quality-link {

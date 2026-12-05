@@ -474,10 +474,19 @@ function OverviewTab({
     tone: string;
     badge: string;
     text: string;
-    action: string;
-    onAction: () => void;
+    actions: Array<{ label: string; onClick: () => void }>;
   }> = [];
   if (status.guard.tripped) {
+    const guardActions = [
+      {
+        label: '查看结果',
+        onClick: () => onOpenResults({ action: 'removal_paused' }),
+      },
+    ];
+    if (status.guard.sync_tripped) {
+      guardActions.push({ label: '查看来源', onClick: onOpenSources });
+    }
+    guardActions.push({ label: '调整规则', onClick: onOpenRules });
     warnings.push({
       key: 'guard',
       tone: 'danger',
@@ -485,8 +494,7 @@ function OverviewTab({
       text: `上一轮移出达到阈值，成员变更已暂停。阈值：${(
         status.guard.max_remove_ratio * 100
       ).toFixed(0)}%，至少 ${status.guard.min_remove_count} 个。`,
-      action: '查看规则',
-      onAction: onOpenRules,
+      actions: guardActions,
     });
   }
   for (const source of status.source_errors) {
@@ -495,8 +503,7 @@ function OverviewTab({
       tone: 'warn',
       badge: '源抓取',
       text: `${source.name || source.id}：${source.error}`,
-      action: '查看来源',
-      onAction: onOpenSources,
+      actions: [{ label: '查看来源', onClick: onOpenSources }],
     });
   }
   if (status.counts.probe_errors_7d > 0) {
@@ -505,8 +512,12 @@ function OverviewTab({
       tone: 'warn',
       badge: '探测错误',
       text: `近 7 天有 ${status.counts.probe_errors_7d} 条探测错误，请检查解析脚本或探测地址。`,
-      action: '查看结果',
-      onAction: () => onOpenResults({ reason: 'probe_error' }),
+      actions: [
+        {
+          label: '查看结果',
+          onClick: () => onOpenResults({ reason: 'probe_error' }),
+        },
+      ],
     });
   }
   return (
@@ -518,12 +529,32 @@ function OverviewTab({
               <li key={item.key}>
                 <Badge tone={item.tone}>{item.badge}</Badge>
                 <span title={item.text}>{item.text}</span>
-                <button type="button" className="quality-link" onClick={item.onAction}>
-                  {item.action}
-                </button>
+                <div className="quality-warning-actions">
+                  {item.actions.map((action) => (
+                    <button
+                      key={action.label}
+                      type="button"
+                      className="quality-link"
+                      onClick={action.onClick}
+                    >
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
               </li>
             ))}
           </ul>
+          {status.guard.tripped ? (
+            <p className="quality-guard-hint">
+              保存安全阀设置后，本提示立即消失。
+              {status.guard.quality_tripped
+                ? ' 校验触发的暂停：先查看结果。符合预期时，调整阈值或关闭安全阀并保存。不符合预期时，修复规则或探测。然后做一次全量校验。全量校验不触发安全阀时，本提示消失。'
+                : ''}
+              {status.guard.sync_tripped
+                ? ' 同步触发的暂停：到来源页查看暂停原因。修复或调整阈值后立即同步。同步成功后，本提示消失。'
+                : ''}
+            </p>
+          ) : null}
         </Card>
       ) : null}
       <div className="stats">
