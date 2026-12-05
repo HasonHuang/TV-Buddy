@@ -80,7 +80,8 @@ LABEL org.opencontainers.image.title="TV Buddy" \
       org.opencontainers.image.source="https://github.com/HasonHuang/TV-Buddy" \
       org.opencontainers.image.licenses="MIT"
 
-# 固定 UID/GID。绑定挂载时便于设置目录属主。
+# 固定 UID/GID。tvbuddy 只存在于镜像内。
+# 可用 compose 的 user: 覆盖。覆盖后，/data 属主必须匹配新用户。
 RUN apk add --no-cache ca-certificates tzdata \
  && if [ "$WITH_FFMPEG" = "1" ]; then apk add --no-cache ffmpeg; fi \
  && addgroup -S -g 10001 tvbuddy \

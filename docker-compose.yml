@@ -20,12 +20,20 @@ services:
       # 仅首次启动生效。留空则生成随机口令。
       TV_BUDDY_INITIAL_PASSWORD: ${TV_BUDDY_INITIAL_PASSWORD:-}
       # RUST_LOG: tv_buddy=debug
+    # 运行用户。默认是镜像内的 tvbuddy，UID/GID 10001。
+    # 以 root 运行。权限过大。不推荐。
+    # user: "0:0"
+    # 使用其他用户。宿主数据目录必须归该 UID/GID 所有。
+    # user: "${TV_BUDDY_UID:-10001}:${TV_BUDDY_GID:-10001}"
     volumes:
       # 数据库、日志、缓存与初始口令都在 /data。
-      # 默认使用命名卷 tv-buddy-data。
-      # 要改用宿主机目录，设置 TV_BUDDY_DATA。该值必须是绝对路径。
+      # 默认使用命名卷 tv-buddy-data。Docker 初始化空卷。首次启动不需要 chown。
+      # 要改用宿主机目录，设置 TV_BUDDY_DATA。值必须是绝对路径。
       # 例：TV_BUDDY_DATA=/opt/tv-buddy/data docker compose up -d
-      # 先创建目录并设置属主：sudo mkdir -p /opt/tv-buddy/data && sudo chown -R 10001:10001 /opt/tv-buddy/data
+      # 绑定挂载前，创建目录并设置数字属主：
+      #   sudo install -d -o 10001 -g 10001 /opt/tv-buddy/data
+      # tvbuddy 与 10001 只存在于容器内。宿主机不需要创建同名用户。
+      # SELinux 主机：给挂载加 :Z。
       - ${TV_BUDDY_DATA:-tv-buddy-data}:/data
     logging:
       # 限制 Docker 日志占用，避免占满磁盘。

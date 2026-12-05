@@ -1,6 +1,6 @@
 # 02 · Docker 部署
 
-> 状态：操作指南 ｜ 最后更新：2026-11-22
+> 状态：操作指南 ｜ 最后更新：2026-12-05
 > 适用：已有 Docker Engine 与 Compose v2 的 Linux 主机。
 > 相关：[`README.md`](README.md)、[`03-nginx.md`](03-nginx.md)、[`05-operations.md`](05-operations.md)、[`06-backup.md`](06-backup.md)
 
@@ -118,11 +118,11 @@ docker compose restart   # 让现有会话失效。本版起，新口令在下�
 
 容器内数据目录固定为 `/data`。不要挂载 `/opt/tv-buddy`：该目录存放二进制。挂载会覆盖二进制，容器无法启动。
 
-默认使用命名卷 `tv-buddy-data`。要改用宿主机目录，先创建目录并设置属主：
+默认使用命名卷 `tv-buddy-data`。Docker 初始化空卷。首次启动不需要 chown。
+要改用宿主机目录，先创建目录并设置数字属主：
 
 ```bash
-sudo mkdir -p /opt/tv-buddy/data
-sudo chown -R 10001:10001 /opt/tv-buddy/data
+sudo install -d -o 10001 -g 10001 /opt/tv-buddy/data
 ```
 
 然后在 `.env` 文件写入：
@@ -147,7 +147,42 @@ docker compose up -d
 
 `TV_BUDDY_DATA` 必须是绝对路径。也可只在单条命令中设置：`TV_BUDDY_DATA=/opt/tv-buddy/data docker compose up -d`。
 
-容器用户是 `tvbuddy`，UID/GID 为 `10001`。目录属主错误时，容器会启动失败或无法写数据库。
+容器用户是 `tvbuddy`，UID/GID 为 `10001`。
+该用户只存在于镜像内。宿主机不需要创建同名用户。
+`10001:10001` 是数字 UID/GID。`ls -l` 显示数字属主是正常现象。
+SELinux 主机使用绑定挂载时，给挂载加 `:Z`。多个容器共享同一目录时用 `:z`。
+目录属主错误时，容器启动失败。日志包含 `打开数据库失败: /data/tv-buddy.db`、`unable to open database file` 与 `Error code 14`。
+
+### 3.5 运行用户
+
+默认运行用户是容器内的 `tvbuddy`，UID/GID `10001`。宿主机不需要创建该用户。
+
+| 需求 | `user:` | 数据目录 |
+| --- | --- | --- |
+| 默认。推荐 | 不设置 | 命名卷不需要 chown。绑定挂载执行 `sudo install -d -o 10001 -g 10001 <目录>` |
+| 其他用户 | `"1000:1000"` | 绑定挂载的属主改为 `1000:1000`。命名卷先改卷内属主 |
+| root | `"0:0"` | 不需要 chown。权限过大。不推荐 |
+
+在 compose 文件的 `services.tv-buddy` 下设置 `user:`。
+
+root 运行时，进程是 root。子进程也是 root，例如 ffmpeg 与 python3。数据库与日志文件归 root。改回非 root 前，重新执行 chown。只在临时排障时使用 root。
+
+自定义 UID 与命名卷：先改卷内容属主。
+
+```bash
+docker run --rm --user 0 --entrypoint chown \
+  -v tv-buddy-data:/data hason666/tv-buddy:latest -R <UID>:<GID> /data
+```
+
+修改已有部署的运行用户：先停止服务。再改数据目录属主。然后修改 `user:`。最后启动服务。
+
+```bash
+docker compose stop
+sudo chown -R <UID>:<GID> <数据目录>
+docker compose up -d
+```
+
+如果跳过 chown，旧数据库文件权限是 `0600`。新用户不能写。
 
 ## 4. 镜像构建
 
@@ -298,6 +333,8 @@ docker compose logs -f --tail=200
 | --- | --- | --- |
 | 容器启动后退出 | 数据库权限、端口或配置错误 | `docker compose logs --tail=200` |
 | 绑定挂载无法写入 | 目录属主不是 `10001:10001` | `sudo chown -R 10001:10001 <目录>` |
+| 日志出现 `unable to open database file` 或 `Error code 14` | 容器用户不能写 `/data`。绑定挂载目录属主错误是常见原因 | 绑定挂载：`sudo chown -R 10001:10001 <目录>`。命名卷：改卷内 `/data` 的属主 |
+| SELinux 主机仍不能写入 | SELinux 标签阻止容器写目录 | 给挂载加 `:Z`。多个容器共享时用 `:z` |
 | 找不到初始口令文件 | 首次启动未完成，或数据卷错误 | 检查日志与 `/data/cache/`。文件只在首次启动生成 |
 | 面板无法访问 | 端口未映射或防火墙 | `docker compose ps`、`docker port tv-buddy`、防火墙规则 |
 | NGINX 返回 502 | upstream 地址错误，或不在同一网络 | 宿主机用 `127.0.0.1:9900`；同网络用 `tv-buddy:9900` |

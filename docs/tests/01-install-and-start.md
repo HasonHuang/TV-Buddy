@@ -391,7 +391,7 @@ cat /opt/tv-buddy/tv-buddy.pid 2>/dev/null || echo "无 PID 文件"
 
 补充规则：
 
-- 库打不开时，进程带上下文 `打开数据库失败: <path>` 退出（`src/db.rs:32-33`）。
+- 库打不开时，进程带上下文 `打开数据库失败: <path>` 退出。权限类错误还输出一条提示。提示包含 `sudo chown -R 10001:10001 <宿主目录>`。
 - 库里的配置记录解析失败时，进程带上下文 `配置记录解析失败` 退出（`src/config/store.rs:39`）。
 - 端口绑不上时，进程带上下文 `监听失败: <bind>` 退出（`src/main.rs:86-88`）。
 - 配置存于 SQLite（`tv-buddy.db`）。库打不开或 JSON 解析失败时直接报错。

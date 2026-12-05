@@ -162,6 +162,10 @@ sudo chown -R 10001:10001 /opt/tv-buddy/data
 docker compose start
 ```
 
+`10001:10001` 是容器内的数字 UID/GID。宿主机不需要创建该用户。
+恢复后必须改属主。否则容器启动报 `unable to open database file`。
+属主必须匹配容器运行用户。自定义 `user:` 时，使用对应的 UID:GID。
+
 ## 5. 检查与存放
 
 恢复后检查：

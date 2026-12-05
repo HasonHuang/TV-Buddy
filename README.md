@@ -247,7 +247,7 @@ docker run -d --name tv-buddy \
 | --- | --- |
 | 数据目录 | `/data`（数据库、缓存、初始口令文件） |
 | 端口 | `9900` |
-| 运行用户 | `tvbuddy`，UID/GID `10001` |
+| 运行用户 | 容器内用户 `tvbuddy`，UID/GID `10001`。宿主机不需要同名用户 |
 | 健康检查 | `GET http://127.0.0.1:9900/api/health` |
 | 版本号 | `--build-arg TV_BUDDY_VERSION=<版本>`，默认 `dev` |
 | ffmpeg | 默认不装。需要 DASH 录制或素材转换时加 `--build-arg WITH_FFMPEG=1`，或在面板安装 |
@@ -258,13 +258,17 @@ docker run -d --name tv-buddy \
 docker exec tv-buddy cat /data/cache/admin_initial_credentials.txt
 ```
 
-用绑定挂载代替命名卷时，先让目录归 `10001:10001`：
+用绑定挂载代替命名卷时，先创建目录并设置数字属主：
 
 ```bash
-sudo mkdir -p /srv/tv-buddy
-sudo chown -R 10001:10001 /srv/tv-buddy
+sudo install -d -o 10001 -g 10001 /srv/tv-buddy
 docker run -d --name tv-buddy -p 9900:9900 -v /srv/tv-buddy:/data tv-buddy
 ```
+
+`tvbuddy` 与 `10001` 只存在于容器内。宿主机不需要创建该用户。
+`ls -l` 显示 `10001 10001` 是正常现象。
+默认命名卷由 Docker 初始化。首次启动不需要 chown。只有绑定挂载需要设置属主。
+SELinux 主机使用绑定挂载时，给挂载加 `:Z`。多个容器共享同一目录时用 `:z`。
 
 `tests/manual/local/docker-compose.yml` 复用同一份 `Dockerfile` 的 `local-test` 目标，验证安装流程。
 
@@ -296,7 +300,7 @@ docker compose exec tv-buddy cat /data/cache/admin_initial_credentials.txt
 改端口：
 
 ```bash
-TV_BUDDY_PORT=8080=8080 docker compose up -d
+TV_BUDDY_PORT=8080 docker compose up -d
 ```
 
 首次启动可用环境变量指定口令：`TV_BUDDY_INITIAL_PASSWORD='你的口令' docker compose up -d`。它只在首次启动、用户表为空时生效。已有数据卷不会改口令。
@@ -327,15 +331,44 @@ docker compose down
 
 加 `-v` 会同时删除数据卷。只在确认要清空数据时使用。
 
-用绑定挂载代替命名卷时，先设置目录属主，再设置 `TV_BUDDY_DATA`：
+用绑定挂载代替命名卷时，先创建目录并设置数字属主，再设置 `TV_BUDDY_DATA`：
 
 ```bash
-sudo mkdir -p /opt/tv-buddy/data
-sudo chown -R 10001:10001 /opt/tv-buddy/data
+sudo install -d -o 10001 -g 10001 /opt/tv-buddy/data
 TV_BUDDY_DATA=/opt/tv-buddy/data docker compose up -d
 ```
 
 `TV_BUDDY_DATA` 必须是绝对路径。也可写入 `.env` 文件。容器内数据目录固定为 `/data`。不要挂载 `/opt/tv-buddy`：该目录存放二进制。
+SELinux 主机使用绑定挂载时，把挂载改为 `${TV_BUDDY_DATA}:/data:Z`。不要给命名卷加 `:Z`。
+
+#### 运行用户
+
+默认运行用户是容器内的 `tvbuddy`，UID/GID `10001`。宿主机不需要创建该用户。
+
+| 需求 | `user:` | 数据目录 |
+| --- | --- | --- |
+| 默认。推荐 | 不设置 | 命名卷不需要 chown。绑定挂载执行 `sudo install -d -o 10001 -g 10001 <目录>` |
+| 其他用户 | `"1000:1000"` | 绑定挂载的属主改为 `1000:1000`。命名卷先改卷内属主 |
+| root | `"0:0"` | 不需要 chown。权限过大。不推荐 |
+
+root 运行时，进程是 root。子进程也是 root，例如 ffmpeg 与 python3。数据库与日志文件归 root。改回非 root 前，重新执行 chown。只在临时排障时使用 root。
+
+自定义 UID 与命名卷：先改卷内容属主。
+
+```bash
+docker run --rm --user 0 --entrypoint chown \
+  -v tv-buddy-data:/data hason666/tv-buddy:latest -R <UID>:<GID> /data
+```
+
+修改已有部署的运行用户：先停止服务。再改数据目录属主。然后修改 `user:`。最后启动服务。
+
+```bash
+docker compose stop
+sudo chown -R <UID>:<GID> <数据目录>
+docker compose up -d
+```
+
+如果跳过 chown，旧数据库文件权限是 `0600`。新用户不能写。
 
 镜像不含 ffmpeg 与 python3。ffmpeg / ffprobe 可在面板安装，或构建时加 `--build-arg WITH_FFMPEG=1`。面板不安装 python3；EPG 脚本源需要 Python 时，按 [`docs/design/12-python-scripts.md`](docs/design/12-python-scripts.md) 自建镜像并安装 python3（Alpine 下 `apk add --no-cache python3`）。
 
