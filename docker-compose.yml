@@ -17,6 +17,9 @@ services:
     ports:
       - "${TV_BUDDY_PORT:-9900}:9900"
     environment:
+      # 容器时区。影响本地时间。默认 Asia/Shanghai。
+      # 业务时间仍由配置项 server.timezone_offset_hours 决定。
+      TZ: ${TZ:-Asia/Shanghai}
       # 仅首次启动生效。留空则生成随机口令。
       TV_BUDDY_INITIAL_PASSWORD: ${TV_BUDDY_INITIAL_PASSWORD:-}
       # RUST_LOG: tv_buddy=debug
