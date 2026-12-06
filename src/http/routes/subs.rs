@@ -3,7 +3,7 @@
 //! 证据：S-GAP-07。响应形状自定，字段保留目标的 `trace` 结构。
 //! 所有端点都需要管理员会话；只接受 `http`/`https` 源地址。
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Query, State},
@@ -189,6 +189,8 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             unlisted_groups: configured.unlisted_groups.clone(),
             include: configured.include.clone(),
             exclude: configured.exclude.clone(),
+            name_rules: configured.name_rules.clone(),
+            channel_overrides: configured.channel_overrides.clone(),
         })
         .unwrap_or_else(|| PreviewSource {
             group_mode: "keep".into(),
@@ -282,15 +284,30 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     // 与保存时一致：空值按 keep；空映射、非 map 模式的 drop 归一为 keep。
     source.normalize();
     candidate.normalize();
+    source.name_rules = candidate.name_rules.clone();
+    source.channel_overrides = candidate.channel_overrides.clone();
+    if let Err(error) = crate::naming::validate_source(&candidate) {
+        return Err(ApiError::bad_request(format!("{error:#}")));
+    }
 
     // 与「读取分组」同一套抓取参数：请求头、代理、按模式选超时。
     let text = fetch_for(&state, &candidate, &config.playlist).await?;
     let entries = m3u::parse(&text);
-    let result = subs::preview(
+    let want_channels = body
+        .get("want_channels")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let row_limit = if want_channels {
+        subs::PREVIEW_ROW_LIMIT
+    } else {
+        0
+    };
+    let result = subs::preview_with_rows(
         &entries,
         &source,
         &config.playlist.global_exclude,
         SAMPLE_LIMIT,
+        row_limit,
     );
 
     let sample: Vec<Value> = result
@@ -309,6 +326,87 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         .iter()
         .map(|count| json!({ "name": count.name, "count": count.count }))
         .collect();
+    let name_sample: Vec<Value> = result
+        .name_sample
+        .iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "final_name": item.final_name,
+                "rule": item.rule,
+                "group": item.group,
+                "tvg_id": item.tvg_id,
+                "from_override": item.from_override,
+            })
+        })
+        .collect();
+
+    let existing_channels: HashMap<String, &crate::config::model::Channel> =
+        if candidate.mode == "sync" {
+            config
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .filter(|channel| channel.source_id == candidate.id)
+                .map(|channel| (crate::naming::channel_rule_key(channel), channel))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let channels: Vec<Value> = result
+        .rows
+        .iter()
+        .map(|row| {
+            let existing = existing_channels.get(&row.key).copied();
+            let fixed = existing.is_some_and(|channel| !channel.sync_follow);
+            let current_name = existing.map(|channel| channel.name.clone());
+            json!({
+                "key": row.key,
+                "raw_name": row.raw_name,
+                "base_name": row.base_name,
+                "final_name": row.final_name,
+                "group": row.group,
+                "original_group": row.original_group,
+                "tvg_id": row.tvg_id,
+                "url_hash": row.url_hash,
+                "base_state": row.base_state,
+                "state": row.state,
+                "action": row.action,
+                "rule": row.rule,
+                "name_from_channel": row.name_from_channel,
+                "empty_name": row.empty_name,
+                "fixed": fixed,
+                "current_name": current_name,
+            })
+        })
+        .collect();
+
+    let mut warnings = Vec::new();
+    if result.orphan > 0 {
+        warnings.push(format!(
+            "有 {} 条频道设置未匹配当前源，上游可能已改名或删除",
+            result.orphan
+        ));
+    }
+    if result.ambiguous > 0 {
+        warnings.push(format!(
+            "有 {} 个频道存在多条匹配设置，未应用",
+            result.ambiguous
+        ));
+    }
+    if result.empty_name > 0 {
+        warnings.push(format!(
+            "有 {} 条名称规则结果为空，已回退原名",
+            result.empty_name
+        ));
+    }
+    if result.truncated {
+        warnings.push(format!(
+            "源里共 {} 条频道，只显示前 {} 条；请用分组或文本过滤缩小范围",
+            result.channel_total,
+            subs::PREVIEW_ROW_LIMIT
+        ));
+    }
 
     // 托管源：用同一份抓取结果给出同步差异。不写配置，不写状态。
     let sync = if candidate.mode == "sync" {
@@ -341,9 +439,33 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         None
     };
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "kept": result.kept,
+        "members": result.members,
+        "visible": result.visible,
+        "output_excluded": result.output_excluded,
+        "kept_rescued": result.channel_kept,
         "sample": sample,
+        "name_sample": name_sample,
+        "counts": {
+            "total": result.trace.total,
+            "after_group": result.trace.after_group,
+            "after_global_exclude": result.trace.after_global_exclude,
+            "after_include": result.trace.after_include,
+            "after_exclude": result.trace.after_exclude,
+            "members": result.members,
+            "visible": result.visible,
+            "output_excluded": result.output_excluded,
+            "kept_rescued": result.channel_kept,
+            "name_changed": result.name_changed,
+            "empty_name": result.empty_name,
+            "ambiguous": result.ambiguous,
+            "orphan": result.orphan,
+            "rule_hits": result.rule_hits,
+        },
+        "warnings": warnings,
+        "channel_total": result.channel_total,
+        "channels_truncated": result.truncated,
         "sync": sync,
         "trace": {
             "total": result.trace.total,
@@ -354,7 +476,11 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             "dropped_groups": result.dropped_groups,
             "out_groups": out_groups,
         },
-    })))
+    });
+    if want_channels {
+        payload["channels"] = json!(channels);
+    }
+    Ok(Json(payload))
 }
 
 /// `GET /api/panel/subs/status`——目标面板路径，需要会话。

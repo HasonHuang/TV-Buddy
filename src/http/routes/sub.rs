@@ -152,6 +152,7 @@ async fn aggregate_sources(
     let mut extra = String::new();
     // 只把该用户可见的本地地址放进去重集合。
     let mut seen: HashSet<String> = HashSet::new();
+    let output = crate::naming::OutputIndex::new(config);
     for group in &config.groups {
         if group.access == "archived" || !user.can_see_group(&group.id) {
             continue;
@@ -161,7 +162,7 @@ async fn aggregate_sources(
                 continue;
             }
             let url = channel.url.trim();
-            if !url.is_empty() {
+            if !url.is_empty() && !output.hidden(channel) {
                 seen.insert(url.to_string());
             }
         }
@@ -254,6 +255,7 @@ fn user_epg(state: &Arc<AppState>, token: &str, gzip: bool) -> Response {
         return missing();
     };
 
+    let output = crate::naming::OutputIndex::new(&config);
     let allowed: HashSet<String> = config
         .groups
         .iter()
@@ -263,6 +265,7 @@ fn user_epg(state: &Arc<AppState>, token: &str, gzip: bool) -> Response {
                 .channels
                 .iter()
                 .filter(|channel| user.can_see_channel(&group.id, &channel.id))
+                .filter(|channel| !output.hidden(channel))
                 .map(crate::epg::channel_out_id)
                 .collect::<Vec<_>>()
         })

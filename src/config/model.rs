@@ -1335,6 +1335,9 @@ impl Default for Group {
 pub struct Channel {
     pub id: String,
     pub name: String,
+    /// 上游 `#EXTINF` 原名。名称规则、EPG 匹配与防回流键使用。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source_name: String,
     pub url: String,
     /// 频道级工作模式；缺省表示继承分组。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1383,6 +1386,7 @@ impl Default for Channel {
         Self {
             id: String::new(),
             name: String::new(),
+            source_name: String::new(),
             url: String::new(),
             mode: None,
             headers: Vec::new(),
@@ -1541,6 +1545,51 @@ impl Default for PlaylistCfg {
     }
 }
 
+/// 源级名称规则。按序首条命中。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NameRule {
+    /// `literal`、`contains`、`wildcard` 或 `regex`。空值按 `literal`。
+    pub kind: String,
+    pub pattern: String,
+    /// 允许空串。结果为空时回退上游原名。
+    pub replacement: String,
+}
+
+impl Default for NameRule {
+    fn default() -> Self {
+        Self {
+            kind: "literal".into(),
+            pattern: String::new(),
+            replacement: String::new(),
+        }
+    }
+}
+
+/// 频道级名称覆盖与输出动作。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ChannelOverride {
+    /// 保存时的上游 `tvg-id`，小写。可空。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tvg_id: String,
+    /// 保存时的上游原名。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 保存时的上游原分组。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// URL 的 SHA-256 十六进制。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url_hash: String,
+    /// 频道级精确新名称。空表示不覆盖。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    /// `default`、`keep` 或 `exclude`。空按 `default`。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub action: String,
+}
+
 /// `[[playlist.sources]]`——聚合源。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1590,6 +1639,12 @@ pub struct PlaylistSource {
     pub merge_into: BTreeMap<String, String>,
     /// 上游分组名 → 新组名。显式合并到新组；同名的新组合并为一组。
     pub merge_new: BTreeMap<String, String>,
+    /// 源级名称规则。按序首条命中。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub name_rules: Vec<NameRule>,
+    /// 规则键 → 频道级名称与输出动作。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_overrides: BTreeMap<String, ChannelOverride>,
     /// 源级质量规则覆盖。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityOverride>,
@@ -1623,6 +1678,48 @@ impl PlaylistSource {
         if self.unlisted_groups.trim().is_empty() {
             self.unlisted_groups = "keep".to_string();
         }
+        for rule in &mut self.name_rules {
+            rule.kind = rule
+                .kind
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect();
+            if rule.kind.is_empty() {
+                rule.kind = "literal".to_string();
+            }
+            rule.pattern = rule.pattern.chars().filter(|ch| !ch.is_control()).collect();
+            rule.replacement = rule
+                .replacement
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect();
+        }
+        let overrides = std::mem::take(&mut self.channel_overrides);
+        let mut normalized = BTreeMap::new();
+        for (key, mut item) in overrides {
+            let key = key.trim().to_string();
+            item.tvg_id = item.tvg_id.trim().to_lowercase();
+            item.name = item.name.trim().to_string();
+            item.group = item.group.trim().to_string();
+            item.url_hash = item.url_hash.trim().to_lowercase();
+            item.action = item.action.trim().to_lowercase();
+            if item.action == "default" {
+                item.action.clear();
+            }
+            if let Some(name) = item.new_name.take() {
+                let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    item.new_name = Some(name);
+                }
+            }
+            if !key.is_empty() && (item.new_name.is_some() || !item.action.is_empty()) {
+                normalized.insert(key, item);
+            }
+        }
+        self.channel_overrides = normalized;
     }
 }
 
@@ -1653,6 +1750,8 @@ impl Default for PlaylistSource {
             max_channels: 0,
             merge_into: BTreeMap::new(),
             merge_new: BTreeMap::new(),
+            name_rules: Vec::new(),
+            channel_overrides: BTreeMap::new(),
             quality: None,
             extra: Extra::new(),
         }
@@ -2123,6 +2222,35 @@ mod tests {
         assert_eq!(cache.ttl.segment_secs, 0);
         assert_eq!(cache.gc.max_age_secs, 1_800);
         assert_eq!(cache.segments.per_channel_max, 0);
+    }
+
+    #[test]
+    fn old_source_config_lacks_name_fields_and_roundtrips() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "playlist": { "sources": [{
+                "id": "s1", "name": "旧源", "url": "http://up/a.m3u", "enabled": true
+            }] },
+            "groups": [{
+                "id": "g1", "name": "组", "channels": [{
+                    "id": "c1", "name": "频道", "url": "http://up/c.m3u8"
+                }]
+            }]
+        }))
+        .expect("解析旧配置");
+        assert!(config.playlist.sources[0].name_rules.is_empty());
+        assert!(config.playlist.sources[0].channel_overrides.is_empty());
+        assert!(config.groups[0].channels[0].source_name.is_empty());
+        config.normalize();
+        let encoded = serde_json::to_value(&config).expect("序列化");
+        assert!(encoded["playlist"]["sources"][0]
+            .get("name_rules")
+            .is_none());
+        assert!(encoded["playlist"]["sources"][0]
+            .get("channel_overrides")
+            .is_none());
+        assert!(encoded["groups"][0]["channels"][0]
+            .get("source_name")
+            .is_none());
     }
 
     #[test]

@@ -30,6 +30,7 @@ image-webp = "0.2.4"
 png = "0.17.16"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rand = "0.8"
+regex = "1"
 roxmltree = "0.20"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "socks"] }

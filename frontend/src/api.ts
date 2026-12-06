@@ -364,6 +364,113 @@ export function previewQualitySchedule(input: {
   return api<{ times: number[] }>('POST', '/quality/schedule/preview', input);
 }
 
+/** 源级名称规则。 */
+export type NameRule = {
+  /** `literal`、`contains`、`wildcard` 或 `regex`。 */
+  kind: string;
+  pattern: string;
+  replacement: string;
+};
+
+/** 频道级名称覆盖与输出动作。 */
+export type ChannelOverride = {
+  tvg_id?: string;
+  name?: string;
+  group?: string;
+  url_hash?: string;
+  new_name?: string | null;
+  /** `default`、`keep` 或 `exclude`。 */
+  action?: string;
+};
+
+/** 预检返回的逐频道行。 */
+export type PreviewChannel = {
+  key: string;
+  raw_name: string;
+  base_name: string;
+  final_name: string;
+  group: string;
+  original_group: string;
+  tvg_id: string;
+  url_hash: string;
+  base_state: string;
+  state: string;
+  action: string;
+  rule: number | null;
+  name_from_channel: boolean;
+  empty_name: boolean;
+  fixed: boolean;
+  current_name: string | null;
+};
+
+export type PreviewNameSample = {
+  name: string;
+  final_name: string;
+  rule: number | null;
+  group: string;
+  tvg_id: string;
+  from_override: boolean;
+};
+
+export type PreviewCounts = {
+  total: number;
+  after_group: number;
+  after_global_exclude: number;
+  after_include: number;
+  after_exclude: number;
+  members: number;
+  visible: number;
+  output_excluded: number;
+  kept_rescued: number;
+  name_changed: number;
+  empty_name: number;
+  ambiguous: number;
+  orphan: number;
+  rule_hits: number[];
+};
+
+export type PreviewSync = {
+  add: number;
+  update: number;
+  remove: number;
+  groups_add: number;
+  groups_remove: number;
+  groups_rename: number;
+  skipped_duplicates: number;
+  guard: {
+    over_limit: boolean;
+    empty: boolean;
+    max_channels: number;
+    allow_empty: boolean;
+  };
+};
+
+/** `/api/panel/subs/preview` 的响应。 */
+export type SubsPreview = {
+  kept: number;
+  members: number;
+  visible: number;
+  output_excluded: number;
+  kept_rescued: number;
+  sample: { name: string; group: string; tvg_id: string }[];
+  name_sample: PreviewNameSample[];
+  counts: PreviewCounts;
+  warnings: string[];
+  channel_total: number;
+  channels_truncated: boolean;
+  channels?: PreviewChannel[];
+  sync?: PreviewSync | null;
+  trace: {
+    total: number;
+    after_group: number;
+    after_global_exclude: number;
+    after_include: number;
+    after_exclude: number;
+    dropped_groups: string[];
+    out_groups: { name: string; count: number }[];
+  };
+};
+
 /** 订阅源配置。字段较多，质量页只读写需要的一小部分。 */
 export type PlaylistSourceConfig = {
   id: string;

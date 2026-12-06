@@ -441,6 +441,8 @@ export function GroupsPage() {
   const [groups, setGroups] = useState<Group[]>([]);
   /** 首次加载。已有数据后的刷新沿用列表，不切回加载占位。 */
   const [loading, setLoading] = useState(true);
+  /** 页头刷新按钮的忙态。 */
+  const [refreshing, setRefreshing] = useState(false);
   /** 频道关键字：匹配频道 ID、名称与源地址。 */
   const [keyword, setKeyword] = useState('');
   /** 分组筛选：分组 id；空串表示全部分组。 */
@@ -493,10 +495,6 @@ export function GroupsPage() {
   const [selectedChannels, setSelectedChannels] = useState<{ gid: string; cid: string }[]>([]);
   /** 已折叠的分组 id。只影响本页显示，不写回配置。 */
   const [collapsed, setCollapsed] = useState<string[]>([]);
-  /** 展开「更多」操作的分组 id。空串表示没有。 */
-  const [groupMenu, setGroupMenu] = useState('');
-  /** 展开「更多」操作的频道。键为 `gid/cid`。 */
-  const [channelMenu, setChannelMenu] = useState('');
   /** 正在拖动的分组 id。为空表示没有拖动。 */
   const [dragging, setDragging] = useState('');
   /** 正在拖动的频道。只允许在同一分组内排序。 */
@@ -524,12 +522,6 @@ export function GroupsPage() {
     if (active && !searching.current) setCollapsed([]);
     searching.current = active;
   }, [keyword]);
-
-  // 筛选变化后，已展开的行可能被隐藏。收起行内操作，避免留下悬空状态。
-  useEffect(() => {
-    setGroupMenu('');
-    setChannelMenu('');
-  }, [keyword, groupFilter, accessFilter]);
 
   // 分组被删除后，清掉失效的分组筛选。
   useEffect(() => {
@@ -573,6 +565,17 @@ export function GroupsPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 页头刷新：重读列表、探测与来源，并更新质量徽章。 */
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await load();
+      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   // 质量结果单独读取。接口关闭或失败时不提示，分组页照常可用。
   // 质量页改变结果后广播事件，这里重新拉取徽章数据。
@@ -794,12 +797,19 @@ export function GroupsPage() {
       return true;
     });
 
-  /** 拖动排序：把分组 `gid` 插到目标分组 `targetGid` 的前面或后面。 */
-  const moveGroupTo = (gid: string, targetGid: string, after: boolean) =>
+  /** 拖动或置顶排序：`targetGid` 为空表示把分组移到第一位。 */
+  const moveGroupTo = (gid: string, targetGid: string | null, after = false) =>
     reorder((list) => {
       const from = list.findIndex((item) => item.id === gid);
+      if (from < 0) return false;
+      if (targetGid === null) {
+        if (from === 0) return false;
+        const [moved] = list.splice(from, 1);
+        list.unshift(moved);
+        return true;
+      }
       const to = list.findIndex((item) => item.id === targetGid);
-      if (from < 0 || to < 0 || from === to) return false;
+      if (to < 0 || from === to) return false;
       const [moved] = list.splice(from, 1);
       const at = to > from ? to - 1 : to;
       list.splice(at + (after ? 1 : 0), 0, moved);
@@ -947,24 +957,9 @@ export function GroupsPage() {
 
   /** 折叠或展开一个分组的频道列表。 */
   const toggleCollapsed = (gid: string) => {
-    setGroupMenu('');
-    setChannelMenu('');
     setCollapsed((current) =>
       current.includes(gid) ? current.filter((item) => item !== gid) : [...current, gid],
     );
-  };
-
-  /** 打开一个分组的「更多」操作；同时收起其他行。 */
-  const toggleGroupMenu = (gid: string) => {
-    setGroupMenu((current) => (current === gid ? '' : gid));
-    setChannelMenu('');
-  };
-
-  /** 打开一个频道的「更多」操作；同时收起其他行。 */
-  const toggleChannelMenu = (gid: string, cid: string) => {
-    const key = `${gid}/${cid}`;
-    setChannelMenu((current) => (current === key ? '' : key));
-    setGroupMenu('');
   };
 
   /** 批量导出：逐个 `GET /groups/{gid}/export`，合成一个 JSON 数组。 */
@@ -1160,6 +1155,15 @@ export function GroupsPage() {
       <PageHead icon="groups" title="分组管理" sub="管理直播分组与频道">
         <button
           className="ghost"
+          title="重新读取分组、频道、探测状态与来源名称"
+          disabled={loading || refreshing}
+          onClick={() => void refresh()}
+        >
+          <Icon name="refresh" size={14} />
+          {refreshing ? '刷新中…' : '刷新'}
+        </button>
+        <button
+          className="ghost"
           title="从 M3U 文本导入分组与频道"
           onClick={() => {
             setImporting({ kind: 'm3u', force: false });
@@ -1207,8 +1211,6 @@ export function GroupsPage() {
             setMulti(!multi);
             setSelected([]);
             setSelectedChannels([]);
-            setGroupMenu('');
-            setChannelMenu('');
           }}
         >
           <Icon name="check" size={14} />
@@ -1320,7 +1322,6 @@ export function GroupsPage() {
         // 排序按 `groups` 的绝对下标；搜索过滤时也不会错位。
         const groupIndex = groups.indexOf(group);
         const isCollapsed = collapsed.includes(group.id);
-        const groupMenuOpen = groupMenu === group.id;
         const counts = qualityCounts(channels, quality, group.id);
         return (
           <div
@@ -1447,13 +1448,19 @@ export function GroupsPage() {
                     <div className="sort-group" role="group" aria-label="调整分组顺序">
                       <button
                         className="icon-btn"
+                        disabled={groupIndex === 0}
+                        title="置顶分组"
+                        aria-label="置顶分组"
+                        onClick={() => void moveGroupTo(group.id, null)}
+                      >
+                        <Icon name="pin" size={12} />
+                      </button>
+                      <button
+                        className="icon-btn"
                         disabled={groupIndex <= 0}
                         title="上移分组"
                         aria-label="上移分组"
-                        onClick={() => {
-                          setGroupMenu('');
-                          void moveGroup(group.id, -1);
-                        }}
+                        onClick={() => void moveGroup(group.id, -1)}
                       >
                         <Icon name="up" size={12} />
                       </button>
@@ -1462,10 +1469,7 @@ export function GroupsPage() {
                         disabled={groupIndex >= groups.length - 1}
                         title="下移分组"
                         aria-label="下移分组"
-                        onClick={() => {
-                          setGroupMenu('');
-                          void moveGroup(group.id, 1);
-                        }}
+                        onClick={() => void moveGroup(group.id, 1)}
                       >
                         <Icon name="down" size={12} />
                       </button>
@@ -1483,20 +1487,14 @@ export function GroupsPage() {
                           : '复制该分组的 M3U 链接'
                       }
                       disabled={group.access === 'archived'}
-                      onClick={() => {
-                        setGroupMenu('');
-                        void copyGroupPlaylist(group);
-                      }}
+                      onClick={() => void copyGroupPlaylist(group)}
                     >
                       <Icon name="copy" size={13} />
                     </button>
                     <button
                       className="chip"
                       aria-label="编辑分组"
-                      onClick={() => {
-                        setGroupMenu('');
-                        openGroup(group);
-                      }}
+                      onClick={() => openGroup(group)}
                     >
                       编辑
                     </button>
@@ -1504,10 +1502,7 @@ export function GroupsPage() {
                       <button
                         className="chip"
                         title="断开来源关系，内容保留"
-                        onClick={() => {
-                          setGroupMenu('');
-                          void detach('group', group.id);
-                        }}
+                        onClick={() => void detach('group', group.id)}
                       >
                         <Icon name="link" size={12} />
                         断开订阅
@@ -1516,23 +1511,25 @@ export function GroupsPage() {
                     <button
                       className="chip primary"
                       aria-label="新增频道"
-                      onClick={() => {
-                        setGroupMenu('');
-                        openChannel(group.id);
-                      }}
+                      onClick={() => openChannel(group.id)}
                     >
                       <Icon name="plus" size={13} />
                       频道
                     </button>
                     <button
-                      className="chip icon-only"
-                      title="更多分组操作"
-                      aria-label="更多分组操作"
-                      aria-expanded={groupMenuOpen}
-                      aria-controls={`group-more-${group.id}`}
-                      onClick={() => toggleGroupMenu(group.id)}
+                      className="chip danger-text"
+                      title="删除这个分组"
+                      aria-label={`删除分组 ${group.name || group.id}`}
+                      onClick={() =>
+                        setRemoving({
+                          kind: 'group',
+                          gid: group.id,
+                          label: group.name || group.id,
+                        })
+                      }
                     >
-                      <Icon name="more" size={14} />
+                      <Icon name="trash" size={12} />
+                      删除
                     </button>
                   </>
                 )}
@@ -1546,33 +1543,6 @@ export function GroupsPage() {
                   <Icon name="down" size={13} className={isCollapsed ? 'folded' : ''} />
                 </button>
               </div>
-              {!multi && groupMenuOpen && (
-                <div
-                  className="row-more group-more"
-                  id={`group-more-${group.id}`}
-                  role="group"
-                  aria-label="更多分组操作"
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  <span className="spacer" />
-                  <span className="row-more-label">危险操作</span>
-                  <button
-                    className="chip danger-text"
-                    aria-label="删除分组"
-                    onClick={() => {
-                      setGroupMenu('');
-                      setRemoving({
-                        kind: 'group',
-                        gid: group.id,
-                        label: group.name || group.id,
-                      });
-                    }}
-                  >
-                    <Icon name="trash" size={12} />
-                    删除分组
-                  </button>
-                </div>
-              )}
             </div>
 
             {!isCollapsed &&
@@ -1580,7 +1550,6 @@ export function GroupsPage() {
               // 排序按钮按完整列表的下标判断边界，搜索过滤不影响排序。
               const channelIndex = channels.indexOf(channel);
               const menuKey = `${group.id}/${channel.id}`;
-              const menuOpen = channelMenu === menuKey;
               const state = health[menuKey];
               const qualityResult = quality[menuKey];
               const offlineOnFail =
@@ -1729,7 +1698,7 @@ export function GroupsPage() {
                         </Badge>
                       )}
                       {tvgId !== '' && <Badge tone="muted">tvg-id</Badge>}
-                      {logo !== '' && <Badge tone="muted">Logo</Badge>}
+                      {logo !== '' && <Badge tone="muted">台标</Badge>}
                       <PrefetchBadge raw={channel.prefetch} />
                       <QualityBadges
                         result={qualityResult}
@@ -1754,10 +1723,7 @@ export function GroupsPage() {
                           disabled={channelIndex === 0}
                           title="置顶频道"
                           aria-label="置顶频道"
-                          onClick={() => {
-                            setChannelMenu('');
-                            void moveChannelTo(group.id, channel.id, null);
-                          }}
+                          onClick={() => void moveChannelTo(group.id, channel.id, null)}
                         >
                           <Icon name="pin" size={12} />
                         </button>
@@ -1766,10 +1732,7 @@ export function GroupsPage() {
                           disabled={channelIndex === 0}
                           title="上移频道"
                           aria-label="上移频道"
-                          onClick={() => {
-                            setChannelMenu('');
-                            void moveChannel(group.id, channel.id, -1);
-                          }}
+                          onClick={() => void moveChannel(group.id, channel.id, -1)}
                         >
                           <Icon name="up" size={12} />
                         </button>
@@ -1778,10 +1741,7 @@ export function GroupsPage() {
                           disabled={channelIndex >= channels.length - 1}
                           title="下移频道"
                           aria-label="下移频道"
-                          onClick={() => {
-                            setChannelMenu('');
-                            void moveChannel(group.id, channel.id, 1);
-                          }}
+                          onClick={() => void moveChannel(group.id, channel.id, 1)}
                         >
                           <Icon name="down" size={12} />
                         </button>
@@ -1790,10 +1750,7 @@ export function GroupsPage() {
                         className="chip icon-only"
                         title="复制播放地址"
                         aria-label="复制播放地址"
-                        onClick={() => {
-                          setChannelMenu('');
-                          void copy(local, '播放地址');
-                        }}
+                        onClick={() => void copy(local, '播放地址')}
                       >
                         <Icon name="copy" size={13} />
                       </button>
@@ -1802,7 +1759,6 @@ export function GroupsPage() {
                         title="立即校验这个频道。使用已保存的质量规则。"
                         disabled={checkingQuality === menuKey}
                         onClick={() => {
-                          setChannelMenu('');
                           setQualityConfirm({
                             gid: group.id,
                             cid: channel.id,
@@ -1815,10 +1771,7 @@ export function GroupsPage() {
                       <button
                         className="chip"
                         aria-label="编辑频道"
-                        onClick={() => {
-                          setChannelMenu('');
-                          openChannel(group.id, channel);
-                        }}
+                        onClick={() => openChannel(group.id, channel)}
                       >
                         编辑
                       </button>
@@ -1826,65 +1779,39 @@ export function GroupsPage() {
                         <button
                           className="chip"
                           title="断开来源关系，内容保留"
-                          onClick={() => {
-                            setChannelMenu('');
-                            void detach('channel', group.id, channel.id);
-                          }}
+                          onClick={() => void detach('channel', group.id, channel.id)}
                         >
                           <Icon name="link" size={12} />
                           断开订阅
                         </button>
                       )}
-                      <button
-                        className="chip icon-only"
-                        title="更多频道操作"
-                        aria-label="更多频道操作"
-                        aria-expanded={menuOpen}
-                        aria-controls={`channel-more-${group.id}-${channel.id}`}
-                        onClick={() => toggleChannelMenu(group.id, channel.id)}
-                      >
-                        <Icon name="more" size={14} />
-                      </button>
-                    </div>
-                  )}
-                  {!multi && menuOpen && (
-                    <div
-                      className="row-more ch-more"
-                      id={`channel-more-${group.id}-${channel.id}`}
-                      role="group"
-                      aria-label="更多频道操作"
-                    >
                       {effectiveMode === 'dash' && (
                         <button
                           className="chip"
                           title="查看轨道"
-                          onClick={() => {
-                            setChannelMenu('');
-                            void showTracks(group.id, channel.id);
-                          }}
+                          aria-label="查看 DASH 轨道"
+                          onClick={() => void showTracks(group.id, channel.id)}
                         >
                           <Icon name="search" size={12} />
-                          查看轨道
+                          轨道
                         </button>
                       )}
-                      <span className="spacer" />
-                      <span className="row-more-label">危险操作</span>
                       <button
                         className="chip danger-text"
-                        aria-label="删除频道"
-                        onClick={() => {
-                          setChannelMenu('');
+                        title="删除这个频道"
+                        aria-label={`删除频道 ${channel.name || channel.id}`}
+                        onClick={() =>
                           setRemoving({
                             kind: 'channel',
                             gid: group.id,
                             cid: channel.id,
                             label: channel.name || channel.id,
                             synced: Boolean(channel.source_id),
-                          });
-                        }}
+                          })
+                        }
                       >
                         <Icon name="trash" size={12} />
-                        删除频道
+                        删除
                       </button>
                     </div>
                   )}

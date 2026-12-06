@@ -57,7 +57,7 @@
 | `[epg.translate]` | `enabled`、`url`/`mtran_url`、`token`/`mtran_token`、`source`、`target(s)`、`mtran_batch` | EPG 机翻 |
 | `[subtitle.translate]` | `enabled`、`url`、`token`、`source`、`target(s)`、`batch` | 字幕机翻 |
 | `[playlist]` | `merge_ttl_secs`、`merge_position`、`global_exclude`、`sync_*` | 聚合缓存参数、插入位置、全局排除与同步默认值。见 §1.2 |
-| `[[playlist.sources]]` | `id`、`name`、`url`、`enabled`、`ttl_secs`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`mode`、`merge_into`、`merge_new`、同步与抓取字段 | 源缓存、分组选择/改名、过滤、托管同步。见 §1.2；`ttl_secs=0` 按 3600 秒 |
+| `[[playlist.sources]]` | `id`、`name`、`url`、`enabled`、`ttl_secs`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`name_rules`、`channel_overrides`、`mode`、`merge_into`、`merge_new`、同步与抓取字段 | 源缓存、分组选择/改名、过滤、名称规则、频道覆盖、托管同步。见 §1.2；`ttl_secs=0` 按 3600 秒 |
 | `[[groups]]`/`[[groups.channels]]` | 见 `02-architecture.md` §4.1；新增 `origin`、`source_id`、`source_group`、`source_key`、`sync_follow` | 数据面。见 §1.3 |
 
 ### 1.2 订阅同步配置
@@ -96,8 +96,12 @@
 | `max_channels` | 0 | 0 继承全局 |
 | `merge_into` | 空 | 上游分组名 → 已有分组 id |
 | `merge_new` | 空 | 上游分组名 → 新组名。同名合并为一组 |
+| `name_rules` | 空 | 源级名称规则。按序首条命中。最多 64 条 |
+| `channel_overrides` | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
 
 `merge_into` 优先于 `merge_new`。两者只在托管源（`mode=sync`）生效，聚合源忽略。`unlisted_groups` 默认 `keep`。见 `07` `D-007`。
+
+名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 不序列化，旧配置可直接读取。
 
 ### 1.3 分组与频道的来源字段
 
@@ -107,6 +111,7 @@
 | `Group` | `source_id`、`source_group` | 空时省略 |
 | `Group` | `offline_on_fail`（默认 false） | 总是写出 |
 | `Channel` | `source_id`、`source_key` | 空时省略 |
+| `Channel` | `source_name` | 上游 `#EXTINF` 原名。空时省略。名称规则、EPG 匹配与防回流键用它 |
 | `Channel` | `sync_follow`（默认 true） | true 时省略，只写 false |
 | `Channel` | `offline_on_fail`（三态） | 未设置时省略，表示继承分组 |
 | `Channel` | `mode` | 未设置时省略，表示继承分组的工作模式 |
@@ -138,6 +143,12 @@
 - `Config::normalize()` 在加载、保存、`save_config`、`mutate` 前运行。
   - `group.origin` 为空时补 `manual`。
   - 源 `mode`、`schedule`、`playback_mode`、`format` 为空时补默认值。
+  - 名称规则的 `kind` 转小写，空值按 `literal`。频道覆盖的动作转小写，`default` 写为空串。空覆盖项删除。
+- `ConfigStore::save_conn_full` 在归一后重算托管频道名。
+  - 只处理 `mode=sync` 且 `sync_follow=true` 的频道。
+  - 名称优先级：频道级 `new_name` → 源级名称规则 → `source_name`。
+  - `source_name` 为空时，先用当前 `channel.name` 作为基线。
+  - 所有保存路径共用这一步：源保存、`PUT /playlist`、`PUT /config`、备份恢复与 `state.mutate`。
 - `Config.revision` 是并发令牌。
   - 唯一自增点：`ConfigStore::save`。
   - `PUT /api/panel/config` 必须从请求体读 `revision`。

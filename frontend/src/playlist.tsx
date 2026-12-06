@@ -1,9 +1,17 @@
 /** 订阅源：聚合与托管共同形成一个总清单。 */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, ApiError } from './api';
+import type {
+  ChannelOverride,
+  NameRule,
+  PreviewChannel,
+  SubsPreview,
+} from './api';
+import { ChannelBrowser } from './channel-browser';
 import { modeText, syncModeOptions } from './modes';
+import { NameRuleEditor } from './name-rules';
 import {
   Badge,
   Confirm,
@@ -51,6 +59,8 @@ type Source = {
   max_channels: number;
   merge_into: Record<string, string>;
   merge_new: Record<string, string>;
+  name_rules: NameRule[];
+  channel_overrides: Record<string, ChannelOverride>;
 };
 
 type GlobalCfg = {
@@ -117,38 +127,22 @@ function backfillModeText(mode: string): string {
     : modeText(mode);
 }
 
-type SyncPreview = {
-  add: number;
-  update: number;
-  remove: number;
-  groups_add: number;
-  groups_remove: number;
-  groups_rename: number;
-  skipped_duplicates: number;
-  guard: {
-    over_limit: boolean;
-    empty: boolean;
-    max_channels: number;
-    allow_empty: boolean;
-  };
-};
-
-type Preview = {
-  kept: number;
-  sample: { name: string; group: string; tvg_id: string }[];
-  sync?: SyncPreview | null;
-  trace: {
-    total: number;
-    dropped_groups: string[];
-    out_groups: GroupCount[];
-  };
-};
+type Preview = SubsPreview;
 
 type DrawerState = {
   isNew: boolean;
   draft: Source;
+  /** 打开抽屉时的深拷贝，用于未保存检查。 */
+  baseline: Source;
   groups: GroupCount[] | null;
   preview: Preview | null;
+  channels: PreviewChannel[] | null;
+  channelTotal: number;
+  channelTruncated: boolean;
+  channelWarnings: string[];
+  browserOpen: boolean;
+  channelsBusy: boolean;
+  channelsError: string;
   error: string;
   busy: boolean;
 };
@@ -200,6 +194,8 @@ function blankSource(): Source {
     max_channels: 0,
     merge_into: {},
     merge_new: {},
+    name_rules: [],
+    channel_overrides: {},
   };
 }
 
@@ -297,16 +293,49 @@ function cleanTargets(map: Record<string, string>): Record<string, string> {
   );
 }
 
-/** 保存前清掉空地址代理与无效的逐行目标，避免残留配置再切回托管时生效。 */
+/** 保存前清掉空地址代理、无效逐行目标与空频道设置。 */
 function cleanSource(source: Source): Source {
   const proxy = source.proxy?.addr.trim() ? source.proxy : null;
   const sync = source.mode === 'sync';
+  const overrides: [string, ChannelOverride][] = [];
+  for (const [key, value] of Object.entries(source.channel_overrides ?? {})) {
+    const next: ChannelOverride = { ...value };
+    const name = next.new_name?.trim();
+    if (name) next.new_name = name;
+    else delete next.new_name;
+    if (!next.action || next.action === 'default') delete next.action;
+    if (next.new_name || next.action) overrides.push([key, next]);
+  }
   return {
     ...source,
     proxy,
     merge_into: sync ? cleanTargets(source.merge_into) : {},
     merge_new: sync ? cleanTargets(source.merge_new) : {},
+    name_rules: (source.name_rules ?? []).map((rule) => ({
+      ...rule,
+      kind: rule.kind || 'literal',
+    })),
+    channel_overrides: Object.fromEntries(overrides),
   };
+}
+
+/** 稳定序列化：对象键排序，避免映射顺序造成假脏。 */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(object[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function isDirty(drawer: DrawerState): boolean {
+  return stableStringify(cleanSource(drawer.draft)) !== stableStringify(cleanSource(drawer.baseline));
 }
 
 /** 只读自有键。分组名可能撞上 `constructor` 等原型属性。 */
@@ -497,6 +526,7 @@ export function PlaylistPage() {
   const [loading, setLoading] = useState(true);
   const [statuses, setStatuses] = useState<Record<string, Status>>({});
   const [drawer, setDrawer] = useState<DrawerState | null>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [allGroups, setAllGroups] = useState<ExistingGroup[]>([]);
   const [unauthorizedSync, setUnauthorizedSync] = useState(0);
@@ -509,6 +539,7 @@ export function PlaylistPage() {
     mode: string;
   } | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
+  const browserButtonRef = useRef<HTMLButtonElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -606,22 +637,50 @@ export function PlaylistPage() {
 
   const openSource = (source?: Source) => {
     const draft = source ? { ...blankSource(), ...source } : blankSource();
+    const baseline = JSON.parse(JSON.stringify(draft)) as Source;
     setDrawer({
       isNew: !source,
       draft,
+      baseline,
       groups: null,
       preview: null,
+      channels: null,
+      channelTotal: 0,
+      channelTruncated: false,
+      channelWarnings: [],
+      browserOpen: false,
+      channelsBusy: false,
+      channelsError: '',
       error: '',
       busy: false,
     });
+    setConfirmClose(false);
   };
 
-  const patch = (value: Partial<Source>) => {
+  const patch = (value: Partial<Source>, keepChannels = false) => {
     setDrawer((current) =>
       current
-        ? { ...current, draft: { ...current.draft, ...value }, preview: null, error: '' }
+        ? {
+            ...current,
+            draft: { ...current.draft, ...value },
+            preview: null,
+            channels: keepChannels ? current.channels : null,
+            browserOpen: keepChannels ? current.browserOpen : false,
+            channelsError: keepChannels ? current.channelsError : '',
+            error: '',
+          }
         : current,
     );
+  };
+
+  const requestCloseDrawer = () => {
+    if (!drawer) return;
+    if (drawer.busy) return;
+    if (isDirty(drawer)) {
+      setConfirmClose(true);
+      return;
+    }
+    setDrawer(null);
   };
 
   const setTargetMode = (name: string, mode: 'default' | 'new' | 'existing') => {
@@ -689,12 +748,79 @@ export function PlaylistPage() {
         id: source.id || undefined,
       });
       setDrawer((current) =>
-        current ? { ...current, preview: result, busy: false } : current,
+        current
+          ? {
+              ...current,
+              preview: result,
+              channels: result.channels ?? current.channels,
+              channelTotal: result.channel_total,
+              channelTruncated: result.channels_truncated,
+              channelWarnings: result.warnings ?? [],
+              busy: false,
+            }
+          : current,
       );
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       setDrawer((current) =>
         current ? { ...current, busy: false, error: text, preview: null } : current,
+      );
+    }
+  };
+
+  const openBrowser = async (refresh = false) => {
+    if (!drawer) return;
+    if (!refresh && drawer.channels) {
+      setDrawer((current) => (current ? { ...current, browserOpen: true } : current));
+      return;
+    }
+    const source = drawer.draft;
+    if (!source.url.trim()) {
+      err('先填写源地址');
+      return;
+    }
+    setDrawer((current) =>
+      current
+        ? {
+            ...current,
+            browserOpen: true,
+            channelsBusy: true,
+            channelsError: '',
+          }
+        : current,
+    );
+    try {
+      const result = await api<Preview>('POST', '/subs/preview', {
+        ...cleanSource(source),
+        id: source.id || undefined,
+        want_channels: true,
+      });
+      const { channels: rows = [], ...summary } = result;
+      setDrawer((current) =>
+        current
+          ? {
+              ...current,
+              browserOpen: true,
+              channelsBusy: false,
+              channelsError: '',
+              channels: rows,
+              channelTotal: result.channel_total,
+              channelTruncated: result.channels_truncated,
+              channelWarnings: result.warnings ?? [],
+              preview: summary,
+            }
+          : current,
+      );
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      setDrawer((current) =>
+        current
+          ? {
+              ...current,
+              channelsBusy: false,
+              channelsError: text,
+            }
+          : current,
       );
     }
   };
@@ -749,6 +875,14 @@ export function PlaylistPage() {
     if (!drawer) return;
     if (!drawer.draft.name.trim() || !drawer.draft.url.trim()) {
       setDrawer({ ...drawer, error: '名称与地址不能为空' });
+      return;
+    }
+    const badRule = drawer.draft.name_rules.findIndex((rule) => !rule.pattern.trim());
+    if (badRule >= 0) {
+      setDrawer({
+        ...drawer,
+        error: `第 ${badRule + 1} 条名称规则的匹配模式不能为空`,
+      });
       return;
     }
     if (drawer.draft.mode === 'sync') {
@@ -1190,17 +1324,23 @@ export function PlaylistPage() {
       {drawer && (
         <Drawer
           title={drawer.isNew ? '添加订阅源' : `编辑：${drawer.draft.name || drawer.draft.id}`}
-          onClose={() => setDrawer(null)}
+          onClose={requestCloseDrawer}
           footer={
             <>
-              <button className="ghost" onClick={() => setDrawer(null)}>
+              <button className="ghost" disabled={drawer.busy} onClick={requestCloseDrawer}>
                 取消
               </button>
-              <button disabled={drawer.busy} onClick={() => submitDrawer(false)}>
-                保存
+              <button
+                disabled={drawer.busy || !isDirty(drawer)}
+                onClick={() => submitDrawer(false)}
+              >
+                {drawer.busy ? '保存中…' : '保存'}
               </button>
               {drawer.draft.mode === 'sync' && (
-                <button disabled={drawer.busy} onClick={() => submitDrawer(true)}>
+                <button
+                  disabled={drawer.busy || !isDirty(drawer)}
+                  onClick={() => submitDrawer(true)}
+                >
                   保存并开始同步
                 </button>
               )}
@@ -1502,17 +1642,57 @@ export function PlaylistPage() {
           <div className="form-grid two">
             <MultilineBox
               label="只保留"
-              tip="只保留匹配的频道。每行一条。支持 *（任意长度）和 ?（一个字符）。开头可写 group: 匹配分组，id: 匹配 tvg-id，url: 精确匹配地址。不含通配符时按子串匹配。"
+              tip="入源过滤：只保留匹配的频道。每行一条。支持 *（任意长度）和 ?（一个字符）。开头可写 group: 匹配分组，id: 匹配 tvg-id，url: 精确匹配地址。不含通配符时按子串匹配。"
               value={drawer.draft.include.join('\n')}
               onChange={(text) => patch({ include: lines(text) })}
             />
             <MultilineBox
               label="排除"
-              tip="匹配的频道会被排除。支持 * 与 ? 通配符。在列表里删除托管频道时，会自动写入这里。"
+              tip="入源过滤：匹配的频道不进入同步计划，也不参与质量检测。支持 * 与 ? 通配符。在列表里删除托管频道时，会自动写入这里。"
               value={drawer.draft.exclude.join('\n')}
               onChange={(text) => patch({ exclude: lines(text) })}
             />
           </div>
+
+          <hr className="divider" />
+          <h3>名称规则</h3>
+          <NameRuleEditor
+            rules={drawer.draft.name_rules}
+            hits={drawer.preview?.counts.rule_hits}
+            disabled={drawer.busy}
+            onChange={(rules) => patch({ name_rules: rules })}
+          />
+
+          <hr className="divider" />
+          <h3>输出保留与排除</h3>
+          {drawer.preview ? (
+            <p className="muted">
+              管理集 {drawer.preview.members} · 输出可见 {drawer.preview.visible} · 输出排除{' '}
+              {drawer.preview.output_excluded} · 保留救回 {drawer.preview.kept_rescued}
+            </p>
+          ) : (
+            <p className="muted">
+              已设置 {Object.keys(drawer.draft.channel_overrides).length} 个频道。打开浏览器可查看全部。
+            </p>
+          )}
+          <div className="row">
+            <button
+              ref={browserButtonRef}
+              className="ghost"
+              disabled={drawer.channelsBusy || drawer.busy}
+              onClick={() => void openBrowser()}
+            >
+              浏览频道
+            </button>
+            <Tip text="读取源频道后可逐条保留或排除。会先抓取一次源。" />
+            {drawer.channels && (
+              <span className="hint">已读取 {drawer.channels.length} 条频道</span>
+            )}
+          </div>
+          <p className="hint">
+            排除只影响播放列表与 EPG；被排除频道仍参与质量检测。保留可越过源级只保留/排除，
+            不能越过全局排除与分组丢弃。删除频道请用分组页。
+          </p>
 
           {drawer.draft.mode === 'sync' && (
             <>
@@ -1728,8 +1908,19 @@ export function PlaylistPage() {
           {drawer.preview && (
             <>
               <p className="muted">
-                源里共 {drawer.preview.trace.total} 个频道，保留 {drawer.preview.kept} 个。
+                源里共 {drawer.preview.trace.total} 个频道；管理集 {drawer.preview.members}；
+                输出可见 {drawer.preview.visible}；输出排除 {drawer.preview.output_excluded}；
+                保留救回 {drawer.preview.kept_rescued}。
               </p>
+              {drawer.preview.warnings.length > 0 && (
+                <div className="preview-warnings">
+                  {drawer.preview.warnings.map((warning) => (
+                    <p className="msg warn" key={warning}>
+                      {warning}
+                    </p>
+                  ))}
+                </div>
+              )}
               {drawer.preview.trace.out_groups.length > 0 && (
                 <p className="muted">
                   预检分组
@@ -1744,6 +1935,39 @@ export function PlaylistPage() {
                 <p className="muted">
                   丢弃分组：{drawer.preview.trace.dropped_groups.join('、')}
                 </p>
+              )}
+              {drawer.preview.name_sample.length > 0 && (
+                <>
+                  <h4>名称变化</h4>
+                  <div className="table-wrap">
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>原名</th>
+                          <th>新名</th>
+                          <th>规则</th>
+                          <th>分组</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {drawer.preview.name_sample.map((item, index) => (
+                          <tr key={`${item.name}-${index}`}>
+                            <td>{item.name}</td>
+                            <td>{item.final_name}</td>
+                            <td>
+                              {item.from_override
+                                ? '频道覆盖'
+                                : item.rule === null
+                                  ? '—'
+                                  : `#${item.rule + 1}`}
+                            </td>
+                            <td>{item.group}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
               {drawer.preview.sync && (
                 <div className="row">
@@ -1791,6 +2015,39 @@ export function PlaylistPage() {
             </>
           )}
         </Drawer>
+      )}
+
+      {drawer?.browserOpen && (
+        <ChannelBrowser
+          title={`频道保留与排除 — ${drawer.draft.name || drawer.draft.id || '新源'}`}
+          channels={drawer.channels ?? []}
+          total={drawer.channelTotal}
+          truncated={drawer.channelTruncated}
+          warnings={drawer.channelWarnings}
+          overrides={drawer.draft.channel_overrides}
+          busy={drawer.channelsBusy}
+          error={drawer.channelsError}
+          onChange={(next) => patch({ channel_overrides: next }, true)}
+          onRefresh={() => void openBrowser(true)}
+          onClose={() => {
+            setDrawer((current) => (current ? { ...current, browserOpen: false } : current));
+            requestAnimationFrame(() => browserButtonRef.current?.focus({ preventScroll: true }));
+          }}
+        />
+      )}
+
+      {confirmClose && (
+        <Confirm
+          title="放弃未保存的修改？"
+          text="关闭抽屉后，本次修改不会保存。"
+          confirmText="放弃修改"
+          tone="primary"
+          onCancel={() => setConfirmClose(false)}
+          onConfirm={() => {
+            setConfirmClose(false);
+            setDrawer(null);
+          }}
+        />
       )}
 
       {pending && (

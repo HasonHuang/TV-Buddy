@@ -112,6 +112,7 @@ fn save_conn(conn: &Connection, config: &Config) -> Result<u64> {
 fn save_conn_full(conn: &Connection, config: &Config) -> Result<(u64, Config)> {
     let mut config = config.clone();
     config.normalize();
+    crate::naming::reapply_sync_names(&mut config);
     crate::sign::ensure_secret(&mut config);
     super::validate(&config)?;
     let current: Option<Option<i64>> = conn

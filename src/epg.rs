@@ -1081,7 +1081,10 @@ async fn collect(
 struct Target {
     gid: String,
     cid: String,
+    /// 输出显示名。
     name: String,
+    /// 匹配用名称：`tvg-name` → 上游原名 → 当前名。
+    match_name: String,
     group_name: String,
     out_id: String,
     tvg_id: Option<String>,
@@ -1100,14 +1103,16 @@ fn channel_targets(config: &Config) -> Vec<Target> {
     for group in &config.groups {
         for channel in &group.channels {
             let tvg_id = tvg_id_of(channel);
+            let match_name = match_name_of(channel);
             targets.push(Target {
                 gid: group.id.clone(),
                 cid: channel.id.clone(),
                 name: channel.name.clone(),
+                match_name: match_name.clone(),
                 group_name: group.name.clone(),
                 out_id: channel_out_id(channel),
                 tvg_id: tvg_id.map(|value| value.to_lowercase()),
-                normalized: normalize_name(&channel.name),
+                normalized: normalize_name(&match_name),
             });
         }
     }
@@ -1137,6 +1142,26 @@ fn tvg_id_of(channel: &crate::config::model::Channel) -> Option<String> {
                 .filter(|value| !value.is_empty())
         })
         .map(str::to_string)
+}
+
+/// EPG 名称匹配基线：`tvg-name` → 上游原名 → 当前名。
+fn match_name_of(channel: &crate::config::model::Channel) -> String {
+    for key in ["tvg_name", "tvg-name"] {
+        if let Some(value) = channel
+            .extra
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return value.to_string();
+        }
+    }
+    let source = channel.source_name.trim();
+    if !source.is_empty() {
+        return source.to_string();
+    }
+    channel.name.clone()
 }
 
 fn normalize_name(value: &str) -> String {
@@ -1207,7 +1232,7 @@ fn match_source(
                 .tvg_id
                 .as_ref()
                 .and_then(|tvg_id| by_id.get(tvg_id).copied());
-            let by_name_id = by_id.get(&target.name.trim().to_lowercase()).copied();
+            let by_name_id = by_id.get(&target.match_name.trim().to_lowercase()).copied();
             if let Some(channel) = by_tvg {
                 (Some(channel), "tvg-id", false)
             } else if let Some(channel) = by_name_id {
@@ -2822,7 +2847,7 @@ impl SourceFilter {
             if let Some(tvg_id) = &target.tvg_id {
                 keep_ids.insert(tvg_id.to_lowercase());
             }
-            let name = target.name.trim();
+            let name = target.match_name.trim();
             if !name.is_empty() {
                 keep_ids.insert(name.to_lowercase());
             }
@@ -3814,6 +3839,7 @@ mod tests {
             gid: gid.into(),
             cid: cid.into(),
             name: name.into(),
+            match_name: name.into(),
             group_name: gid.into(),
             out_id: out_id.into(),
             tvg_id: None,

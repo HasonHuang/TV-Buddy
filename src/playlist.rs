@@ -15,6 +15,7 @@ use crate::{
         Config,
     },
     health::Health,
+    naming::{RefParts, Resolver},
     paths,
     quality::{
         rules::{effective_rules, Reason},
@@ -39,11 +40,14 @@ pub fn render_user(
 ) -> String {
     let epg_path = paths::sub(&format!("/{token}/epg.xml.gz"));
     let mut body = header(config, base, &epg_path);
+    let output = crate::naming::OutputIndex::new(config);
     for group in &config.groups {
         if group.access == "archived" || !user.can_see_group(&group.id) {
             continue;
         }
-        push_group(&mut body, config, user, group, base, token, health, quality);
+        push_group(
+            &mut body, config, user, group, base, token, health, quality, &output,
+        );
     }
     body
 }
@@ -67,7 +71,10 @@ pub fn render_user_group(
     }
     let epg_path = paths::sub(&format!("/{token}/epg.xml.gz"));
     let mut body = header(config, base, &epg_path);
-    push_group(&mut body, config, user, group, base, token, health, quality);
+    let output = crate::naming::OutputIndex::new(config);
+    push_group(
+        &mut body, config, user, group, base, token, health, quality, &output,
+    );
     Some(body)
 }
 
@@ -83,12 +90,15 @@ fn push_group(
     token: &str,
     health: Option<&Health>,
     quality: Option<&QualityState>,
+    output: &crate::naming::OutputIndex<'_>,
 ) {
     for channel in &group.channels {
         if !user.can_see_channel(&group.id, &channel.id) {
             continue;
         }
-        if offline(config, health, group, channel) || manual_hidden(config, quality, group, channel)
+        if output.hidden(channel)
+            || offline(config, health, group, channel)
+            || manual_hidden(config, quality, group, channel)
         {
             continue;
         }
@@ -175,6 +185,7 @@ pub fn user_view(
     quality: Option<&QualityState>,
 ) -> Vec<UserGroup> {
     let mut groups = Vec::new();
+    let output = crate::naming::OutputIndex::new(config);
     for group in &config.groups {
         if group.access == "archived" || !user.can_see_group(&group.id) {
             continue;
@@ -184,7 +195,8 @@ pub fn user_view(
             if !user.can_see_channel(&group.id, &channel.id) {
                 continue;
             }
-            if offline(config, health, group, channel)
+            if output.hidden(channel)
+                || offline(config, health, group, channel)
                 || manual_hidden(config, quality, group, channel)
             {
                 continue;
@@ -773,6 +785,8 @@ pub fn aggregate_seen(
         merge_new: &no_merge_new,
         unlisted_groups: &source.unlisted_groups,
     };
+    let rule_active = !source.name_rules.is_empty() || !source.channel_overrides.is_empty();
+    let resolver = Resolver::new(source);
     let mut out = String::new();
     let mut added = 0usize;
     let mut pending: Vec<&str> = Vec::new();
@@ -810,18 +824,53 @@ pub fn aggregate_seen(
             tvg_id: &meta.2,
             url: trimmed,
         };
-        if (!source.include.is_empty() && !matches_filter(&source.include, &item))
-            || matches_filter(&source.exclude, &item)
-            || matches_filter(global_exclude, &item)
-        {
+        let global = matches_filter(global_exclude, &item);
+        let included = source.include.is_empty() || matches_filter(&source.include, &item);
+        let excluded = matches_filter(&source.exclude, &item);
+        if global {
+            continue;
+        }
+        let base_kept = included && !excluded;
+        let (action, final_name) = if rule_active {
+            let parsed = crate::m3u::Entry {
+                name: meta.0.clone(),
+                tvg_id: (!meta.2.trim().is_empty()).then(|| meta.2.clone()),
+                group_title: Some(original.clone()),
+                url: trimmed.to_string(),
+                ..crate::m3u::Entry::default()
+            };
+            let parts = RefParts::from_entry(&parsed, &original);
+            let (action, _, _) = resolver.action_parts(&parts);
+            let resolved = resolver.resolve_parts(&parts, &meta.0);
+            let name = if resolved.name.trim().is_empty() {
+                meta.0.clone()
+            } else {
+                resolved.name
+            };
+            (action, name)
+        } else {
+            (crate::naming::Action::Default, meta.0.clone())
+        };
+        let member = match action {
+            crate::naming::Action::Keep => true,
+            crate::naming::Action::Exclude | crate::naming::Action::Default => base_kept,
+        };
+        if !member || action == crate::naming::Action::Exclude {
             continue;
         }
         if !seen.insert(trimmed.to_string()) {
             continue;
         }
         for line in &entry {
-            if line.starts_with("#EXTINF") && group != original {
-                out.push_str(&set_group_title(line, &group));
+            if line.starts_with("#EXTINF") {
+                let mut rewritten = (*line).to_string();
+                if group != original {
+                    rewritten = set_group_title(&rewritten, &group);
+                }
+                if final_name != meta.0 && !final_name.trim().is_empty() {
+                    rewritten = set_display_name(&rewritten, &final_name);
+                }
+                out.push_str(&rewritten);
             } else {
                 out.push_str(line);
             }
@@ -832,6 +881,14 @@ pub fn aggregate_seen(
         added += 1;
     }
     (out, added)
+}
+
+/// 改写 `#EXTINF` 逗号后的显示名。没有逗号时追加一个。
+fn set_display_name(line: &str, name: &str) -> String {
+    match line.rfind(',') {
+        Some(index) => format!("{}{}", &line[..=index], name),
+        None => format!("{line},{name}"),
+    }
 }
 
 /// 改写 `#EXTINF` 的 `group-title`；缺属性时插入到名称逗号之前。
@@ -1030,5 +1087,77 @@ mod aggregate_tests {
             compose("#EXTM3U\n".into(), String::new(), "top"),
             "#EXTM3U\n"
         );
+    }
+
+    fn named_entry(name: &str, id: &str, group: &str, url: &str) -> crate::m3u::Entry {
+        crate::m3u::Entry {
+            name: name.into(),
+            tvg_id: Some(id.into()),
+            group_title: Some(group.into()),
+            url: url.into(),
+            ..crate::m3u::Entry::default()
+        }
+    }
+
+    fn set_action(
+        source: &mut PlaylistSource,
+        entry: &crate::m3u::Entry,
+        group: &str,
+        action: &str,
+        new_name: Option<&str>,
+    ) {
+        source.channel_overrides.insert(
+            crate::naming::rule_key(entry, group),
+            crate::config::model::ChannelOverride {
+                tvg_id: entry.tvg_id.as_deref().unwrap_or_default().to_lowercase(),
+                name: entry.name.clone(),
+                group: group.into(),
+                url_hash: crate::naming::url_hash(&entry.url),
+                new_name: new_name.map(str::to_string),
+                action: action.into(),
+            },
+        );
+    }
+
+    #[test]
+    fn rewrites_names_and_hides_output_excluded() {
+        let mut src = source(&[], &[]);
+        src.name_rules = vec![crate::config::model::NameRule {
+            kind: "literal".into(),
+            pattern: "CCTV-1".into(),
+            replacement: "央视一套".into(),
+        }];
+        let excluded = named_entry("CCTV-5", "b", "体育", "http://a/5.m3u8");
+        set_action(&mut src, &excluded, "体育", "exclude", None);
+
+        let out = aggregate(&src, &[], BODY);
+        assert!(out.contains(",央视一套"), "{out}");
+        assert!(!out.contains("CCTV-5"), "{out}");
+        assert!(out.contains("tvg-id=\"a\""), "属性不变: {out}");
+    }
+
+    #[test]
+    fn keep_rescues_source_filter_in_aggregate() {
+        let mut src = source(&["CCTV-5"], &[]);
+        let kept = named_entry("CCTV-1", "a", "新闻", "http://a/1.m3u8");
+        set_action(&mut src, &kept, "新闻", "keep", None);
+
+        let out = aggregate(&src, &[], BODY);
+        assert!(out.contains("CCTV-1"), "{out}");
+        assert!(out.contains("CCTV-5"), "{out}");
+    }
+
+    #[test]
+    fn hidden_entry_does_not_occupy_seen() {
+        let mut src = source(&[], &[]);
+        let hidden = named_entry("CCTV-1", "a", "新闻", "http://a/1.m3u8");
+        set_action(&mut src, &hidden, "新闻", "exclude", None);
+
+        let mut seen = HashSet::new();
+        let (out, added) = aggregate_seen(&src, &[], BODY, &mut seen);
+        assert!(!out.contains("CCTV-1"), "{out}");
+        assert_eq!(added, 1);
+        assert!(!seen.contains("http://a/1.m3u8"));
+        assert!(seen.contains("http://a/5.m3u8"));
     }
 }

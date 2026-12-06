@@ -1,0 +1,1103 @@
+//! 订阅源名称规则、频道覆盖与输出可见性。
+//!
+//! 本模块是纯函数集合。聚合渲染、托管同步、预检与保存重算共用同一套
+//! 定位键与匹配规则，避免两条链路结论不同。
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{bail, Context, Result};
+use regex::{NoExpand, Regex, RegexBuilder};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::config::model::{Channel, ChannelOverride, Config, NameRule, PlaylistSource};
+use crate::m3u::Entry;
+
+/// 每源最多名称规则数。
+pub const MAX_NAME_RULES: usize = 64;
+/// 单条匹配模式最大字节数。
+pub const MAX_PATTERN_BYTES: usize = 512;
+/// 单条替换内容最大字节数。
+pub const MAX_REPLACEMENT_BYTES: usize = 1024;
+/// 最终频道名最大字符数。
+pub const MAX_FINAL_NAME_CHARS: usize = 200;
+/// 每源最多频道覆盖数。
+pub const MAX_CHANNEL_OVERRIDES: usize = 5000;
+/// 规则键最大字节数。
+const MAX_KEY_BYTES: usize = 512;
+/// 通配规则最多 `*` 数。
+const MAX_WILDCARD_STARS: usize = 16;
+
+/// 频道级输出动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Default,
+    Keep,
+    Exclude,
+}
+
+impl Action {
+    /// 解析配置值。未知值按 `default`。保存校验会拒绝未知值。
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "keep" => Self::Keep,
+            "exclude" => Self::Exclude,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Keep => "keep",
+            Self::Exclude => "exclude",
+        }
+    }
+}
+
+/// 规则定位所需的稳定字段。
+#[derive(Debug, Clone)]
+pub struct RefParts {
+    /// 规则键：基键 + URL 摘要后缀。
+    pub key: String,
+    pub tvg_id: String,
+    pub name: String,
+    pub group: String,
+    pub url_hash: String,
+}
+
+impl RefParts {
+    /// 从上游条目构造。
+    pub fn from_entry(entry: &Entry, original_group: &str) -> Self {
+        let name = upstream_name(entry);
+        let tvg_id = entry
+            .tvg_id
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let group = normalize_group(original_group);
+        let url_hash = url_hash(&entry.url);
+        let base = base_key_from(&tvg_id, &name, &group, &entry.url);
+        let key = with_url_suffix(base, &entry.url);
+        Self {
+            key,
+            tvg_id,
+            name,
+            group,
+            url_hash,
+        }
+    }
+
+    /// 从已物化频道构造。`source_name` 为空时回退当前名称。
+    pub fn from_channel(channel: &Channel) -> Self {
+        let name = channel_upstream_name(channel).to_string();
+        let tvg_id = extra_str(channel, "tvg_id").to_lowercase();
+        let group = normalize_group(extra_str(channel, "group_title"));
+        let url_hash = url_hash(&channel.url);
+        let base = if channel.source_key.trim().is_empty() {
+            base_key_from(&tvg_id, &name, &group, &channel.url)
+        } else {
+            key_base(&channel.source_key).to_string()
+        };
+        let key = with_url_suffix(base, &channel.url);
+        Self {
+            key,
+            tvg_id,
+            name,
+            group,
+            url_hash,
+        }
+    }
+}
+
+/// 上游显示名：`#EXTINF` 逗号后的名称，空时用 `tvg-name`。
+pub fn upstream_name(entry: &Entry) -> String {
+    let name = entry.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    entry
+        .tvg_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 频道的上游原名。手工频道没有该字段时回退当前名称。
+pub fn channel_upstream_name(channel: &Channel) -> &str {
+    let source = channel.source_name.trim();
+    if source.is_empty() {
+        channel.name.trim()
+    } else {
+        &channel.source_name
+    }
+}
+
+/// URL 的 SHA-256 十六进制。
+pub fn url_hash(url: &str) -> String {
+    hex::encode(Sha256::digest(url.trim().as_bytes()))
+}
+
+/// URL 摘要前 8 位。
+pub fn url_suffix(url: &str) -> String {
+    url_hash(url).chars().take(8).collect()
+}
+
+/// 基键：`id:`、`name:` 或 `url:`。
+pub fn base_key(entry: &Entry, original_group: &str) -> String {
+    let tvg_id = entry
+        .tvg_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    base_key_from(
+        &tvg_id,
+        &upstream_name(entry),
+        &normalize_group(original_group),
+        &entry.url,
+    )
+}
+
+/// 规则键。`id:`/`name:` 键始终带 URL 后缀；`url:` 键自身含完整摘要。
+pub fn rule_key(entry: &Entry, original_group: &str) -> String {
+    with_url_suffix(base_key(entry, original_group), &entry.url)
+}
+
+/// 频道的规则键。
+pub fn channel_rule_key(channel: &Channel) -> String {
+    RefParts::from_channel(channel).key
+}
+
+fn base_key_from(tvg_id: &str, name: &str, group: &str, url: &str) -> String {
+    let tvg_id = tvg_id.trim().to_lowercase();
+    if !tvg_id.is_empty() {
+        return format!("id:{tvg_id}");
+    }
+    let name = name.trim();
+    if !name.is_empty() {
+        return format!(
+            "name:{}\u{1f}{}",
+            group.trim().to_lowercase(),
+            name.to_lowercase()
+        );
+    }
+    format!("url:{}", url_hash(url))
+}
+
+fn with_url_suffix(base: String, url: &str) -> String {
+    if base.starts_with("url:") {
+        return base;
+    }
+    format!("{base}#{}", url_suffix(url))
+}
+
+/// 去掉规则键末尾的 `#<8 hex>` 后缀。`url:` 键不带后缀。
+fn key_base(key: &str) -> &str {
+    if let Some((head, tail)) = key.rsplit_once('#') {
+        if tail.len() == 8 && tail.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return head;
+        }
+    }
+    key
+}
+
+fn normalize_group(group: &str) -> String {
+    let group = group.trim();
+    if group.is_empty() {
+        "(无分组)".to_string()
+    } else {
+        group.to_string()
+    }
+}
+
+fn extra_str<'a>(channel: &'a Channel, key: &str) -> &'a str {
+    channel
+        .extra
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+/// 规则编译后的名称解析结果。
+#[derive(Debug, Clone)]
+pub struct ResolvedName {
+    pub name: String,
+    /// 命中的规则下标，0 起。
+    pub rule: Option<usize>,
+    /// 规则结果为空并回退原名。
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Literal,
+    Contains,
+    Wildcard,
+    Regex,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    kind: RuleKind,
+    regex: Regex,
+    replacement: String,
+}
+
+/// 编译后的规则集。非法规则按不命中处理；保存校验会拒绝非法规则。
+#[derive(Debug, Clone, Default)]
+pub struct CompiledRules {
+    rules: Vec<CompiledRule>,
+    pub warnings: Vec<String>,
+}
+
+impl CompiledRules {
+    pub fn new(rules: &[NameRule]) -> Self {
+        let mut compiled = Vec::new();
+        let mut warnings = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            match compile_rule(&rule.kind, &rule.pattern) {
+                Ok((kind, regex)) => compiled.push(CompiledRule {
+                    kind,
+                    regex,
+                    replacement: rule.replacement.clone(),
+                }),
+                Err(error) => warnings.push(format!("第 {} 条规则无效：{error}", index + 1)),
+            }
+        }
+        Self {
+            rules: compiled,
+            warnings,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// 按序首条命中。规则输入为空时不匹配。
+    pub fn resolve(&self, upstream: &str) -> ResolvedName {
+        if upstream.trim().is_empty() {
+            return ResolvedName {
+                name: String::new(),
+                rule: None,
+                empty: false,
+            };
+        }
+        for (index, rule) in self.rules.iter().enumerate() {
+            let Some(captures) = rule.regex.captures(upstream) else {
+                continue;
+            };
+            let raw = match rule.kind {
+                RuleKind::Literal | RuleKind::Contains => rule
+                    .regex
+                    .replace(upstream, NoExpand(&rule.replacement))
+                    .into_owned(),
+                RuleKind::Wildcard | RuleKind::Regex => {
+                    let mut out = String::new();
+                    captures.expand(&rule.replacement, &mut out);
+                    out
+                }
+            };
+            let (name, empty) = sanitize_name(&raw, upstream);
+            return ResolvedName {
+                name,
+                rule: Some(index),
+                empty,
+            };
+        }
+        ResolvedName {
+            name: upstream.to_string(),
+            rule: None,
+            empty: false,
+        }
+    }
+}
+
+fn compile_rule(kind: &str, pattern: &str) -> Result<(RuleKind, Regex)> {
+    let kind = kind.trim().to_lowercase();
+    let (kind, regex) = match kind.as_str() {
+        "" | "literal" => (
+            RuleKind::Literal,
+            RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
+                .case_insensitive(true)
+                .build()
+                .context("整名规则无效")?,
+        ),
+        "contains" => (
+            RuleKind::Contains,
+            RegexBuilder::new(&regex::escape(pattern))
+                .case_insensitive(true)
+                .build()
+                .context("包含规则无效")?,
+        ),
+        "wildcard" => (
+            RuleKind::Wildcard,
+            RegexBuilder::new(&wildcard_pattern(pattern)?)
+                .case_insensitive(true)
+                .build()
+                .context("通配规则无效")?,
+        ),
+        "regex" => (
+            RuleKind::Regex,
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .context("正则规则无效")?,
+        ),
+        other => bail!("不支持的类型 {other}"),
+    };
+    Ok((kind, regex))
+}
+
+fn wildcard_pattern(pattern: &str) -> Result<String> {
+    let mut out = String::from("^");
+    let mut stars = 0usize;
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('*') => out.push_str(&regex::escape("*")),
+                Some('?') => out.push_str(&regex::escape("?")),
+                Some('\\') => out.push_str(&regex::escape("\\")),
+                Some(other) => {
+                    out.push_str(&regex::escape("\\"));
+                    out.push_str(&regex::escape(&other.to_string()));
+                }
+                None => out.push_str(&regex::escape("\\")),
+            },
+            '*' => {
+                stars += 1;
+                if stars > MAX_WILDCARD_STARS {
+                    bail!("通配规则最多 {MAX_WILDCARD_STARS} 个 *");
+                }
+                out.push_str("(.*)");
+            }
+            '?' => out.push_str("(.)"),
+            other => out.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    out.push('$');
+    Ok(out)
+}
+
+fn sanitize_name(value: &str, fallback: &str) -> (String, bool) {
+    let clean = |text: &str| {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        let text = text.trim();
+        text.chars().take(MAX_FINAL_NAME_CHARS).collect::<String>()
+    };
+    let name = clean(value);
+    if name.is_empty() {
+        return (clean(fallback), true);
+    }
+    (name, false)
+}
+
+/// 校验一个源。错误信息带源 id 与规则序号。
+pub fn validate_source(source: &PlaylistSource) -> Result<()> {
+    if source.name_rules.len() > MAX_NAME_RULES {
+        bail!("订阅源 {} 的名称规则超过 {} 条", source.id, MAX_NAME_RULES);
+    }
+    for (index, rule) in source.name_rules.iter().enumerate() {
+        validate_rule(rule)
+            .with_context(|| format!("订阅源 {} 的第 {} 条名称规则", source.id, index + 1))?;
+    }
+    if source.channel_overrides.len() > MAX_CHANNEL_OVERRIDES {
+        bail!(
+            "订阅源 {} 的频道覆盖超过 {} 条",
+            source.id,
+            MAX_CHANNEL_OVERRIDES
+        );
+    }
+    for (key, item) in &source.channel_overrides {
+        validate_override(key, item)
+            .with_context(|| format!("订阅源 {} 的频道覆盖 {}", source.id, key))?;
+    }
+    Ok(())
+}
+
+fn validate_rule(rule: &NameRule) -> Result<()> {
+    let kind = rule.kind.trim().to_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "" | "literal" | "contains" | "wildcard" | "regex"
+    ) {
+        bail!("不支持的类型 {}", rule.kind);
+    }
+    if rule.pattern.trim().is_empty() {
+        bail!("匹配模式不能为空");
+    }
+    if rule.pattern.len() > MAX_PATTERN_BYTES {
+        bail!("匹配模式超过 {MAX_PATTERN_BYTES} 字节");
+    }
+    if rule.pattern.chars().any(char::is_control) {
+        bail!("匹配模式不能包含控制字符");
+    }
+    if rule.replacement.len() > MAX_REPLACEMENT_BYTES {
+        bail!("替换内容超过 {MAX_REPLACEMENT_BYTES} 字节");
+    }
+    if rule.replacement.chars().any(char::is_control) {
+        bail!("替换内容不能包含控制字符");
+    }
+    compile_rule(&kind, &rule.pattern)?;
+    Ok(())
+}
+
+fn validate_override(key: &str, item: &ChannelOverride) -> Result<()> {
+    validate_rule_key(key)?;
+    if item.url_hash.len() != 64 || !item.url_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        bail!("url_hash 必须是 64 位十六进制");
+    }
+    if item.tvg_id.len() > MAX_KEY_BYTES
+        || item.name.len() > MAX_KEY_BYTES
+        || item.group.len() > MAX_KEY_BYTES
+    {
+        bail!("频道元数据超过 {MAX_KEY_BYTES} 字节");
+    }
+    if let Some(name) = &item.new_name {
+        if name.trim().is_empty() {
+            bail!("频道新名称不能为空");
+        }
+        if name.chars().count() > MAX_FINAL_NAME_CHARS {
+            bail!("频道新名称超过 {MAX_FINAL_NAME_CHARS} 字符");
+        }
+        if name.chars().any(char::is_control) {
+            bail!("频道新名称不能包含控制字符");
+        }
+    }
+    let action = item.action.trim().to_lowercase();
+    if !matches!(action.as_str(), "" | "default" | "keep" | "exclude") {
+        bail!("不支持的动作 {}", item.action);
+    }
+    if item.new_name.is_none() && (action.is_empty() || action == "default") {
+        bail!("频道覆盖至少需要新名称或保留/排除动作");
+    }
+    Ok(())
+}
+
+fn validate_rule_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        bail!("规则键长度无效");
+    }
+    if let Some(hash) = key.strip_prefix("url:") {
+        if hash.len() != 64 || !hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            bail!("url 规则键格式无效");
+        }
+        return Ok(());
+    }
+    if !(key.starts_with("id:") || key.starts_with("name:")) {
+        bail!("规则键必须以 id:、name: 或 url: 开头");
+    }
+    let Some((_, suffix)) = key.rsplit_once('#') else {
+        bail!("规则键缺少 URL 后缀");
+    };
+    if suffix.len() != 8 || !suffix.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        bail!("规则键的 URL 后缀无效");
+    }
+    Ok(())
+}
+
+type Indexed<'a> = (&'a str, &'a ChannelOverride);
+
+/// 覆盖索引。精确键优先，其次 URL、`tvg-id` + 原名、原名 + 原分组回退。
+pub struct OverrideIndex<'a> {
+    by_key: HashMap<&'a str, Indexed<'a>>,
+    by_url: HashMap<&'a str, Vec<Indexed<'a>>>,
+    by_id_name: HashMap<(String, String), Vec<Indexed<'a>>>,
+    by_name_group: HashMap<(String, String), Vec<Indexed<'a>>>,
+}
+
+/// 覆盖查找结果。
+pub enum LookupResult<'a> {
+    Found {
+        key: &'a str,
+        item: &'a ChannelOverride,
+    },
+    /// 多个覆盖命中同一频道。携带候选键，供统计使用。
+    Ambiguous {
+        keys: Vec<&'a str>,
+    },
+    None,
+}
+
+impl<'a> OverrideIndex<'a> {
+    pub fn new(map: &'a BTreeMap<String, ChannelOverride>) -> Self {
+        let mut by_key = HashMap::new();
+        let mut by_url: HashMap<&str, Vec<Indexed<'_>>> = HashMap::new();
+        let mut by_id_name: HashMap<(String, String), Vec<Indexed<'_>>> = HashMap::new();
+        let mut by_name_group: HashMap<(String, String), Vec<Indexed<'_>>> = HashMap::new();
+        for (key, item) in map {
+            by_key.insert(key.as_str(), (key.as_str(), item));
+            if !item.url_hash.is_empty() {
+                by_url
+                    .entry(item.url_hash.as_str())
+                    .or_default()
+                    .push((key.as_str(), item));
+            }
+            if !item.tvg_id.is_empty() && !item.name.is_empty() {
+                by_id_name
+                    .entry((item.tvg_id.clone(), item.name.to_lowercase()))
+                    .or_default()
+                    .push((key.as_str(), item));
+            }
+            if item.tvg_id.is_empty() && !item.name.is_empty() {
+                by_name_group
+                    .entry((item.name.to_lowercase(), item.group.to_lowercase()))
+                    .or_default()
+                    .push((key.as_str(), item));
+            }
+        }
+        Self {
+            by_key,
+            by_url,
+            by_id_name,
+            by_name_group,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    pub fn lookup(&self, parts: &RefParts) -> LookupResult<'a> {
+        if let Some((key, item)) = self.by_key.get(parts.key.as_str()).copied() {
+            return LookupResult::Found { key, item };
+        }
+        if let Some(candidates) = self.by_url.get(parts.url_hash.as_str()) {
+            if candidates.len() == 1 {
+                let (key, item) = candidates[0];
+                if tvg_compatible(item, parts) {
+                    return LookupResult::Found { key, item };
+                }
+                return LookupResult::Ambiguous { keys: vec![key] };
+            }
+            return LookupResult::Ambiguous {
+                keys: candidates.iter().map(|(key, _)| *key).collect(),
+            };
+        }
+        if !parts.tvg_id.is_empty() && !parts.name.is_empty() {
+            let key = (parts.tvg_id.clone(), parts.name.to_lowercase());
+            if let Some(candidates) = self.by_id_name.get(&key) {
+                if candidates.len() == 1 {
+                    let (key, item) = candidates[0];
+                    return LookupResult::Found { key, item };
+                }
+                return LookupResult::Ambiguous {
+                    keys: candidates.iter().map(|(key, _)| *key).collect(),
+                };
+            }
+        }
+        if parts.tvg_id.is_empty() && !parts.name.is_empty() {
+            let key = (parts.name.to_lowercase(), parts.group.to_lowercase());
+            if let Some(candidates) = self.by_name_group.get(&key) {
+                if candidates.len() == 1 {
+                    let (key, item) = candidates[0];
+                    return LookupResult::Found { key, item };
+                }
+                return LookupResult::Ambiguous {
+                    keys: candidates.iter().map(|(key, _)| *key).collect(),
+                };
+            }
+        }
+        LookupResult::None
+    }
+}
+
+fn tvg_compatible(item: &ChannelOverride, parts: &RefParts) -> bool {
+    item.tvg_id.is_empty()
+        || parts.tvg_id.is_empty()
+        || item.tvg_id.eq_ignore_ascii_case(&parts.tvg_id)
+}
+
+/// 名称与动作解析结果。
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    pub key: String,
+    pub name: String,
+    pub rule: Option<usize>,
+    pub from_override: bool,
+    pub empty: bool,
+    pub action: Action,
+    pub matched_override: bool,
+    pub override_key: Option<String>,
+    pub ambiguous: bool,
+}
+
+/// 一个源的解析器。
+pub struct Resolver<'a> {
+    rules: CompiledRules,
+    overrides: OverrideIndex<'a>,
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(source: &'a PlaylistSource) -> Self {
+        Self {
+            rules: CompiledRules::new(&source.name_rules),
+            overrides: OverrideIndex::new(&source.channel_overrides),
+        }
+    }
+
+    pub fn from_parts(
+        rules: &[NameRule],
+        overrides: &'a BTreeMap<String, ChannelOverride>,
+    ) -> Self {
+        Self {
+            rules: CompiledRules::new(rules),
+            overrides: OverrideIndex::new(overrides),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.overrides.is_empty()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.rules.warnings
+    }
+
+    pub fn resolve_entry(&self, entry: &Entry, original_group: &str) -> Resolution {
+        let parts = RefParts::from_entry(entry, original_group);
+        self.resolve_parts(&parts, &upstream_name(entry))
+    }
+
+    pub fn resolve_parts(&self, parts: &RefParts, upstream: &str) -> Resolution {
+        let lookup = self.overrides.lookup(parts);
+        let (action, matched_override, override_key, ambiguous, override_name) = match lookup {
+            LookupResult::Found { key, item } => (
+                Action::parse(&item.action),
+                true,
+                Some(key.to_string()),
+                false,
+                item.new_name.as_deref(),
+            ),
+            LookupResult::Ambiguous { .. } => (Action::Default, false, None, true, None),
+            LookupResult::None => (Action::Default, false, None, false, None),
+        };
+        if let Some(name) = override_name {
+            let (name, empty) = sanitize_name(name, upstream);
+            return Resolution {
+                key: parts.key.clone(),
+                name,
+                rule: None,
+                from_override: true,
+                empty,
+                action,
+                matched_override,
+                override_key,
+                ambiguous,
+            };
+        }
+        let resolved = self.rules.resolve(upstream);
+        Resolution {
+            key: parts.key.clone(),
+            name: resolved.name,
+            rule: resolved.rule,
+            from_override: false,
+            empty: resolved.empty,
+            action,
+            matched_override,
+            override_key,
+            ambiguous,
+        }
+    }
+
+    /// 只算动作，供选择层使用。返回动作、匹配的覆盖键、是否歧义。
+    pub fn action_entry(
+        &self,
+        entry: &Entry,
+        original_group: &str,
+    ) -> (Action, Option<&'a str>, bool) {
+        let parts = RefParts::from_entry(entry, original_group);
+        self.action_parts(&parts)
+    }
+
+    pub fn action_parts(&self, parts: &RefParts) -> (Action, Option<&'a str>, bool) {
+        match self.overrides.lookup(parts) {
+            LookupResult::Found { key, item } => (Action::parse(&item.action), Some(key), false),
+            LookupResult::Ambiguous { .. } => (Action::Default, None, true),
+            LookupResult::None => (Action::Default, None, false),
+        }
+    }
+
+    /// 歧义查找命中的候选覆盖键。只用于统计，不应用。
+    pub fn ambiguous_keys(&self, parts: &RefParts) -> Vec<&'a str> {
+        match self.overrides.lookup(parts) {
+            LookupResult::Ambiguous { keys } => keys,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// 输出可见性索引。按源构建一次，供渲染与 EPG 复用。
+pub struct OutputIndex<'a> {
+    sources: HashMap<&'a str, OverrideIndex<'a>>,
+}
+
+impl<'a> OutputIndex<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        let mut sources = HashMap::new();
+        for source in &config.playlist.sources {
+            if !source.channel_overrides.is_empty() {
+                sources.insert(
+                    source.id.as_str(),
+                    OverrideIndex::new(&source.channel_overrides),
+                );
+            }
+        }
+        Self { sources }
+    }
+
+    /// 频道是否应从输出中隐藏。歧义时保留输出，避免误隐藏。
+    pub fn hidden(&self, channel: &Channel) -> bool {
+        if channel.source_id.trim().is_empty() {
+            return false;
+        }
+        let Some(index) = self.sources.get(channel.source_id.as_str()) else {
+            return false;
+        };
+        let parts = RefParts::from_channel(channel);
+        matches!(
+            index.lookup(&parts),
+            LookupResult::Found { item, .. } if Action::parse(&item.action) == Action::Exclude
+        )
+    }
+}
+
+/// 删除频道时移除匹配该频道的覆盖。返回是否删除。
+///
+/// 用与输出派生相同的查找逻辑，包含 URL/名称回退。
+pub fn remove_override_for_channel(source: &mut PlaylistSource, channel: &Channel) -> bool {
+    let parts = RefParts::from_channel(channel);
+    let key = {
+        let index = OverrideIndex::new(&source.channel_overrides);
+        match index.lookup(&parts) {
+            LookupResult::Found { key, .. } => Some(key.to_string()),
+            LookupResult::Ambiguous { .. } | LookupResult::None => None,
+        }
+    };
+    key.and_then(|key| source.channel_overrides.remove(&key))
+        .is_some()
+}
+
+/// 保存前重算托管频道名称。返回发生变化的字段数。
+///
+/// 只处理 `sync` 源与 `sync_follow=true` 的频道。`source_name` 为空时先以
+/// 当前名称作为上游基线。没有规则的源只恢复被旧规则改过的名称。
+pub fn reapply_sync_names(config: &mut Config) -> usize {
+    let mut updates: Vec<(String, String, String, String)> = Vec::new();
+    {
+        for source in &config.playlist.sources {
+            if source.mode != "sync" {
+                continue;
+            }
+            let has_rules = !source.name_rules.is_empty() || !source.channel_overrides.is_empty();
+            let resolver = Resolver::new(source);
+            for group in &config.groups {
+                for channel in &group.channels {
+                    if channel.source_id != source.id || !channel.sync_follow {
+                        continue;
+                    }
+                    if !has_rules && channel.source_name.trim().is_empty() {
+                        continue;
+                    }
+                    let upstream = if channel.source_name.trim().is_empty() {
+                        channel.name.clone()
+                    } else {
+                        channel.source_name.clone()
+                    };
+                    if upstream.trim().is_empty() {
+                        continue;
+                    }
+                    let name = if resolver.is_empty() {
+                        upstream.clone()
+                    } else {
+                        let parts = RefParts::from_channel(channel);
+                        let resolved = resolver.resolve_parts(&parts, &upstream);
+                        if resolved.name.trim().is_empty() {
+                            upstream.clone()
+                        } else {
+                            resolved.name
+                        }
+                    };
+                    if channel.source_name != upstream || channel.name != name {
+                        updates.push((group.id.clone(), channel.id.clone(), upstream, name));
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = 0usize;
+    for (gid, cid, source_name, name) in updates {
+        let Some(group) = config.groups.iter_mut().find(|group| group.id == gid) else {
+            continue;
+        };
+        let Some(channel) = group.channels.iter_mut().find(|channel| channel.id == cid) else {
+            continue;
+        };
+        if channel.source_name != source_name {
+            channel.source_name = source_name;
+            changed += 1;
+        }
+        if channel.name != name {
+            channel.name = name;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{Channel, PlaylistSource};
+
+    fn entry(name: &str, tvg_id: &str, group: &str, url: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            tvg_id: if tvg_id.is_empty() {
+                None
+            } else {
+                Some(tvg_id.into())
+            },
+            group_title: Some(group.into()),
+            url: url.into(),
+            ..Entry::default()
+        }
+    }
+
+    fn source(rules: Vec<NameRule>) -> PlaylistSource {
+        PlaylistSource {
+            id: "s1".into(),
+            name_rules: rules,
+            ..PlaylistSource::default()
+        }
+    }
+
+    fn rule(kind: &str, pattern: &str, replacement: &str) -> NameRule {
+        NameRule {
+            kind: kind.into(),
+            pattern: pattern.into(),
+            replacement: replacement.into(),
+        }
+    }
+
+    #[test]
+    fn literal_replaces_whole_name() {
+        let rules = CompiledRules::new(&[rule("literal", "CCTV-1", "央视一套")]);
+        let got = rules.resolve("cctv-1");
+        assert_eq!(got.name, "央视一套");
+        assert_eq!(got.rule, Some(0));
+        assert!(!got.empty);
+        assert_eq!(rules.resolve("CCTV-1 HD").name, "CCTV-1 HD");
+    }
+
+    #[test]
+    fn contains_replaces_first_substring() {
+        let rules = CompiledRules::new(&[rule("contains", "高清", "")]);
+        assert_eq!(rules.resolve("湖南卫视高清").name, "湖南卫视");
+    }
+
+    #[test]
+    fn wildcard_captures_stars() {
+        let rules = CompiledRules::new(&[rule("wildcard", "*高清*", "$1$2")]);
+        assert_eq!(rules.resolve("湖南卫视高清频道").name, "湖南卫视频道");
+        assert_eq!(rules.resolve("高清频道").name, "频道");
+    }
+
+    #[test]
+    fn regex_expands_capture() {
+        let rules = CompiledRules::new(&[rule("regex", r"^CCTV-(\d+) HD$", "CCTV-$1")]);
+        assert_eq!(rules.resolve("CCTV-5 HD").name, "CCTV-5");
+    }
+
+    #[test]
+    fn first_match_wins() {
+        let rules = CompiledRules::new(&[
+            rule("literal", "CCTV-1", "一"),
+            rule("literal", "CCTV-1", "二"),
+        ]);
+        assert_eq!(rules.resolve("CCTV-1").name, "一");
+        assert_eq!(rules.resolve("CCTV-1").rule, Some(0));
+    }
+
+    #[test]
+    fn empty_result_falls_back() {
+        let rules = CompiledRules::new(&[rule("regex", r"^CCTV-1$", "")]);
+        let got = rules.resolve("CCTV-1");
+        assert_eq!(got.name, "CCTV-1");
+        assert!(got.empty);
+    }
+
+    #[test]
+    fn empty_input_skips_rules() {
+        let rules = CompiledRules::new(&[rule("wildcard", "*", "新名")]);
+        assert_eq!(rules.resolve("").name, "");
+    }
+
+    #[test]
+    fn rule_key_is_independent_of_sibling_count() {
+        let one = entry("新闻", "", "央视", "http://up/1.m3u8");
+        let two = entry("新闻HD", "", "央视", "http://up/2.m3u8");
+        let key_one = rule_key(&one, "央视");
+        let key_two = rule_key(&two, "央视");
+        assert_ne!(key_one, key_two);
+        assert!(key_one.contains('#'));
+        assert_eq!(key_one, rule_key(&one, "央视"));
+    }
+
+    #[test]
+    fn override_exact_key_wins() {
+        let ent = entry("CCTV-1", "cctv1", "央视", "http://up/1.m3u8");
+        let mut src = source(Vec::new());
+        let key = rule_key(&ent, "央视");
+        src.channel_overrides.insert(
+            key.clone(),
+            ChannelOverride {
+                tvg_id: "cctv1".into(),
+                name: "CCTV-1".into(),
+                group: "央视".into(),
+                url_hash: url_hash(&ent.url),
+                new_name: Some("央视一套".into()),
+                action: "keep".into(),
+            },
+        );
+        let resolver = Resolver::new(&src);
+        let got = resolver.resolve_entry(&ent, "央视");
+        assert_eq!(got.name, "央视一套");
+        assert_eq!(got.action, Action::Keep);
+        assert!(got.matched_override);
+    }
+
+    #[test]
+    fn override_falls_back_to_url_after_rename() {
+        let old = entry("旧名", "", "央视", "http://up/1.m3u8");
+        let new = entry("新名", "", "央视", "http://up/1.m3u8");
+        let mut src = source(Vec::new());
+        src.channel_overrides.insert(
+            rule_key(&old, "央视"),
+            ChannelOverride {
+                tvg_id: String::new(),
+                name: "旧名".into(),
+                group: "央视".into(),
+                url_hash: url_hash(&old.url),
+                new_name: Some("固定名".into()),
+                action: String::new(),
+            },
+        );
+        let resolver = Resolver::new(&src);
+        let got = resolver.resolve_entry(&new, "央视");
+        assert_eq!(got.name, "固定名");
+        assert!(got.matched_override);
+    }
+
+    #[test]
+    fn override_does_not_transfer_to_sibling_after_delete() {
+        let survivor = entry("新闻", "x", "央视", "http://up/1.m3u8");
+        let deleted = entry("新闻HD", "x", "央视", "http://up/2.m3u8");
+        let mut src = source(Vec::new());
+        src.channel_overrides.insert(
+            rule_key(&deleted, "央视"),
+            ChannelOverride {
+                tvg_id: "x".into(),
+                name: "新闻HD".into(),
+                group: "央视".into(),
+                url_hash: url_hash(&deleted.url),
+                new_name: None,
+                action: "exclude".into(),
+            },
+        );
+        let resolver = Resolver::new(&src);
+        let got = resolver.resolve_entry(&survivor, "央视");
+        assert_eq!(got.action, Action::Default);
+        assert!(!got.matched_override);
+    }
+
+    #[test]
+    fn validate_rejects_bad_regex() {
+        let mut src = source(vec![rule("regex", "(", "x")]);
+        assert!(validate_source(&src).is_err());
+        src.name_rules = vec![rule("regex", "^ok$", "x")];
+        assert!(validate_source(&src).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_override_key() {
+        let mut src = source(Vec::new());
+        src.channel_overrides.insert(
+            "id:nohash".into(),
+            ChannelOverride {
+                url_hash: url_hash("http://up/1.m3u8"),
+                action: "exclude".into(),
+                ..ChannelOverride::default()
+            },
+        );
+        assert!(validate_source(&src).is_err());
+    }
+
+    #[test]
+    fn reapply_restores_name_after_rule_removed() {
+        let mut config = Config::default();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        let mut group = crate::config::model::Group {
+            id: "g1".into(),
+            ..Default::default()
+        };
+        group.channels.push(Channel {
+            id: "c1".into(),
+            name: "旧名".into(),
+            source_name: "上游名".into(),
+            source_id: "s1".into(),
+            source_key: "id:c1".into(),
+            ..Channel::default()
+        });
+        config.groups.push(group);
+        let changed = reapply_sync_names(&mut config);
+        assert!(changed > 0);
+        assert_eq!(config.groups[0].channels[0].name, "上游名");
+    }
+
+    #[test]
+    fn output_index_hides_excluded_channel() {
+        let ent = entry("CCTV-1", "cctv1", "央视", "http://up/1.m3u8");
+        let mut config = Config::default();
+        let mut src = source(Vec::new());
+        src.channel_overrides.insert(
+            rule_key(&ent, "央视"),
+            ChannelOverride {
+                tvg_id: "cctv1".into(),
+                name: "CCTV-1".into(),
+                group: "央视".into(),
+                url_hash: url_hash(&ent.url),
+                new_name: None,
+                action: "exclude".into(),
+            },
+        );
+        config.playlist.sources.push(src);
+        let mut channel = Channel {
+            id: "c1".into(),
+            name: "CCTV-1".into(),
+            url: ent.url.clone(),
+            source_id: "s1".into(),
+            source_key: "id:cctv1".into(),
+            ..Channel::default()
+        };
+        channel
+            .extra
+            .insert("tvg_id".into(), Value::String("cctv1".into()));
+        channel
+            .extra
+            .insert("group_title".into(), Value::String("央视".into()));
+        let index = OutputIndex::new(&config);
+        assert!(index.hidden(&channel));
+    }
+}

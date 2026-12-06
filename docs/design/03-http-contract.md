@@ -714,7 +714,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | --- | --- | --- | --- |
 | GET | `/api/panel/subs/status` | — | `{"sources":[{"id","name","url","enabled","mode","error","channels","groups","last_ok","last_try","last_sync","added","updated","removed","skipped_removals","needs_review","zero_blocked","shrink_permille","duration_ms","syncing","queued","next_sync","ttl"}],"sync":{"enabled","schedule","interval_secs","daily_at"}}` |
 | POST | `/api/panel/subs/groups` | `{"url":"<m3u>"}` | `{"groups":[{"name","count"}],"total":<n>}` |
-| POST | `/api/panel/subs/preview` | `{"source":{"id"?,"url"?,"mode"?,"group_map":{…},"group_mode"?,"merge_group"?,"merge_into":{…}?,"merge_new":{…}?,"unlisted_groups"?,"include"?,"exclude"?,"headers"?,"proxy"?}}` | `{"kept","sample":[{"name","group","tvg_id"}]×≤5,"sync"?,"trace":{"total","after_group","after_global_exclude","after_include","after_exclude","dropped_groups","out_groups":[{"name","count"}]}}` |
+| POST | `/api/panel/subs/preview` | `{"source":{"id"?,"url"?,"mode"?,"group_map":{…},"group_mode"?,"merge_group"?,"merge_into":{…}?,"merge_new":{…}?,"unlisted_groups"?,"include"?,"exclude"?,"name_rules"?:[…],"channel_overrides"?:{…},"headers"?,"proxy"?},"want_channels"?}` | `{"kept","members","visible","output_excluded","kept_rescued","sample":[…],"name_sample":[…],"counts":{…},"warnings":[…],"channel_total","channels_truncated","channels"?:[…],"sync"?,"trace":{"total","after_group","after_global_exclude","after_include","after_exclude","dropped_groups","out_groups":[{"name","count"}]}}` |
 
 规则：
 
@@ -724,13 +724,33 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - `merge_into`：上游分组名 → 已有分组 id。它优先于 `merge_new`，且命中的分组不参与「映射外丢弃」。
 - `merge_new`：上游分组名 → 新组名。命中的分组不参与「映射外丢弃」；新组名参与 `group:` 过滤。只有 `mode=sync` 时使用；聚合预检忽略这两个字段，与聚合清单一致。
 - 未带 `group-title` 的条目分组名为 `(无分组)`。
-- 顺序固定：分组选择/改名 → `global_exclude` → 源 `include` → 源 `exclude`。
+- 顺序固定：分组选择/改名 → `global_exclude` → 频道动作 → 源 `include` → 源 `exclude`。
+- `name_rules` 是源级名称规则。按顺序匹配上游原名，首条命中生效。
+  - `kind` 为 `literal`、`contains`、`wildcard` 或 `regex`。空值按 `literal`。
+  - `literal` 整名匹配，不区分大小写。替换为完整新名。
+  - `contains` 匹配子串，只替换第一处。
+  - `wildcard` 整名匹配。`*` 匹配任意长度，`?` 匹配一个字符。替换可用 `$1..$n`。
+  - `regex` 使用 Rust regex，默认不区分大小写。替换可用 `$1` 或 `${name}`。
+  - 规则结果为空时回退上游原名。规则结果按字符截断到 200。
+- `channel_overrides` 是规则键 → 频道级设置。频道级 `new_name` 优先于源级规则。
+  - 动作 `keep` 可越过源 `include` 与 `exclude`。动作 `exclude` 只隐藏播放列表与 EPG，频道仍参与同步与质量检测。
+  - `keep` 与 `exclude` 都不能越过 `global_exclude` 与分组丢弃。
+  - 规则键：`id:<tvg-id>#<8 hex>`、`name:<分组>\u{1f}<名称>#<8 hex>`，或 `url:<64 hex>`。后缀取自 URL 的 SHA-256。
+  - 匹配顺序：精确规则键 → URL 唯一回退 → `tvg-id` + 原名 → 原名 + 原分组。歧义时不应用。
+- `kept` 与 `members` 是管理集成员数。`visible` 是输出可见数。`output_excluded` 是输出排除数。`kept_rescued` 是被保留救回的条目数。无覆盖时 `kept == members == visible`。
+- `sample` 与 `out_groups` 只统计输出可见成员。`sample` 最多 5 条。
+- `name_sample` 最多 20 条。字段为 `name`、`final_name`、`rule`（0 起）、`group`、`tvg_id`、`from_override`。
+- `counts` 含四阶段计数、`members`、`visible`、`output_excluded`、`kept_rescued`、`name_changed`、`empty_name`、`ambiguous`、`orphan`、`rule_hits[]`。`orphan` 只统计完全未命中的覆盖；歧义覆盖计入 `ambiguous`，不重复计入 `orphan`。
+- `warnings` 列出孤立覆盖、歧义覆盖、空名称回退与行截断。
+- `channels` 只在 `want_channels=true` 时返回，最多 5000 行。行字段：`key`、`raw_name`、`base_name`、`final_name`、`group`、`original_group`、`tvg_id`、`url_hash`、`base_state`、`state`、`action`、`rule`、`name_from_channel`、`empty_name`、`fixed`、`current_name`。响应不含完整 URL。
+- `state` 为 `visible`、`excluded`、`kept` 或 `filtered`。`base_state` 为 `kept`、`not_in_include`、`source_excluded`、`global_excluded` 或 `group_dropped`。
+- 上限：名称规则 64 条/源；频道覆盖 5000 条/源；`pattern` 512 字节；`replacement` 1024 字节；最终名 200 字符。
+- 聚合源没有本地 EPG。输出排除无法过滤上游 EPG。客户端可能仍显示被排除频道的节目。
 - `trace` 的 `after_group` 只计分组阶段；`after_global_exclude`、`after_include`、`after_exclude` 均在分组与全局排除之后，按各自阶段累计。
 - 过滤词：频道名包含；`group:<文本>` 同时匹配原分组、映射分组与 `merge_new` 新组名；`id:<tvg-id>` 精确匹配；`url:<完整地址>` 精确匹配且区分大小写。
 - 过滤词含 `*` 或 `?` 时，裸词、`group:`、`id:` 改为整串通配符匹配。`*` 匹配任意长度，`?` 匹配一个字符。`idname:` 与 `url:` 仍精确匹配。
 - 所有处理器需要管理员会话。
 - 抓取超时 25 秒，正文上限 16 MiB。托管源预检使用草稿源的请求头与代理。
-- `sample` 最多 5 条。
 - `ttl_secs=0` 按 3600 秒；状态 `channels` 为去重后并入条数。
 - 聚合按 URL 去重，范围覆盖同一源与多个源。
 - 源是 `mode=sync` 时，预览增加 `sync` 差异。字段见 [`11-subscription-sync.md`](11-subscription-sync.md) §8.3。

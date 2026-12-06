@@ -267,6 +267,8 @@ pub async fn create_channel(
         return Err(ApiError::conflict("Channel id already exists"));
     }
     let mut channel: Channel = merge_into(&Channel::default(), &body)?;
+    // 手工频道没有上游原名。
+    channel.source_name.clear();
     validate_channel_mode(group, &channel)?;
     if body.get("mode").is_some() {
         channel.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
@@ -306,6 +308,8 @@ pub async fn update_channel(
         .find(|channel| channel.id == cid)
         .ok_or_else(|| ApiError::not_found("Channel not found"))?;
     let mut updated: Channel = merge_into(channel, &body)?;
+    // 上游原名由服务端维护，不接受客户端覆盖。
+    updated.source_name = channel.source_name.clone();
     // 来源标记由服务端维护。客户端带来的值一律丢弃。
     updated.set_mode_source(channel.mode_source());
     validate_channel_mode(group, &updated)?;

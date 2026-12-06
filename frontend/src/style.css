@@ -1801,7 +1801,7 @@ a.compact {
   cursor: default;
 }
 
-/* 排序按钮组：置顶、上移、下移。连成一组，始终可见。 */
+/* 排序按钮组：置顶、上移、下移。连成一组，默认隐藏。 */
 .sort-group {
   display: inline-flex;
   align-items: center;
@@ -1837,6 +1837,39 @@ a.compact {
 .sort-group .icon-btn:disabled {
   opacity: 0.3;
   cursor: inherit;
+}
+
+/* 排序按钮默认隐藏。悬停行或键盘聚焦时显示。触屏常显。
+ * 用透明度隐藏，保留布局占位，避免悬停时行宽跳动。
+ * 不要用 display:none / visibility:hidden：键盘无法聚焦。 */
+.group-head .sort-group,
+.ch-ops .sort-group {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.group-head:hover .sort-group,
+.group-head:focus-within .sort-group,
+.ch-row:hover .sort-group,
+.ch-row:focus-within .sort-group {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .group-head .sort-group,
+  .ch-ops .sort-group {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .group-head .sort-group,
+  .ch-ops .sort-group {
+    transition: none;
+  }
 }
 
 /* 图标 + 文字的轻量按钮（卡片头里的操作）。 */
@@ -1901,13 +1934,6 @@ button.chip.danger-text:hover:not(:disabled) {
 
 .chip.icon-only {
   padding: 0 7px;
-}
-
-/* 「更多」按钮展开时保持高亮，鼠标仍停在按钮上也能看出状态。 */
-button.chip[aria-expanded='true']:not(:disabled) {
-  border-color: var(--accent-line);
-  background: var(--accent-weak);
-  color: var(--accent);
 }
 
 /* --- 徽章 --- */
@@ -4529,33 +4555,6 @@ button.ov-range-btn.active {
   flex-wrap: wrap;
 }
 
-/* 行内「更多」操作条：展开在动作行下方，不遮住列表内容。 */
-.row-more {
-  flex: 1 0 100%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 4px;
-  padding: 7px 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
-  cursor: default;
-  user-select: text;
-}
-
-.row-more .chip:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.row-more-label {
-  color: var(--text3);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
 /* 频道行。 */
 .ch-row {
   display: flex;
@@ -5950,5 +5949,210 @@ button.tab.active:hover:not(:disabled) {
 
   .pager-actions {
     width: 100%;
+  }
+}
+
+/* --- 订阅源名称规则与频道保留/排除 --- */
+
+.name-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.name-rules-head {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.name-rule-row {
+  display: grid;
+  grid-template-columns: 22px 148px minmax(140px, 1fr) 18px minmax(120px, 0.8fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.name-rule-index {
+  color: var(--text3);
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.name-rule-row input {
+  width: 100%;
+  min-width: 0;
+}
+
+.name-rule-arrow {
+  color: var(--text3);
+  text-align: center;
+}
+
+.name-rule-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.name-rule-error {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.name-rule-row .badge {
+  white-space: nowrap;
+}
+
+.modal-wide {
+  width: min(1080px, calc(100vw - 40px));
+}
+
+.channel-browser .modal-body {
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+}
+
+.channel-browser-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  color: var(--text2);
+  font-size: 12.5px;
+}
+
+.channel-browser-filter > input[type='search'] {
+  flex: 1 1 320px;
+  width: auto;
+  min-width: 180px;
+}
+
+.channel-browser-table {
+  max-height: 52vh;
+  overflow: auto;
+}
+
+.channel-browser-table .table {
+  min-width: 860px;
+}
+
+.channel-browser-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+
+.channel-check {
+  width: 32px;
+  text-align: center;
+}
+
+.channel-group-col,
+.channel-id-col {
+  white-space: nowrap;
+}
+
+.channel-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.channel-renamed {
+  color: var(--accent);
+}
+
+.channel-rename-input {
+  min-width: 140px;
+}
+
+.channel-row-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.channel-row-actions .chip {
+  padding: 2px 8px;
+}
+
+.channel-browser-pager {
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.channel-browser .batch-bar {
+  position: sticky;
+  bottom: 0;
+}
+
+.preview-warnings .msg {
+  margin: 4px 0;
+}
+
+@media (max-width: 720px) {
+  .name-rule-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .name-rule-index {
+    width: 20px;
+  }
+
+  .name-rule-kind {
+    flex: 0 0 148px;
+  }
+
+  .name-rule-pattern,
+  .name-rule-replacement {
+    flex: 1 1 100%;
+  }
+
+  .name-rule-arrow {
+    display: none;
+  }
+
+  .name-rule-actions {
+    margin-left: auto;
+  }
+
+  .name-rule-error {
+    flex: 1 1 100%;
+  }
+
+  .modal-wide {
+    width: 100%;
+    max-width: 100%;
+    min-height: 100vh;
+    border-radius: 0;
+  }
+
+  .channel-browser .modal-body {
+    max-height: none;
+  }
+
+  .channel-browser-table .table {
+    min-width: 0;
+  }
+
+  .channel-group-col,
+  .channel-id-col {
+    display: none;
+  }
+
+  .channel-browser-table {
+    max-height: none;
   }
 }

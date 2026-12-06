@@ -246,6 +246,22 @@ async fn sync_changed_playlist(headers: axum::http::HeaderMap) -> Response {
         .into_response()
 }
 
+/// 伪上游：带 `tvg-id` 的托管清单。用于名称规则与删除防回流测试。
+async fn rename_playlist(headers: axum::http::HeaderMap) -> Response {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let body = format!(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"rename1\" group-title=\"改名组\",原名频道\nhttp://{host}/gate-live.m3u8\n"
+    );
+    (
+        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+        body,
+    )
+        .into_response()
+}
+
 /// 伪上游：只保留失效频道，用于源移除测试。
 async fn sync_removed_playlist(headers: axum::http::HeaderMap) -> Response {
     let host = headers
@@ -478,6 +494,7 @@ async fn fixture_with_options(
             axum::routing::post(upstream_translate_single),
         )
         .route("/sync.m3u8", get(sync_playlist))
+        .route("/rename.m3u8", get(rename_playlist))
         .route("/host-cache-source.m3u8", get(host_cache_playlist))
         .route("/sync-removed.m3u8", get(sync_removed_playlist))
         .route("/sync-changed.m3u8", get(sync_changed_playlist))
@@ -5194,6 +5211,516 @@ async fn subs_preview_drops_mapped_group_and_rejects_bad_url() {
         .await
         .expect("请求");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn subs_preview_reports_name_rules_and_channel_overrides() {
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let preview = |body: serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/subs/preview", fixture.base))
+            .header("authorization", auth.clone())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    let url = format!("{}/extra.m3u8", fixture.upstream);
+    let rules = serde_json::json!([
+        { "kind": "wildcard", "pattern": "远端*", "replacement": "远-$1" }
+    ]);
+
+    let response = preview(serde_json::json!({
+        "source": { "url": url, "unlisted_groups": "keep", "name_rules": rules },
+        "want_channels": true
+    }))
+    .await
+    .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["members"], 3, "{body}");
+    assert_eq!(body["visible"], 3, "{body}");
+    assert_eq!(body["channel_total"], 3, "{body}");
+    assert_eq!(body["channels_truncated"], false, "{body}");
+    assert_eq!(body["counts"]["rule_hits"][0], 1, "{body}");
+    assert_eq!(body["counts"]["name_changed"], 1, "{body}");
+    let channels = body["channels"].as_array().expect("频道行");
+    assert_eq!(channels.len(), 3, "{body}");
+    let keep_row = channels
+        .iter()
+        .find(|row| row["tvg_id"] == "keep")
+        .expect("远端频道行");
+    assert_eq!(keep_row["raw_name"], "远端频道");
+    assert_eq!(keep_row["base_name"], "远-频道");
+    assert_eq!(keep_row["final_name"], "远-频道");
+    assert_eq!(keep_row["rule"], 0);
+    assert_eq!(keep_row["state"], "visible");
+    let name_sample = body["name_sample"].as_array().expect("名称样例");
+    assert_eq!(name_sample.len(), 1, "{body}");
+    assert_eq!(name_sample[0]["name"], "远端频道");
+    assert_eq!(name_sample[0]["final_name"], "远-频道");
+    assert_eq!(name_sample[0]["rule"], 0);
+
+    // 用预检行生成频道级排除覆盖，并加入一条孤立覆盖。
+    let key = keep_row["key"].as_str().expect("规则键").to_string();
+    let url_hash = keep_row["url_hash"].as_str().expect("地址摘要").to_string();
+    let mut overrides = serde_json::Map::new();
+    overrides.insert(
+        key,
+        serde_json::json!({
+            "tvg_id": "keep",
+            "name": "远端频道",
+            "group": "远端组",
+            "url_hash": url_hash,
+            "action": "exclude"
+        }),
+    );
+    overrides.insert(
+        "id:ghost#deadbeef".to_string(),
+        serde_json::json!({
+            "tvg_id": "ghost",
+            "name": "幽灵频道",
+            "group": "远端组",
+            "url_hash": "ab".repeat(32),
+            "action": "keep"
+        }),
+    );
+
+    let response = preview(serde_json::json!({
+        "source": {
+            "url": url,
+            "unlisted_groups": "keep",
+            "name_rules": rules,
+            "channel_overrides": overrides
+        },
+        "want_channels": true
+    }))
+    .await
+    .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["members"], 3, "{body}");
+    assert_eq!(body["visible"], 2, "{body}");
+    assert_eq!(body["output_excluded"], 1, "{body}");
+    assert_eq!(body["counts"]["orphan"], 1, "{body}");
+    assert!(
+        body["warnings"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item
+                .as_str()
+                .is_some_and(|text| text.contains("未匹配当前源")))),
+        "{body}"
+    );
+    let channels = body["channels"].as_array().expect("频道行");
+    let hidden = channels
+        .iter()
+        .find(|row| row["tvg_id"] == "keep")
+        .expect("远端频道行");
+    assert_eq!(hidden["state"], "excluded");
+    assert_eq!(hidden["action"], "exclude");
+    assert!(
+        body["sample"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["name"] != "远端频道")),
+        "输出排除的频道不应出现在样例: {body}"
+    );
+
+    // 两条覆盖争用同一地址：歧义，不应用；也不能重复计入孤立。
+    let mut conflicting = serde_json::Map::new();
+    for (suffix, action) in [("aaaaaaaa", "keep"), ("bbbbbbbb", "exclude")] {
+        conflicting.insert(
+            format!("id:keep#{suffix}"),
+            serde_json::json!({
+                "tvg_id": "keep",
+                "name": "远端频道",
+                "group": "远端组",
+                "url_hash": url_hash,
+                "action": action
+            }),
+        );
+    }
+    let response = preview(serde_json::json!({
+        "source": {
+            "url": url,
+            "unlisted_groups": "keep",
+            "channel_overrides": conflicting
+        },
+        "want_channels": true
+    }))
+    .await
+    .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["counts"]["ambiguous"], 1, "{body}");
+    assert_eq!(body["counts"]["orphan"], 0, "{body}");
+    let warnings = body["warnings"].as_array().expect("警告");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("多条匹配设置"))),
+        "{body}"
+    );
+    assert!(
+        warnings.iter().all(|item| !item
+            .as_str()
+            .is_some_and(|text| text.contains("未匹配当前源"))),
+        "{body}"
+    );
+    let channel = body["channels"]
+        .as_array()
+        .expect("频道行")
+        .iter()
+        .find(|row| row["tvg_id"] == "keep")
+        .expect("远端频道行");
+    assert_eq!(channel["action"], "default", "{body}");
+}
+
+#[tokio::test]
+async fn aggregate_output_applies_name_rules_and_channel_exclude() {
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let url = format!("{}/extra.m3u8", fixture.upstream);
+
+    // 先预检，取「跳过频道」的规则键与地址摘要。
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "source": { "url": url, "unlisted_groups": "keep" },
+                "want_channels": true
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let preview: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let channels = preview["channels"].as_array().expect("频道行");
+    let skip = channels
+        .iter()
+        .find(|row| row["tvg_id"] == "skip")
+        .expect("跳过频道行");
+    let key = skip["key"].as_str().expect("规则键").to_string();
+    let url_hash = skip["url_hash"].as_str().expect("地址摘要").to_string();
+
+    let mut overrides = serde_json::Map::new();
+    overrides.insert(
+        key.clone(),
+        serde_json::json!({
+            "tvg_id": "skip",
+            "name": "跳过频道",
+            "group": "远端组",
+            "url_hash": url_hash,
+            "action": "exclude"
+        }),
+    );
+    let config = serde_json::json!({
+        "merge_ttl_secs": 60,
+        "merge_position": "bottom",
+        "global_exclude": [],
+        "sources": [{
+            "id": "s1",
+            "name": "远端源",
+            "url": url,
+            "enabled": true,
+            "ttl_secs": 60,
+            "group_mode": "keep",
+            "group_map": {},
+            "unlisted_groups": "keep",
+            "include": [],
+            "exclude": [],
+            "name_rules": [
+                { "kind": "literal", "pattern": "远端频道", "replacement": "远端新名" }
+            ],
+            "channel_overrides": overrides
+        }]
+    });
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/playlist", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(config.to_string())
+        .send()
+        .await
+        .expect("保存");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("复核")
+            .text()
+            .await
+            .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert_eq!(body["sources"][0]["name_rules"][0]["kind"], "literal");
+    assert_eq!(body["sources"][0]["name_rules"][0]["pattern"], "远端频道");
+    assert_eq!(
+        body["sources"][0]["name_rules"][0]["replacement"],
+        "远端新名"
+    );
+    let saved = &body["sources"][0]["channel_overrides"][&key];
+    assert_eq!(saved["action"], "exclude", "{body}");
+    assert_eq!(saved["url_hash"], url_hash, "{body}");
+
+    let playlist = fetch(&fixture, &fixture.sub(&fixture.token, "playlist.m3u"))
+        .await
+        .text()
+        .await
+        .expect("读正文");
+    assert!(playlist.contains("远端新名"), "{playlist}");
+    assert!(!playlist.contains("远端频道"), "{playlist}");
+    assert!(!playlist.contains("跳过频道"), "{playlist}");
+    assert!(playlist.contains("全局排除"), "{playlist}");
+    assert!(playlist.contains("tvg-id=\"keep\""), "{playlist}");
+    assert!(!playlist.contains("tvg-id=\"skip\""), "{playlist}");
+}
+
+#[tokio::test]
+async fn sync_output_exclude_keeps_membership_and_quality_scope() {
+    let extra = r#"{
+        "quality": { "enabled": true, "probe_mode": "playlist", "max_channels_per_run": 10 },
+        "playlist": { "sources": [{
+            "id": "gate",
+            "name": "门控源",
+            "mode": "sync",
+            "enabled": true,
+            "url": "{upstream}/sync.m3u8"
+        }] }
+    }"#;
+    let fixture = fixture_with_extra(extra).await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let url = format!("{}/sync.m3u8", fixture.upstream);
+
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "source": { "id": "gate", "url": url },
+                "want_channels": true
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let preview: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let channels = preview["channels"].as_array().expect("频道行");
+    let row = channels
+        .iter()
+        .find(|row| row["raw_name"] == "正常频道")
+        .expect("正常频道行");
+    let key = row["key"].as_str().expect("规则键").to_string();
+    let url_hash = row["url_hash"].as_str().expect("地址摘要").to_string();
+
+    let mut config = panel_config(&fixture, &auth).await;
+    let sources = config["playlist"]["sources"]
+        .as_array_mut()
+        .expect("源列表");
+    let source = sources
+        .iter_mut()
+        .find(|source| source["id"] == "gate")
+        .expect("门控源");
+    let mut overrides = serde_json::Map::new();
+    overrides.insert(
+        key,
+        serde_json::json!({
+            "tvg_id": "",
+            "name": "正常频道",
+            "group": "门控",
+            "url_hash": url_hash,
+            "action": "exclude"
+        }),
+    );
+    source["channel_overrides"] = serde_json::Value::Object(overrides);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let report = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
+        .await
+        .expect("同步");
+    assert!(!report.gate_paused);
+
+    // 质量检测仍覆盖该频道，成员资格保留。
+    let snapshot = fixture.state.snapshot();
+    let group = snapshot
+        .groups
+        .iter()
+        .find(|group| group.source_id == "gate")
+        .expect("门控分组");
+    assert_eq!(group.channels.len(), 1);
+    assert_eq!(group.channels[0].name, "正常频道");
+    let filter = tv_buddy::quality::store::QualityFilter::default();
+    let (_, results) = fixture.state.quality_store.list(&filter).expect("质量结果");
+    assert!(
+        results
+            .iter()
+            .any(|item| item.name == "正常频道" && item.action == "admitted"),
+        "{results:?}"
+    );
+
+    // 输出播放列表与用户 EPG 都不含该频道。
+    let playlist = fetch(&fixture, &fixture.sub(&fixture.token, "playlist.m3u"))
+        .await
+        .text()
+        .await
+        .expect("读正文");
+    assert!(!playlist.contains("正常频道"), "{playlist}");
+    let epg = fetch(&fixture, &fixture.sub(&fixture.token, "epg.xml"))
+        .await
+        .text()
+        .await
+        .expect("读正文");
+    assert!(!epg.contains("正常频道"), "{epg}");
+}
+
+#[tokio::test]
+async fn deleting_renamed_channel_does_not_revive_it() {
+    let extra = r#"{"playlist":{"sources":[{
+        "id": "rename",
+        "name": "改名源",
+        "mode": "sync",
+        "enabled": true,
+        "url": "{upstream}/rename.m3u8",
+        "name_rules": [
+            { "kind": "literal", "pattern": "原名频道", "replacement": "新名频道" }
+        ]
+    }]}}"#;
+    let fixture = fixture_with_extra(extra).await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+
+    tv_buddy::subscription::sync_source(&fixture.state, "rename", false)
+        .await
+        .expect("同步");
+    let snapshot = fixture.state.snapshot();
+    let group = snapshot
+        .groups
+        .iter()
+        .find(|group| group.source_id == "rename")
+        .expect("改名分组");
+    assert_eq!(group.channels.len(), 1);
+    let channel = group.channels[0].clone();
+    assert_eq!(channel.name, "新名频道");
+    assert_eq!(channel.source_name, "原名频道");
+    let gid = group.id.clone();
+
+    // 取规则键，保存一条保留设置。
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "source": {
+                    "id": "rename",
+                    "url": format!("{}/rename.m3u8", fixture.upstream)
+                },
+                "want_channels": true
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let preview: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let row = &preview["channels"][0];
+    assert_eq!(row["raw_name"], "原名频道");
+    let key = row["key"].as_str().expect("规则键").to_string();
+    let url_hash = row["url_hash"].as_str().expect("地址摘要").to_string();
+
+    let mut config = panel_config(&fixture, &auth).await;
+    let sources = config["playlist"]["sources"]
+        .as_array_mut()
+        .expect("源列表");
+    let source = sources
+        .iter_mut()
+        .find(|source| source["id"] == "rename")
+        .expect("改名源");
+    let mut overrides = serde_json::Map::new();
+    overrides.insert(
+        key,
+        serde_json::json!({
+            "tvg_id": "rename1",
+            "name": "原名频道",
+            "group": "改名组",
+            "url_hash": url_hash,
+            "action": "keep"
+        }),
+    );
+    source["channel_overrides"] = serde_json::Value::Object(overrides);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    // 删除频道：清除覆盖，并用上游原名写入排除键。
+    let response = fixture
+        .client
+        .delete(format!(
+            "{}/api/panel/groups/{gid}/channels/{}",
+            fixture.base, channel.id
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("删除");
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot = fixture.state.snapshot();
+    let source = snapshot
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == "rename")
+        .expect("改名源");
+    assert!(
+        source.channel_overrides.is_empty(),
+        "{:?}",
+        source.channel_overrides
+    );
+    assert!(
+        source.exclude.iter().any(|pattern| pattern == "id:rename1"),
+        "{:?}",
+        source.exclude
+    );
+
+    // 再次同步：频道不回流。
+    tv_buddy::subscription::sync_source(&fixture.state, "rename", false)
+        .await
+        .expect("再次同步");
+    let snapshot = fixture.state.snapshot();
+    assert!(
+        snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.name != "新名频道"),
+        "删除的频道不应回流"
+    );
+    let playlist = fetch(&fixture, &fixture.sub(&fixture.token, "playlist.m3u"))
+        .await
+        .text()
+        .await
+        .expect("读正文");
+    assert!(!playlist.contains("新名频道"), "{playlist}");
 }
 
 #[test]

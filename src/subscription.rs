@@ -52,6 +52,12 @@ pub struct PlannedChannel {
     pub key: String,
     pub id_base: String,
     pub name: String,
+    /// 上游显示名。名称规则与 EPG 匹配的基线。
+    pub source_name: String,
+    /// 规则定位键。
+    pub rule_key: String,
+    /// 是否从输出播放列表/EPG 隐藏。频道仍是计划成员。
+    pub output_hidden: bool,
     pub url: String,
     /// 上游原分组名。写入 `group_title`，用于显示。
     pub source_group: String,
@@ -156,6 +162,8 @@ pub fn preview_source(source: &PlaylistSource) -> PreviewSource {
         unlisted_groups: source.unlisted_groups.clone(),
         include: source.include.clone(),
         exclude: source.exclude.clone(),
+        name_rules: source.name_rules.clone(),
+        channel_overrides: source.channel_overrides.clone(),
     }
 }
 
@@ -209,16 +217,32 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
         &preview_source(source),
         &config.playlist.global_exclude,
     );
+    let resolver = crate::naming::Resolver::new(source);
+    let rule_active = !resolver.is_empty();
 
-    // 其他来源（含手工）已占用的地址。同址条目丢弃，避免重复。
+    // 其他来源（含手工）已占用的地址。隐藏频道不占用地址，
+    // 避免它压掉其他源的可见副本。
+    let output_index = crate::naming::OutputIndex::new(config);
     let mut external_urls: HashSet<&str> = HashSet::new();
     for group in &config.groups {
         for channel in &group.channels {
-            if channel.source_id != source.id && !channel.url.trim().is_empty() {
+            if channel.source_id != source.id
+                && !channel.url.trim().is_empty()
+                && !output_index.hidden(channel)
+            {
                 external_urls.insert(channel.url.trim());
             }
         }
     }
+
+    // 可见成员的地址集合。隐藏成员与可见成员同址时让可见成员优先。
+    let visible_urls: HashSet<&str> = selection
+        .kept
+        .iter()
+        .filter(|item| !item.output_hidden)
+        .map(|item| item.entry.url.trim())
+        .filter(|url| !url.is_empty())
+        .collect();
 
     let prefix = prefix_for(source);
     let mut channels: Vec<PlannedChannel> = Vec::new();
@@ -231,6 +255,10 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
     for item in &selection.kept {
         let url = item.entry.url.trim();
         if url.is_empty() || external_urls.contains(url) {
+            duplicates += 1;
+            continue;
+        }
+        if item.output_hidden && visible_urls.contains(url) {
             duplicates += 1;
             continue;
         }
@@ -303,10 +331,25 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
         }
 
         let dash = crate::config::model::is_dash_url(&url);
+        let source_name = display_name(item.entry);
+        let (name, rule_key) = if rule_active {
+            let resolution = resolver.resolve_entry(item.entry, &item.original);
+            let name = if resolution.name.trim().is_empty() {
+                source_name.clone()
+            } else {
+                resolution.name
+            };
+            (name, resolution.key)
+        } else {
+            (source_name.clone(), String::new())
+        };
         channels.push(PlannedChannel {
             id_base: channel_id_base(item.entry, &base_key),
             key,
-            name: display_name(item.entry),
+            name,
+            source_name,
+            rule_key,
+            output_hidden: item.output_hidden,
             url,
             source_group: item.original.clone(),
             target,
@@ -1611,7 +1654,9 @@ fn exclude_index(config: &Config) -> ExcludeIndex {
                 .ids
                 .entry((channel.source_id.clone(), id.clone()))
                 .or_insert(0) += 1;
-            let name = channel.name.trim().to_lowercase();
+            let name = crate::naming::channel_upstream_name(channel)
+                .trim()
+                .to_lowercase();
             if !name.is_empty() {
                 *index
                     .names
@@ -1632,7 +1677,9 @@ fn exclude_with_index(config: &mut Config, channel: &Channel, index: &ExcludeInd
         Some(id) => {
             let source_id = channel.source_id.clone();
             let lower = id.to_lowercase();
-            let name = channel.name.trim().to_lowercase();
+            let name = crate::naming::channel_upstream_name(channel)
+                .trim()
+                .to_lowercase();
             if index
                 .ids
                 .get(&(source_id.clone(), lower.clone()))
@@ -1670,6 +1717,9 @@ fn exclude_with_index(config: &mut Config, channel: &Channel, index: &ExcludeInd
         .iter_mut()
         .find(|source| source.id == source_id)
     {
+        // 删除频道时清除该频道的保留/排除/名称覆盖。
+        // 否则旧的 `keep` 会盖过刚写入的 `exclude`，让频道复活。
+        crate::naming::remove_override_for_channel(source, channel);
         if !source.exclude.iter().any(|item| item == &pattern) {
             source.exclude.push(pattern);
         }
@@ -2089,6 +2139,7 @@ fn build_channel(source: &PlaylistSource, planned: &PlannedChannel, id: String) 
     let mut channel = Channel {
         id,
         name: planned.name.clone(),
+        source_name: planned.source_name.clone(),
         url: planned.url.clone(),
         mode: Some(mode_for(source, planned.dash)),
         headers: planned.headers.clone(),
@@ -2104,6 +2155,7 @@ fn build_channel(source: &PlaylistSource, planned: &PlannedChannel, id: String) 
 
 fn write_upstream(channel: &mut Channel, planned: &PlannedChannel) {
     channel.name = planned.name.clone();
+    channel.source_name = planned.source_name.clone();
     channel.url = planned.url.clone();
     channel.headers = planned.headers.clone();
     set_extra(channel, "tvg_id", planned.tvg_id.as_deref());
@@ -2146,6 +2198,7 @@ fn update_fields(source: &PlaylistSource, channel: &mut Channel, planned: &Plann
 
 fn same_upstream(channel: &Channel, planned: &PlannedChannel) -> bool {
     channel.name == planned.name
+        && channel.source_name == planned.source_name
         && channel.url == planned.url
         && channel.headers == planned.headers
         && extra_str(channel, "tvg_id") == planned.tvg_id.as_deref().unwrap_or("")
@@ -3578,5 +3631,125 @@ mod tests {
             single.playlist.sources[0].exclude,
             batch.playlist.sources[0].exclude
         );
+    }
+
+    fn set_override(
+        source: &mut PlaylistSource,
+        entry: &Entry,
+        group: &str,
+        action: &str,
+        new_name: Option<&str>,
+    ) {
+        source.channel_overrides.insert(
+            crate::naming::rule_key(entry, group),
+            crate::config::model::ChannelOverride {
+                tvg_id: entry.tvg_id.as_deref().unwrap_or_default().to_lowercase(),
+                name: entry.name.clone(),
+                group: group.to_string(),
+                url_hash: crate::naming::url_hash(&entry.url),
+                new_name: new_name.map(str::to_string),
+                action: action.to_string(),
+            },
+        );
+    }
+
+    fn rule(pattern: &str, replacement: &str) -> crate::config::model::NameRule {
+        crate::config::model::NameRule {
+            kind: "literal".into(),
+            pattern: pattern.into(),
+            replacement: replacement.into(),
+        }
+    }
+
+    #[test]
+    fn plan_applies_name_rules_and_channel_override() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.name_rules = vec![crate::config::model::NameRule {
+            kind: "wildcard".into(),
+            pattern: "CCTV-*".into(),
+            replacement: "央视-$1".into(),
+        }];
+        let entries = vec![
+            entry("CCTV-1", "央视", "a", "http://up/1.m3u8"),
+            entry("CCTV-5", "央视", "b", "http://up/5.m3u8"),
+        ];
+        set_override(&mut source, &entries[0], "央视", "keep", Some("一套"));
+        run(&mut config, &source, &entries);
+
+        let one = config.groups[0]
+            .channels
+            .iter()
+            .find(|channel| channel.source_name == "CCTV-1")
+            .expect("CCTV-1");
+        assert_eq!(one.name, "一套");
+        let five = config.groups[0]
+            .channels
+            .iter()
+            .find(|channel| channel.source_name == "CCTV-5")
+            .expect("CCTV-5");
+        assert_eq!(five.name, "央视-5");
+    }
+
+    #[test]
+    fn output_exclude_keeps_member_and_marks_hidden() {
+        let mut config = config_with_source();
+        let mut source = source();
+        let entries = vec![entry("CCTV-1", "央视", "a", "http://up/1.m3u8")];
+        set_override(&mut source, &entries[0], "央视", "exclude", None);
+        let plan = plan(&config, &source, &entries);
+        assert_eq!(plan.channels.len(), 1);
+        assert!(plan.channels[0].output_hidden);
+
+        apply(&mut config, &source, &plan);
+        assert_eq!(config.groups[0].channels.len(), 1);
+        config.playlist.sources[0] = source.clone();
+        let index = crate::naming::OutputIndex::new(&config);
+        assert!(index.hidden(&config.groups[0].channels[0]));
+    }
+
+    #[test]
+    fn visible_url_wins_over_hidden_duplicate() {
+        let config = config_with_source();
+        let mut source = source();
+        let entries = vec![
+            entry("隐藏", "央视", "h", "http://up/same.m3u8"),
+            entry("可见", "央视", "v", "http://up/same.m3u8"),
+        ];
+        set_override(&mut source, &entries[0], "央视", "exclude", None);
+        let plan = plan(&config, &source, &entries);
+        assert_eq!(plan.channels.len(), 1);
+        assert_eq!(plan.channels[0].source_name, "可见");
+        assert!(!plan.channels[0].output_hidden);
+    }
+
+    #[test]
+    fn delete_clears_channel_override_and_uses_source_name() {
+        let mut config = config_with_source();
+        let mut source = source();
+        let entries = vec![entry("CCTV-1", "央视", "a", "http://up/1.m3u8")];
+        set_override(&mut source, &entries[0], "央视", "keep", None);
+        run(&mut config, &source, &entries);
+        let channel = config.groups[0].channels[0].clone();
+        exclude_channel(&mut config, &channel);
+        assert!(config.playlist.sources[0].channel_overrides.is_empty());
+        assert!(config.playlist.sources[0]
+            .exclude
+            .iter()
+            .any(|pattern| pattern == "id:a"));
+    }
+
+    #[test]
+    fn pinned_channel_name_survives_rule_change() {
+        let mut config = config_with_source();
+        let mut source = source();
+        let entries = vec![entry("CCTV-1", "央视", "a", "http://up/1.m3u8")];
+        run(&mut config, &source, &entries);
+        config.groups[0].channels[0].sync_follow = false;
+        config.groups[0].channels[0].name = "手工名".into();
+
+        source.name_rules = vec![rule("CCTV-1", "新名")];
+        run(&mut config, &source, &entries);
+        assert_eq!(config.groups[0].channels[0].name, "手工名");
     }
 }

@@ -402,6 +402,7 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
                 bail!("订阅源 {} 的 merge_new 不能有空键或空值", source.id);
             }
         }
+        crate::naming::validate_source(source)?;
     }
     Ok(())
 }

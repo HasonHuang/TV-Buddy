@@ -68,6 +68,14 @@
 | `max_channels` | u64 | 0 | 0 继承全局 |
 | `merge_into` | BTreeMap\<string,string\> | 空 | 上游分组名 → 已有分组 id。显式并入 |
 | `merge_new` | BTreeMap\<string,string\> | 空 | 上游分组名 → 新组名。显式合并到新组；同名共用一组 |
+| `name_rules` | Vec\<NameRule\> | 空 | 源级名称规则。按序首条命中。最多 64 条 |
+| `channel_overrides` | BTreeMap\<string,ChannelOverride\> | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
+
+`NameRule` 字段：`kind`（`literal` / `contains` / `wildcard` / `regex`）、`pattern`、`replacement`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。频道级 `new_name` 优先于全部源级规则。规则结果为空时用上游原名。
+
+`ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include` 与 `exclude`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
+
+规则键与匹配顺序见 [`03-http-contract.md`](03-http-contract.md) §6.16。频道侧用 `source_name` 保存上游原名。删除频道时，先清除该频道的覆盖，再用 `source_name` 写排除键。因此旧的 `keep` 不会让删除的频道回流。
 
 `playback_mode` 与 `format` 用于**新建**同步分组与**新建**同步频道；已有分组与频道保持原值。新建同步频道把源模式写成频道的显式模式，之后管理员可单条覆盖，同步不再改写。
 
@@ -84,6 +92,8 @@
 - `merge_into` 的键与值都不能为空。
 - `merge_new` 的键与值都不能为空。
 - 同一个上游分组同时出现在两张表中时，`merge_into` 优先。
+- `name_rules`：`kind` 合法，`pattern` 非空且不超过 512 字节，`replacement` 不超过 1024 字节，正则可编译。错误信息带 1 起的规则序号。
+- `channel_overrides`：键格式合法，`url_hash` 为 64 位十六进制，动作合法，`new_name` 不超过 200 字符。覆盖项至少有一个新名称或非 `default` 动作。
 
 ### 3.2 全局配置 `[playlist]`
 
@@ -119,11 +129,13 @@
 | --- | --- | --- | --- |
 | `source_id` | string | 空 | 空 = 手工频道 |
 | `source_key` | string | 空 | 源内稳定键 |
+| `source_name` | string | 空 | 上游原名。名称规则、EPG 匹配与防回流键用它 |
 | `sync_follow` | bool | true | 跟随上游字段。用户改上游字段后置 false |
 
 序列化：
 
 - `source_id` 与 `source_key` 为空时省略。
+- `source_name` 为空时省略。
 - `sync_follow=true` 时省略，只写 `false`。
 - 前端把缺失的 `sync_follow` 当作 true。
 
@@ -174,7 +186,7 @@
 
 目标分组内 ID 冲突时追加 `-2`、`-3`。
 
-频道显示名取 `#EXTINF` 逗号后的名称。它为空时用 `tvg-name`，再为空用 URL。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。
+频道显示名按以下顺序取：频道级 `new_name` → 源级名称规则首条命中 → 上游原名。上游原名取 `#EXTINF` 逗号后的名称。它为空时取 `tvg-name`，再为空时取 `频道-<URL 摘要前 8 位>`。`source_name` 保存上游原名。名称规则的结果为空时回退原名。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。EPG 匹配优先用 `tvg_name`，其次 `source_name`，最后当前显示名。
 
 ### 4.3 分组 ID
 
@@ -195,12 +207,14 @@
 
 纯函数。不抓取，不写配置。
 
-1. `select_entries` 与预检共用。顺序：分组选择/改名 → 全局排除 → 源 `include` → 源 `exclude`。
+1. `select_entries` 与预检共用。顺序：分组选择/改名 → 全局排除 → 频道动作 → 源 `include` → 源 `exclude`。
+   - 动作 `keep` 救回被源 `include` / `exclude` 排除的条目。动作 `exclude` 让条目保持成员资格，但标记为输出隐藏。
+   - 分组丢弃与全局排除不能被 `keep` 越过。
    - 过滤词含 `*` 或 `?` 时，裸词、`group:`、`id:` 按整串通配符匹配；不含时保持子串或精确匹配。`idname:` 与 `url:` 始终精确匹配。
    - `merge_into` / `merge_new` 命中的上游分组是显式目标，不参与「映射外丢弃」。
    - `merge_new` 的新组名参与分组过滤；`merge_into` 的目标组名要到配置里解析，过滤仍用上游或映射名。
-2. 收集其他来源（含手工）已占用的 URL。同址外部条目丢弃。
-3. 同源重复 URL 丢弃。计数记入 `skipped_duplicates`。
+2. 收集其他来源（含手工）已占用的 URL。输出隐藏的频道不占用 URL，避免压掉可见副本。同址外部条目丢弃。
+3. 同源重复 URL 丢弃。可见条目优先于输出隐藏条目。计数记入 `skipped_duplicates`。
 4. 生成目标分组名：`group_prefix` 加映射后的分组名；`merge_new` 命中时用新组名。前缀为空时保留原名。
 5. 目标优先级：`merge_into`（已有组 id）→ `merge_new`（新组名）→ `merge_group` / `group_map` / 原名。
 6. 新分组属性：
@@ -208,6 +222,10 @@
    - `playback_mode=auto`：URL 以 `.mpd` 结尾用 `dash`，否则用 `proxy`。
    - `format=auto`：`.mpd` 用 `mpd`，否则用 `hls`。
    - `position=top` 插到第一个非同步分组之前；`bottom` 追加到末尾；空值用 `merge_position`。
+7. 计算名称与规则键：
+   - 显示名按频道级 `new_name` → 源级规则 → 上游原名。
+   - `source_name` 总是保存上游原名。
+   - 规则或覆盖命中时，`rule_key` 保存规则键，供浏览器与删除流程复用。
 
 ### 5.2 应用
 
@@ -228,9 +246,11 @@
    - 只剩手工或固定频道：转为 `manual`，清空来源字段。
 8. 手工分组永不自动删除。手工频道永不自动删除。
 
-“更新”指上游字段实际变化：`name`、`url`、`headers`、`tvg_id`、`tvg_name`、`tvg_logo`、`group_title`。值相同不计。
+“更新”指上游字段实际变化：`name`、`source_name`、`url`、`headers`、`tvg_id`、`tvg_name`、`tvg_logo`、`group_title`。值相同不计。
 
-`sync_follow=false` 的频道保留字段与分组，计入 `skipped_removals`。
+`sync_follow=false` 的频道保留字段与分组，计入 `skipped_removals`。输出动作仍由源规则派生。
+
+删除同步频道时，`exclude_channel` 先清除该频道的 `channel_overrides` 项，再用 `source_name` 生成排除键。这样旧的 `keep` 不会让频道回流。排除键优先用 `id:`；同 id 不唯一时用 `idname:<tvg-id>\u{1f}<原名>`；仍不唯一时用 `url:`。
 
 ### 5.3 幂等
 
@@ -341,6 +361,10 @@
 `POST /api/panel/subs/preview`：
 
 - 保留原有 `kept`、`sample`、`trace`。
+- 增加 `members`、`visible`、`output_excluded`、`kept_rescued`、`name_sample`、`counts`、`warnings`、`channel_total`、`channels_truncated`。
+- `kept` 与 `members` 表示管理集成员数。`visible` 表示输出可见数。`sample` 与 `out_groups` 只统计输出可见成员。
+- 请求带 `want_channels=true` 时增加 `channels`，最多 5000 行。普通预检不返回。
+- 行字段、规则键、计数与上限见 [`03-http-contract.md`](03-http-contract.md) §6.16。
 - 源是托管模式时，增加 `sync`：
 
 ```json
@@ -426,9 +450,19 @@
 1. 基本：名称、URL、启用。
 2. 模式：聚合 / 托管。附差异说明。
 3. 分组：读取分组、映射、未列出分组、前缀、并入已有分组。
-4. 同步：调度、间隔、每天时间、单源上限、播放模式、格式。
-5. 高级：请求头、代理、插入位置。
-6. 预检：新增/更新/移除、分组新增/改名/移除计数、保护提示、保存并开始同步。
+4. 名称规则：类型（整名 / 包含 / 通配 / 正则）、匹配模式、替换内容。按序首条命中。可上移、下移、删除。
+5. 输出保留与排除：管理集 / 输出可见 / 输出排除 / 保留救回计数。「浏览频道」打开频道浏览器。
+6. 同步：调度、间隔、每天时间、单源上限、播放模式、格式。
+7. 高级：请求头、代理、插入位置。
+8. 预检：新增/更新/移除、分组新增/改名/移除计数、保护提示、名称样例、警告、保存并开始同步。
+
+频道浏览器：
+
+- 搜索、状态筛选、每页 200 行、全选当前筛选结果。
+- 行内动作：保留、排除、恢复默认、改名。
+- 批量条：保留所选、排除所选、恢复默认。
+- 返回行数上限 5000。超出时提示用分组或文本过滤缩小范围。
+- 只改草稿。保存后生效。
 
 其他行为：
 
@@ -484,6 +518,11 @@
 | 抓取超时 | 25 秒 | 超时保留现状 |
 | 空清单 | 拦截 | 标记待确认 |
 | 总频道警告 | 5000 | 面板提示。大清单建议用聚合模式 |
+| 名称规则 | 64 条/源 | 保存校验拒绝超限 |
+| 频道覆盖 | 5000 条/源 | 保存校验拒绝超限 |
+| 预检频道行 | 5000 行/次 | 超出时截断并提示 |
+| 最终频道名 | 200 字符 | 超出时截断 |
+| 正则大小 | 1 MiB | 编译失败时按不命中处理；保存校验拒绝 |
 
 补充：
 

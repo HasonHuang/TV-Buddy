@@ -216,18 +216,23 @@ export function Modal({
   onClose,
   children,
   footer,
+  className,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  className?: string;
 }) {
   const overlay = useRef<HTMLDivElement>(null);
   useTopmostEscape(overlay, onClose);
 
   return (
     <div ref={overlay} className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(event) => event.stopPropagation()}>
+      <div
+        className={['modal', className].filter(Boolean).join(' ')}
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="modal-head">
           <h3>{title}</h3>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">
