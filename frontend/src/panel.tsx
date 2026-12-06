@@ -12,6 +12,7 @@ import { SettingsPage } from './settings';
 import { LogosPage } from './logo';
 import { UsersPage } from './users';
 import { PlaylistPage } from './playlist';
+import { clearSnapshots } from './source/snapshot';
 import { LivestreamPage, SchedulePage } from './schedule';
 import { MySubsPage } from './my';
 import { UnbanPanelPage } from './unban-panel';
@@ -187,8 +188,10 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const settingsDirtyRef = useRef(false);
   /** 质量校验页有没有未保存的规则；离开前先确认。 */
   const qualityDirtyRef = useRef(false);
+  /** 订阅源工作台有没有未保存修改；离开前先确认。 */
+  const subsDirtyRef = useRef(false);
   const [pendingNav, setPendingNav] = useState<SectionId | null>(null);
-  const [pendingDirty, setPendingDirty] = useState<'settings' | 'quality' | null>(
+  const [pendingDirty, setPendingDirty] = useState<'settings' | 'quality' | 'subs' | null>(
     null,
   );
   /** 侧栏分区搜索。只过滤导航，不触达接口。 */
@@ -263,9 +266,16 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     if (next === sectionRef.current) return;
     const dirty =
       (sectionRef.current === 'settings' && settingsDirtyRef.current) ||
-      (sectionRef.current === 'quality' && qualityDirtyRef.current);
+      (sectionRef.current === 'quality' && qualityDirtyRef.current) ||
+      (sectionRef.current === 'subs' && subsDirtyRef.current);
     if (dirty) {
-      setPendingDirty(sectionRef.current === 'quality' ? 'quality' : 'settings');
+      setPendingDirty(
+        sectionRef.current === 'quality'
+          ? 'quality'
+          : sectionRef.current === 'subs'
+            ? 'subs'
+            : 'settings',
+      );
       setPendingNav(next);
       return;
     }
@@ -282,6 +292,11 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     qualityDirtyRef.current = dirty;
   }, []);
 
+  /** 订阅源工作台报告未保存状态。 */
+  const markSubsDirty = useCallback((dirty: boolean) => {
+    subsDirtyRef.current = dirty;
+  }, []);
+
   // 浏览器前进/后退：地址已经变了，让面板跟上。设置页有未保存修改时先确认；
   // 取消（或非法分区）后把地址改回当前分区，避免面板与地址栏不一致。
   useEffect(() => {
@@ -294,7 +309,8 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       if (next === sectionRef.current) return;
       const dirty =
         (sectionRef.current === 'settings' && settingsDirtyRef.current) ||
-        (sectionRef.current === 'quality' && qualityDirtyRef.current);
+        (sectionRef.current === 'quality' && qualityDirtyRef.current) ||
+        (sectionRef.current === 'subs' && subsDirtyRef.current);
       if (dirty) {
         // pushState 保留后退目标条目；replaceState 会把目标改写成当前分区，
         // 取消离开后历史记录就被破坏。恢复完整哈希，子页也不会丢。
@@ -303,7 +319,13 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             ? new URL(event.oldURL).hash
             : `#/${sectionRef.current}`;
         window.history.pushState(null, '', restore);
-        setPendingDirty(sectionRef.current === 'quality' ? 'quality' : 'settings');
+        setPendingDirty(
+          sectionRef.current === 'quality'
+            ? 'quality'
+            : sectionRef.current === 'subs'
+              ? 'subs'
+              : 'settings',
+        );
         setPendingNav(next);
         return;
       }
@@ -342,6 +364,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       // 忽略注销错误
     }
     clearToken();
+    clearSnapshots();
     onLogout();
   };
 
@@ -386,6 +409,12 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       aria-current={active === item.id ? 'page' : undefined}
       onClick={() => {
         setNavQuery('');
+        if (active === item.id) {
+          if (item.id === 'subs') {
+            window.dispatchEvent(new Event('tv-buddy:subs-home'));
+          }
+          return;
+        }
         go(item.id);
       }}
     >
@@ -467,7 +496,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         {active === 'schedule' && <SchedulePage view="schedule" />}
         {active === 'epg' && <EpgPanelPage />}
         {active === 'logos' && <LogosPage />}
-        {active === 'subs' && <PlaylistPage />}
+        {active === 'subs' && <PlaylistPage onDirtyChange={markSubsDirty} />}
         {active === 'livestream' && <LivestreamPage />}
         {active === 'assets' && <AssetsPage />}
         {active === 'logs' && <LogsPage />}
@@ -484,12 +513,18 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       {pendingNav ? (
         <Confirm
           title={
-            pendingDirty === 'quality' ? '离开质量校验？' : '离开系统设置？'
+            pendingDirty === 'quality'
+              ? '离开质量校验？'
+              : pendingDirty === 'subs'
+                ? '离开订阅源编辑？'
+                : '离开系统设置？'
           }
           text={
             pendingDirty === 'quality'
               ? '当前有未保存的规则更改。离开后这些更改会丢失。'
-              : '当前有未保存的修改。离开后这些修改会丢失。'
+              : pendingDirty === 'subs'
+                ? '当前有未保存的修改。离开后这些修改会丢失。'
+                : '当前有未保存的修改。离开后这些修改会丢失。'
           }
           confirmText="放弃修改并离开"
           onCancel={() => {
@@ -502,6 +537,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             setPendingNav(null);
             setPendingDirty(null);
             if (dirty === 'quality') markQualityDirty(false);
+            else if (dirty === 'subs') markSubsDirty(false);
             else markSettingsDirty(false);
             show(next);
           }}

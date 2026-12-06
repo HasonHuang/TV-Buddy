@@ -1,0 +1,514 @@
+/** 频道表：搜索、筛选、分页、行内改名与批量动作。 */
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+import type { ChannelOverride, PreviewChannel } from '../api';
+import { Icon } from '../icons';
+import { Badge, Select } from '../ui';
+import {
+  bulkAction,
+  bulkClearRename,
+  canExclude,
+  canKeep,
+  canRename,
+  clearRename,
+  commitRename,
+  projectedOverrides,
+  renameWouldStore,
+  setAction,
+  stateLabel,
+  stateTone,
+  summarize,
+  viewOf,
+  type RowAction,
+  type RowState,
+} from './channel-view';
+
+const PAGE_SIZE = 200;
+const PREVIEW_LIMIT = 5000;
+const MAX_OVERRIDES = 5000;
+
+type StateFilter = 'all' | RowState;
+
+const STATE_OPTIONS: { value: StateFilter; label: string; desc?: string }[] = [
+  { value: 'all', label: '全部状态' },
+  { value: 'visible', label: '输出可见' },
+  { value: 'excluded', label: '已排除' },
+  { value: 'kept', label: '保留救回' },
+  { value: 'filtered', label: '被过滤' },
+];
+
+export function ChannelTable({
+  rows,
+  total,
+  truncated,
+  overrides,
+  displayGroups,
+  scopeKey,
+  disabled,
+  onChange,
+  onNotice,
+}: {
+  rows: PreviewChannel[];
+  total: number;
+  truncated: boolean;
+  overrides: Record<string, ChannelOverride>;
+  /** 原分组 → 显示用最终分组；null 表示丢弃。 */
+  displayGroups: Map<string, string | null>;
+  /** 切换分组时清空选择。 */
+  scopeKey: string;
+  disabled?: boolean;
+  onChange: (next: Record<string, ChannelOverride>) => void;
+  onNotice: (message: string) => void;
+}) {
+  const [keyword, setKeyword] = useState('');
+  const [filter, setFilter] = useState<StateFilter>('all');
+  const [onlyRenamed, setOnlyRenamed] = useState(false);
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [editingKey, setEditingKey] = useState('');
+  const [editingName, setEditingName] = useState('');
+  const [live, setLive] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const skipBlurRef = useRef(false);
+
+  const views = useMemo(() => rows.map((row) => viewOf(row, overrides)), [rows, overrides]);
+  const viewByKey = useMemo(
+    () => new Map(views.map((view) => [view.row.key, view])),
+    [views],
+  );
+  const counts = useMemo(() => summarize(views), [views]);
+
+  const filtered = useMemo(() => {
+    const needle = keyword.trim().toLowerCase();
+    return views.filter((view) => {
+      if (filter !== 'all' && view.state !== filter) return false;
+      if (onlyRenamed && !view.renamed) return false;
+      if (!needle) return true;
+      const { row } = view;
+      const target = displayGroups.get(row.original_group);
+      const finalGroup = target === null ? '丢弃' : target ?? row.group;
+      return [row.raw_name, view.name, finalGroup, row.group, row.tvg_id, row.current_name ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(needle);
+    });
+  }, [views, filter, onlyRenamed, keyword, displayGroups]);
+
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount);
+  const pageRows = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const selectable = filtered.filter((view) => canKeep(view) || canExclude(view));
+  const allSelected =
+    selectable.length > 0 && selectable.every((view) => selected.has(view.row.key));
+  const someSelected = selectable.some((view) => selected.has(view.row.key));
+
+  useEffect(() => {
+    setSelected(new Set());
+    setPage(1);
+    setEditingKey('');
+  }, [scopeKey]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [keyword, filter, onlyRenamed]);
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected && !allSelected;
+    }
+  }, [someSelected, allSelected]);
+
+  useEffect(() => {
+    searchRef.current?.focus();
+  }, []);
+
+  const toggleSelected = (key: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (allSelected) {
+        for (const view of selectable) next.delete(view.row.key);
+      } else {
+        for (const view of selectable) next.add(view.row.key);
+      }
+      return next;
+    });
+  };
+
+  const announce = (message: string) => {
+    setLive(message);
+    onNotice(message);
+  };
+
+  const atOverrideCap = (key: string) =>
+    !Object.prototype.hasOwnProperty.call(overrides, key) &&
+    Object.keys(overrides).length >= MAX_OVERRIDES;
+
+  const setRowAction = (key: string, action: RowAction) => {
+    const view = viewByKey.get(key);
+    if (!view) return;
+    if (action !== 'default' && atOverrideCap(key)) {
+      announce(`覆盖设置已达到 ${MAX_OVERRIDES} 条上限，请先清除部分设置。`);
+      return;
+    }
+    onChange(setAction(overrides, view, action));
+    const label = action === 'keep' ? '保留' : action === 'exclude' ? '排除' : '恢复默认动作';
+    announce(`已${label}：${view.row.raw_name || view.row.key}`);
+  };
+
+  const applyBulk = (action: RowAction) => {
+    if (action !== 'default') {
+      const projected = projectedOverrides(overrides, selected);
+      if (projected > MAX_OVERRIDES) {
+        announce(`覆盖设置将超过 ${MAX_OVERRIDES} 条，已取消。请减少选择。`);
+        return;
+      }
+    }
+    const result = bulkAction(overrides, viewByKey, selected, action);
+    onChange(result.next);
+    setSelected(new Set());
+    const label = action === 'keep' ? '保留' : action === 'exclude' ? '排除' : '恢复默认动作';
+    announce(
+      `已${label} ${result.done} 条${result.skipped > 0 ? `，跳过 ${result.skipped} 条` : ''}`,
+    );
+  };
+
+  const applyClearRename = () => {
+    const result = bulkClearRename(overrides, viewByKey, selected);
+    onChange(result.next);
+    setSelected(new Set());
+    announce(`已清除 ${result.done} 条频道改名`);
+  };
+
+  const commitEditing = (key: string) => {
+    const view = viewByKey.get(key);
+    if (!view) {
+      setEditingKey('');
+      return;
+    }
+    const name = editingName.trim();
+    if (renameWouldStore(view, name) && atOverrideCap(key)) {
+      announce(`覆盖设置已达到 ${MAX_OVERRIDES} 条上限，请先清除部分设置。`);
+      setEditingKey('');
+      return;
+    }
+    onChange(commitRename(overrides, view, editingName));
+    setEditingKey('');
+  };
+
+  const canBulkKeep = [...selected].some((key) => {
+    const view = viewByKey.get(key);
+    return view ? canKeep(view) : false;
+  });
+  const canBulkExclude = [...selected].some((key) => {
+    const view = viewByKey.get(key);
+    return view ? canExclude(view) : false;
+  });
+  const canBulkClear = [...selected].some((key) => viewByKey.get(key)?.renamed);
+
+  return (
+    <div className="channel-table">
+      <div className="channel-summary" aria-live="polite">
+        <span>
+          {truncated
+            ? `当前分组共 ${total} 条，已加载 ${rows.length} 条`
+            : `当前分组共 ${total} 条`}
+        </span>
+        <div className="row">
+          <Badge tone="info">输出可见 {counts.visible}</Badge>
+          <Badge tone="warn">已排除 {counts.excluded}</Badge>
+          <Badge tone="ok">保留救回 {counts.kept}</Badge>
+          <Badge tone="muted">被过滤 {counts.filtered}</Badge>
+          <Badge tone="muted">频道改名 {counts.renamed}</Badge>
+        </div>
+      </div>
+
+      {truncated ? (
+        <p className="msg warn">
+          当前分组超过 {PREVIEW_LIMIT} 行上限，只加载前 {rows.length} 条。请用搜索或状态筛选缩小范围。
+        </p>
+      ) : null}
+
+      <div className="filter-bar channel-filter">
+        <input
+          ref={searchRef}
+          type="search"
+          aria-label="搜索频道"
+          placeholder="搜索原名、显示名、分组或 tvg-id"
+          value={keyword}
+          onChange={(event) => setKeyword(event.target.value)}
+        />
+        <Select
+          ariaLabel="状态筛选"
+          value={filter}
+          options={STATE_OPTIONS}
+          onChange={(next) => setFilter(next as StateFilter)}
+          compact
+        />
+        <label className="check-line">
+          <input
+            type="checkbox"
+            checked={onlyRenamed}
+            onChange={(event) => setOnlyRenamed(event.target.checked)}
+          />
+          只看已改名
+        </label>
+        <span className="muted">已选 {selected.size}</span>
+      </div>
+
+      {rows.length === 0 ? (
+        <div className="ch-empty">当前分组没有已加载频道。</div>
+      ) : filtered.length === 0 ? (
+        <div className="ch-empty">
+          没有匹配的频道。
+          <button
+            className="ghost"
+            onClick={() => {
+              setKeyword('');
+              setFilter('all');
+              setOnlyRenamed(false);
+            }}
+          >
+            清除搜索与筛选
+          </button>
+        </div>
+      ) : (
+        <div className="table-wrap channel-table-wrap">
+          <table className="table" aria-label="源频道列表">
+            <thead>
+              <tr>
+                <th className="channel-check">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    aria-label={
+                      truncated ? '全选已加载的当前筛选结果' : '全选当前筛选结果'
+                    }
+                    checked={allSelected}
+                    disabled={disabled}
+                    onChange={toggleAll}
+                  />
+                </th>
+                <th>原名</th>
+                <th>显示名</th>
+                <th className="channel-group-col">最终分组</th>
+                <th className="channel-id-col">标识</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pageRows.map((view) => {
+                const { row } = view;
+                const selectableRow = canKeep(view) || canExclude(view);
+                const editing = editingKey === row.key;
+                const finalGroup = displayGroups.get(row.original_group);
+                return (
+                  <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
+                    <td className="channel-check">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择频道 ${row.raw_name || row.tvg_id || row.key}`}
+                        checked={selected.has(row.key)}
+                        disabled={disabled || !selectableRow}
+                        onChange={() => toggleSelected(row.key)}
+                      />
+                    </td>
+                    <td>
+                      <div className="channel-name">
+                        <span dir="auto">{row.raw_name || '（未命名）'}</span>
+                        {row.fixed ? (
+                          <span
+                            className="badge muted"
+                            title={
+                              row.current_name
+                                ? `固定名称：${row.current_name}`
+                                : '来源频道已固定，名称由分组页管理'
+                            }
+                          >
+                            固定
+                          </span>
+                        ) : null}
+                        {row.name_from_channel ? (
+                          <span className="badge info">频道改名</span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td>
+                      {editing ? (
+                        <input
+                          className="channel-rename-input"
+                          aria-label="新的频道名称"
+                          dir="auto"
+                          value={editingName}
+                          autoFocus
+                          onChange={(event) => setEditingName(event.target.value)}
+                          onBlur={() => {
+                            if (skipBlurRef.current) {
+                              skipBlurRef.current = false;
+                              return;
+                            }
+                            commitEditing(row.key);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') commitEditing(row.key);
+                            if (event.key === 'Escape') {
+                              skipBlurRef.current = true;
+                              setEditingKey('');
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span dir="auto" className={view.renamed ? 'channel-renamed' : ''}>
+                          {view.name || '—'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="channel-group-col">
+                      {finalGroup === null ? (
+                        <Badge tone="warn">丢弃</Badge>
+                      ) : (
+                        <span dir="auto">{finalGroup ?? row.group ?? '—'}</span>
+                      )}
+                    </td>
+                    <td className="channel-id-col mono" title={row.key}>
+                      {row.tvg_id || '—'}
+                    </td>
+                    <td>
+                      <Badge tone={stateTone(view.state, row.base_state)}>
+                        {stateLabel(view.state, row.base_state)}
+                      </Badge>
+                    </td>
+                    <td>
+                      <div className="channel-row-actions">
+                        <button
+                          className="chip"
+                          aria-pressed={view.action === 'keep'}
+                          disabled={disabled || !canKeep(view)}
+                          onClick={() => setRowAction(row.key, 'keep')}
+                        >
+                          保留
+                        </button>
+                        <button
+                          className="chip"
+                          aria-pressed={view.action === 'exclude'}
+                          disabled={disabled || !canExclude(view)}
+                          onClick={() => setRowAction(row.key, 'exclude')}
+                        >
+                          排除
+                        </button>
+                        <button
+                          className="chip"
+                          disabled={disabled || view.action === 'default'}
+                          onClick={() => setRowAction(row.key, 'default')}
+                        >
+                          恢复默认动作
+                        </button>
+                        <button
+                          className="chip"
+                          disabled={disabled || !canRename(view)}
+                          onClick={() => {
+                            skipBlurRef.current = false;
+                            setEditingKey(row.key);
+                            setEditingName(view.name);
+                          }}
+                        >
+                          改名
+                        </button>
+                        {view.renamed ? (
+                          <button
+                            className="chip"
+                            disabled={disabled}
+                            onClick={() => {
+                              onChange(clearRename(overrides, view));
+                              announce(`已清除频道改名：${row.raw_name || row.key}`);
+                            }}
+                          >
+                            清除改名
+                          </button>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {filtered.length > PAGE_SIZE ? (
+        <div className="row channel-pager">
+          <button className="chip" disabled={safePage <= 1} onClick={() => setPage(safePage - 1)}>
+            上一页
+          </button>
+          <span>
+            第 {safePage} / {pageCount} 页
+          </span>
+          <button
+            className="chip"
+            disabled={safePage >= pageCount}
+            onClick={() => setPage(safePage + 1)}
+          >
+            下一页
+          </button>
+        </div>
+      ) : null}
+
+      {selected.size > 0 ? (
+        <div className="batch-bar" role="region" aria-label="频道批量操作">
+          <div className="batch-info">
+            <Icon name="check" size={14} />
+            <span aria-live="polite">
+              已选 {selected.size} 条{truncated ? '（仅已加载行）' : ''}
+            </span>
+          </div>
+          <div className="row">
+            <button className="chip" disabled={disabled || !canBulkKeep} onClick={() => applyBulk('keep')}>
+              保留所选
+            </button>
+            <button
+              className="chip"
+              disabled={disabled || !canBulkExclude}
+              onClick={() => applyBulk('exclude')}
+            >
+              排除所选
+            </button>
+            <button className="chip" disabled={disabled} onClick={() => applyBulk('default')}>
+              恢复默认动作
+            </button>
+            <button
+              className="chip"
+              disabled={disabled || !canBulkClear}
+              onClick={applyClearRename}
+            >
+              清除所选改名
+            </button>
+            <button className="chip" onClick={() => setSelected(new Set())}>
+              清除选择
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <span className="sr-only" aria-live="polite">
+        {live}
+      </span>
+
+      <p className="hint">
+        排除只影响播放列表与 EPG；被排除频道仍参与质量检测。保留可越过源级只保留/排除，
+        不能越过全局排除与分组丢弃。「恢复默认动作」只清动作，频道改名单独清除。
+      </p>
+    </div>
+  );
+}

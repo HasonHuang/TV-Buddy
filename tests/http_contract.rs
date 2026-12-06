@@ -4861,6 +4861,533 @@ async fn subs_preview_supports_wildcards() {
     assert_eq!(body["trace"]["after_exclude"], 1, "{body}");
 }
 
+/// 计数型伪上游。每次请求 `/source.m3u8` 增加一次。
+async fn serve_counted_playlist(body: String) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let body = Arc::new(body);
+    let app = Router::new().route(
+        "/source.m3u8",
+        get(move || {
+            let body = body.clone();
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    body.to_string(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    (serve(app).await, hits)
+}
+
+#[tokio::test]
+async fn subs_preview_reuses_snapshot_without_upstream_fetch() {
+    let body = "#EXTM3U\n\
+        #EXTINF:-1 tvg-id=\"a\" group-title=\"A\",A1\nhttp://up/a1.m3u8\n\
+        #EXTINF:-1 tvg-id=\"b\" group-title=\"A\",A2\nhttp://up/a2.m3u8\n\
+        #EXTINF:-1 tvg-id=\"c\" group-title=\"B\",B1\nhttp://up/b1.m3u8\n";
+    let (upstream, hits) = serve_counted_playlist(body.into()).await;
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let url = format!("{upstream}/source.m3u8");
+    let preview = |body: serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/subs/preview", fixture.base))
+            .header("authorization", auth.clone())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+
+    let first: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": {
+                "id": "s1",
+                "url": url,
+                "mode": "proxy",
+                "unlisted_groups": "keep"
+            },
+            "want_channels": true
+        }))
+        .await
+        .expect("第一次预检")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    let snapshot = first["snapshot"]["id"]
+        .as_str()
+        .expect("应返回快照")
+        .to_string();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "{first}");
+    assert_eq!(
+        first["channels"].as_array().expect("行").len(),
+        3,
+        "{first}"
+    );
+    assert_eq!(first["channels_scope_total"], 3, "{first}");
+    assert_eq!(first["channels_scope_truncated"], false, "{first}");
+    let groups = first["groups"].as_array().expect("分组汇总");
+    assert_eq!(groups.len(), 2, "{first}");
+    let group_a = groups
+        .iter()
+        .find(|group| group["original"] == "A")
+        .expect("A");
+    assert_eq!(group_a["total"], 2, "{first}");
+    assert_eq!(group_a["target"], "A", "{first}");
+    assert_eq!(group_a["target_kind"], "keep", "{first}");
+    let group_b = groups
+        .iter()
+        .find(|group| group["original"] == "B")
+        .expect("B");
+    assert_eq!(group_b["total"], 1, "{first}");
+
+    let second: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": {
+                "id": "s1",
+                "url": url,
+                "mode": "proxy",
+                "unlisted_groups": "keep",
+                "name_rules": [
+                    { "kind": "literal", "pattern": "A1", "replacement": "A-one" }
+                ]
+            },
+            "snapshot_id": snapshot,
+            "want_channels": false
+        }))
+        .await
+        .expect("重算")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "重算不应回源：{second}");
+    assert_eq!(second["snapshot"]["id"], snapshot, "{second}");
+    assert!(second.get("channels").is_none(), "{second}");
+    assert_eq!(second["channels_scope_total"], 3, "{second}");
+    assert_eq!(second["counts"]["rule_name_changed"], 1, "{second}");
+    assert_eq!(second["rule_stats"][0]["hits"], 1, "{second}");
+    assert_eq!(
+        second["rule_stats"][0]["samples"][0]["final_name"], "A-one",
+        "{second}"
+    );
+
+    let unknown = preview(serde_json::json!({
+        "source": { "id": "s1", "url": url, "mode": "proxy" },
+        "snapshot_id": "00000000-0000-4000-8000-000000000000",
+        "want_channels": false
+    }))
+    .await
+    .expect("未知快照");
+    assert_eq!(unknown.status(), StatusCode::CONFLICT);
+    let unknown: serde_json::Value =
+        serde_json::from_str(&unknown.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(unknown["code"], "snapshot_expired", "{unknown}");
+
+    let stale = preview(serde_json::json!({
+        "source": { "id": "s1", "url": format!("{upstream}/other.m3u8"), "mode": "proxy" },
+        "snapshot_id": snapshot,
+        "want_channels": false
+    }))
+    .await
+    .expect("参数变化");
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale: serde_json::Value =
+        serde_json::from_str(&stale.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(stale["code"], "snapshot_stale", "{stale}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "stale 不应回源");
+
+    let wrong_source = preview(serde_json::json!({
+        "source": { "id": "s2", "url": url, "mode": "proxy" },
+        "snapshot_id": snapshot,
+        "want_channels": false
+    }))
+    .await
+    .expect("源 id 不符");
+    assert_eq!(wrong_source.status(), StatusCode::CONFLICT);
+    let wrong_source: serde_json::Value =
+        serde_json::from_str(&wrong_source.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(wrong_source["code"], "snapshot_stale", "{wrong_source}");
+}
+
+#[tokio::test]
+async fn subs_preview_keeps_snapshot_after_source_saved_with_new_url() {
+    let body = "#EXTM3U\n\
+        #EXTINF:-1 tvg-id=\"a\" group-title=\"A\",A1\nhttp://up/a1.m3u8\n";
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let body = Arc::new(body);
+    let app = Router::new().route(
+        "/new.m3u8",
+        get(move || {
+            let body = body.clone();
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    body.to_string(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let upstream = serve(app).await;
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let old_url = format!("{upstream}/old.m3u8");
+    let new_url = format!("{upstream}/new.m3u8");
+    let source = serde_json::json!({
+        "id": "s1",
+        "name": "源",
+        "url": old_url,
+        "mode": "aggregate",
+        "unlisted_groups": "keep"
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/playlist/sources", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(source.to_string())
+        .send()
+        .await
+        .expect("创建源");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 用户先把地址改成 new_url，再读取频道；此时源尚未保存。
+    let preview = |body: serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/subs/preview", fixture.base))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    let first: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": {
+                "id": "s1",
+                "url": new_url,
+                "mode": "aggregate",
+                "unlisted_groups": "keep"
+            },
+            "want_channels": true
+        }))
+        .await
+        .expect("读取新地址")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    let snapshot = first["snapshot"]["id"]
+        .as_str()
+        .expect("应返回快照")
+        .to_string();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "{first}");
+
+    // 保存源。抓取参数从 old_url 变为 new_url。
+    let response = fixture
+        .client
+        .put(format!(
+            "{}/api/panel/playlist/sources/s1?keep_content=0",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "id": "s1",
+                "name": "源",
+                "url": new_url,
+                "mode": "aggregate",
+                "unlisted_groups": "keep"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("保存源");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 与新参数一致的快照必须保留。
+    let second: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": {
+                "id": "s1",
+                "url": new_url,
+                "mode": "aggregate",
+                "unlisted_groups": "keep"
+            },
+            "snapshot_id": snapshot,
+            "want_channels": false
+        }))
+        .await
+        .expect("保存后重算")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "重算不应回源：{second}");
+    assert_eq!(second["snapshot"]["id"], snapshot, "{second}");
+    assert_eq!(second["channel_total"], 1, "{second}");
+
+    // 再改地址到第三个值，保存后旧快照必须失效。
+    let response = fixture
+        .client
+        .put(format!(
+            "{}/api/panel/playlist/sources/s1?keep_content=0",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "id": "s1",
+                "name": "源",
+                "url": format!("{upstream}/other.m3u8"),
+                "mode": "aggregate",
+                "unlisted_groups": "keep"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("再次保存");
+    assert_eq!(response.status(), StatusCode::OK);
+    let stale = preview(serde_json::json!({
+        "source": {
+            "id": "s1",
+            "url": new_url,
+            "mode": "aggregate",
+            "unlisted_groups": "keep"
+        },
+        "snapshot_id": snapshot,
+        "want_channels": false
+    }))
+    .await
+    .expect("旧快照");
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale: serde_json::Value =
+        serde_json::from_str(&stale.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(stale["code"], "snapshot_expired", "{stale}");
+}
+
+#[tokio::test]
+async fn subs_preview_group_scope_reads_rows_after_global_limit() {
+    let mut body = String::from("#EXTM3U\n");
+    for index in 0..5001 {
+        body.push_str(&format!(
+            "#EXTINF:-1 tvg-id=\"a{index}\" group-title=\"A\",A{index}\nhttp://up/a{index}.m3u8\n"
+        ));
+    }
+    body.push_str("#EXTINF:-1 tvg-id=\"b0\" group-title=\"B\",B0\nhttp://up/b0.m3u8\n");
+    let (upstream, hits) = serve_counted_playlist(body).await;
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let url = format!("{upstream}/source.m3u8");
+    let preview = |body: serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/subs/preview", fixture.base))
+            .header("authorization", auth.clone())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+
+    let first: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": { "url": url, "mode": "proxy", "unlisted_groups": "keep" },
+            "want_channels": true
+        }))
+        .await
+        .expect("第一次预检")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    let snapshot = first["snapshot"]["id"].as_str().expect("快照").to_string();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "{first}");
+    assert_eq!(
+        first["channels"].as_array().expect("行").len(),
+        5000,
+        "{first}"
+    );
+    assert_eq!(first["channels_truncated"], true, "{first}");
+    assert_eq!(first["channels_scope_total"], 5002, "{first}");
+    assert_eq!(first["channels_scope_truncated"], true, "{first}");
+    let groups = first["groups"].as_array().expect("分组汇总");
+    assert_eq!(
+        groups
+            .iter()
+            .find(|group| group["original"] == "A")
+            .expect("A")["total"],
+        5001,
+        "{first}"
+    );
+    assert_eq!(
+        groups
+            .iter()
+            .find(|group| group["original"] == "B")
+            .expect("B")["total"],
+        1,
+        "{first}"
+    );
+    let warnings = first["warnings"].as_array().expect("警告");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("共 5002 条"))),
+        "{first}"
+    );
+
+    // 只重算汇总时，截断警告不能丢。
+    let summary: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": { "url": url, "mode": "proxy", "unlisted_groups": "keep" },
+            "snapshot_id": snapshot,
+            "want_channels": false
+        }))
+        .await
+        .expect("汇总重算")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert!(summary.get("channels").is_none(), "{summary}");
+    assert_eq!(summary["channel_total"], 5002, "{summary}");
+    let warnings = summary["warnings"].as_array().expect("警告");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("共 5002 条"))),
+        "{summary}"
+    );
+
+    let scoped: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": { "url": url, "mode": "proxy", "unlisted_groups": "keep" },
+            "snapshot_id": snapshot,
+            "original_group": "B",
+            "want_channels": true
+        }))
+        .await
+        .expect("按组读取")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "按组读取不应回源");
+    let channels = scoped["channels"].as_array().expect("组行");
+    assert_eq!(channels.len(), 1, "{scoped}");
+    assert_eq!(channels[0]["raw_name"], "B0", "{scoped}");
+    assert_eq!(scoped["channels_scope_total"], 1, "{scoped}");
+    assert_eq!(scoped["channels_scope_truncated"], false, "{scoped}");
+    assert_eq!(scoped["channels_truncated"], true, "{scoped}");
+
+    // 组内超过上限时，警告必须用组内总数，不能写全源总数。
+    let big: serde_json::Value = serde_json::from_str(
+        &preview(serde_json::json!({
+            "source": { "url": url, "mode": "proxy", "unlisted_groups": "keep" },
+            "snapshot_id": snapshot,
+            "original_group": "A",
+            "want_channels": true
+        }))
+        .await
+        .expect("按大组读取")
+        .text()
+        .await
+        .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    assert_eq!(big["channels_scope_total"], 5001, "{big}");
+    assert_eq!(big["channels_scope_truncated"], true, "{big}");
+    let warnings = big["warnings"].as_array().expect("警告");
+    assert!(
+        warnings.iter().any(|item| item
+            .as_str()
+            .is_some_and(|text| text.contains("当前分组共 5001 条"))),
+        "{big}"
+    );
+}
+
+#[tokio::test]
+async fn subs_preview_snapshot_is_cleared_by_cache_flush() {
+    let body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"A\",A1\nhttp://up/a1.m3u8\n";
+    let (upstream, hits) = serve_counted_playlist(body.into()).await;
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let url = format!("{upstream}/source.m3u8");
+    let first: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .post(format!("{}/api/panel/subs/preview", fixture.base))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "source": { "url": url, "mode": "proxy", "unlisted_groups": "keep" },
+                    "want_channels": true
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("预检")
+            .text()
+            .await
+            .expect("读正文"),
+    )
+    .expect("解析 JSON");
+    let snapshot = first["snapshot"]["id"].as_str().expect("快照").to_string();
+
+    let flush = fixture
+        .client
+        .post(format!("{}/api/panel/cache/flush", fixture.base))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("清缓存");
+    assert_eq!(flush.status(), StatusCode::OK);
+
+    let after = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "source": { "url": url, "mode": "proxy" },
+                "snapshot_id": snapshot,
+                "want_channels": false
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("重算");
+    assert_eq!(after.status(), StatusCode::CONFLICT);
+    let after: serde_json::Value =
+        serde_json::from_str(&after.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(after["code"], "snapshot_expired", "{after}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn playlist_dedups_urls_across_sources() {
     let extra = r#"{"playlist":{"sources":[{"id":"s1","name":"源一","url":"{upstream}/extra.m3u8","enabled":true,"unlisted_groups":"keep"},{"id":"s2","name":"源二","url":"{upstream}/extra.m3u8","enabled":true,"unlisted_groups":"keep"}]}}"#;

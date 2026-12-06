@@ -35,6 +35,7 @@ pub mod metrics_store;
 pub mod naming;
 pub mod paths;
 pub mod playlist;
+pub mod preview_snapshot;
 pub mod proxy;
 pub mod quality;
 pub mod reload;

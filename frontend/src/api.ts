@@ -423,10 +423,51 @@ export type PreviewCounts = {
   output_excluded: number;
   kept_rescued: number;
   name_changed: number;
+  rule_name_changed: number;
+  channel_name_changed: number;
   empty_name: number;
   ambiguous: number;
   orphan: number;
   rule_hits: number[];
+};
+
+/** 预检分组汇总。`target_kind=merge_existing` 时 `target` 是分组 gid。 */
+export type PreviewGroup = {
+  original: string;
+  target: string | null;
+  target_kind: string;
+  total: number;
+  members: number;
+  visible: number;
+  output_excluded: number;
+  kept_rescued: number;
+  group_dropped: number;
+  global_excluded: number;
+  not_in_include: number;
+  source_excluded: number;
+  filtered: number;
+  ambiguous: number;
+};
+
+export type PreviewRuleSample = {
+  raw_name: string;
+  final_name: string;
+  group: string;
+  from_override: boolean;
+};
+
+export type PreviewRuleStat = {
+  index: number;
+  hits: number;
+  changed: number;
+  empty: number;
+  samples: PreviewRuleSample[];
+};
+
+export type PreviewSnapshotMeta = {
+  id: string;
+  fetched_at: number;
+  expires_at: number;
 };
 
 export type PreviewSync = {
@@ -454,10 +495,15 @@ export type SubsPreview = {
   kept_rescued: number;
   sample: { name: string; group: string; tvg_id: string }[];
   name_sample: PreviewNameSample[];
+  snapshot: PreviewSnapshotMeta | null;
+  groups: PreviewGroup[];
+  rule_stats: PreviewRuleStat[];
   counts: PreviewCounts;
   warnings: string[];
   channel_total: number;
   channels_truncated: boolean;
+  channels_scope_total: number;
+  channels_scope_truncated: boolean;
   channels?: PreviewChannel[];
   sync?: PreviewSync | null;
   trace: {

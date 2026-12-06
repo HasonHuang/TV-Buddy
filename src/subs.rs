@@ -43,6 +43,30 @@ impl PreviewSource {
     }
 }
 
+/// 分组的最终目标类型。用于预检分组汇总。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Keep,
+    Map,
+    Merge,
+    MergeNew,
+    MergeExisting,
+    Drop,
+}
+
+impl TargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Map => "map",
+            Self::Merge => "merge",
+            Self::MergeNew => "merge_new",
+            Self::MergeExisting => "merge_existing",
+            Self::Drop => "drop",
+        }
+    }
+}
+
 /// 分组选择与改名规则。预检和订阅聚合共用。
 pub struct GroupRules<'a> {
     pub group_map: &'a BTreeMap<String, String>,
@@ -96,6 +120,52 @@ impl GroupRules<'_> {
             "map" if !mapped.is_empty() => mapped.to_string(),
             _ => original.to_string(),
         })
+    }
+
+    /// 分组汇总的展示目标。与 [`Self::target`] 的区别：
+    ///
+    /// `merge_into` 返回目标 gid（kind = `merge_existing`）。`target` 仍按
+    /// 预览过滤语义返回常规名称，避免把 gid 写进 `out_groups` 与 `group:` 过滤。
+    pub fn display_target(&self, original: &str) -> (Option<String>, TargetKind) {
+        if let Some(id) = self
+            .merge_into
+            .get(original)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            return (Some(id.to_string()), TargetKind::MergeExisting);
+        }
+        if let Some(name) = self
+            .merge_new
+            .get(original)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            return (Some(name.to_string()), TargetKind::MergeNew);
+        }
+        let target = self.target(original);
+        let Some(name) = target else {
+            return (None, TargetKind::Drop);
+        };
+        let mode = match self.group_mode.trim() {
+            "map" => "map",
+            "merge" => "merge",
+            _ => "keep",
+        };
+        let mapped = self
+            .group_map
+            .get(original)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty());
+        let merge = self.merge_group.trim();
+        let kind = if mode == "map" && mapped == Some(name.as_str()) {
+            TargetKind::Map
+        } else if mode == "merge" && !merge.is_empty() && name == merge {
+            TargetKind::Merge
+        } else {
+            TargetKind::Keep
+        };
+        (Some(name), kind)
     }
 }
 
@@ -218,6 +288,48 @@ pub struct PreviewRow {
     pub current_name: Option<String>,
 }
 
+/// 预检的分组汇总。计数来自全量 `DetailedSelection.rows`，不受行截断影响。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub original: String,
+    /// 展示目标；`merge_existing` 时是目标 gid，由前端解析成组名。
+    pub target: Option<String>,
+    pub target_kind: TargetKind,
+    pub total: usize,
+    pub members: usize,
+    pub visible: usize,
+    pub output_excluded: usize,
+    pub kept_rescued: usize,
+    pub group_dropped: usize,
+    pub global_excluded: usize,
+    pub not_in_include: usize,
+    pub source_excluded: usize,
+    /// 未进入管理集的总数（`!member`）。
+    pub filtered: usize,
+    pub ambiguous: usize,
+}
+
+/// 单条名称规则的命中样例。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSample {
+    pub raw_name: String,
+    pub final_name: String,
+    pub group: String,
+    pub from_override: bool,
+}
+
+/// 单条名称规则的命中统计。只统计可见行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleStat {
+    pub index: usize,
+    pub hits: usize,
+    /// 最终名称与原名不同，且未被频道级改名覆盖。
+    pub changed: usize,
+    /// 规则结果为空，已回退原名。
+    pub empty: usize,
+    pub samples: Vec<RuleSample>,
+}
+
 /// 预检结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewResult {
@@ -236,10 +348,21 @@ pub struct PreviewResult {
     pub rows: Vec<PreviewRow>,
     pub name_sample: Vec<NameSample>,
     pub name_changed: usize,
+    /// 源级规则实际改名数。
+    pub rule_name_changed: usize,
+    /// 频道级覆盖实际改名数。
+    pub channel_name_changed: usize,
     pub empty_name: usize,
     pub rule_hits: Vec<usize>,
+    pub rule_stats: Vec<RuleStat>,
+    pub groups: Vec<GroupSummary>,
     pub channel_total: usize,
+    /// 全源是否超过行上限（旧字段语义）。
     pub truncated: bool,
+    /// 当前 scope 的原始行数。
+    pub scope_total: usize,
+    /// 当前 scope 是否超过行上限。
+    pub scope_truncated: bool,
 }
 
 /// 按分组统计条目；分组名空时记为 `(无分组)`。
@@ -271,7 +394,37 @@ pub fn preview_with_rows(
     sample_limit: usize,
     row_limit: usize,
 ) -> PreviewResult {
+    preview_with_scope(
+        entries,
+        source,
+        global_exclude,
+        sample_limit,
+        row_limit,
+        None,
+    )
+}
+
+/// 预检并生成逐频道行。
+///
+/// `original_group` 只过滤输出的 [`PreviewRow`]。分组汇总、规则统计与
+/// 顶层计数仍按全源计算。这样组内行截断时，左侧分组列表仍完整。
+pub fn preview_with_scope(
+    entries: &[Entry],
+    source: &PreviewSource,
+    global_exclude: &[String],
+    sample_limit: usize,
+    row_limit: usize,
+    original_group: Option<&str>,
+) -> PreviewResult {
     let detailed = select_detailed(entries, source, global_exclude);
+    let rules = GroupRules {
+        group_map: &source.group_map,
+        group_mode: &source.group_mode,
+        merge_group: &source.merge_group,
+        merge_into: &source.merge_into,
+        merge_new: &source.merge_new,
+        unlisted_groups: &source.unlisted_groups,
+    };
     let resolver = Resolver::from_parts(&source.name_rules, &source.channel_overrides);
     let rules_only = crate::naming::CompiledRules::new(&source.name_rules);
     let matched_keys: HashSet<&str> = detailed
@@ -313,9 +466,22 @@ pub fn preview_with_rows(
 
     let mut rows = Vec::new();
     let mut name_sample = Vec::new();
-    let mut name_changed = 0usize;
+    let mut rule_name_changed = 0usize;
+    let mut channel_name_changed = 0usize;
     let mut empty_name = 0usize;
     let mut rule_hits = vec![0usize; source.name_rules.len()];
+    let mut rule_stats: Vec<RuleStat> = (0..source.name_rules.len())
+        .map(|index| RuleStat {
+            index,
+            hits: 0,
+            changed: 0,
+            empty: 0,
+            samples: Vec::new(),
+        })
+        .collect();
+    let mut groups: BTreeMap<String, GroupSummary> = BTreeMap::new();
+    let mut scope_total = 0usize;
+
     for row in &detailed.rows {
         let raw_name = crate::naming::upstream_name(row.entry);
         let parts = RefParts::from_entry(row.entry, &row.original);
@@ -333,16 +499,29 @@ pub fn preview_with_rows(
         } else {
             resolution.name.clone()
         };
+        let group = row.group.clone().unwrap_or_else(|| row.original.clone());
         let visible = row.member && !row.output_hidden;
+        let in_scope = match original_group {
+            Some(want) => want == row.original,
+            None => true,
+        };
+        if in_scope {
+            scope_total += 1;
+        }
+
         if visible {
             if final_name != raw_name {
-                name_changed += 1;
+                if resolution.from_override {
+                    channel_name_changed += 1;
+                } else {
+                    rule_name_changed += 1;
+                }
                 if name_sample.len() < sample_limit {
                     name_sample.push(NameSample {
                         name: raw_name.clone(),
                         final_name: final_name.clone(),
                         rule: resolution.rule,
-                        group: row.group.clone().unwrap_or_else(|| row.original.clone()),
+                        group: group.clone(),
                         tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
                         from_override: resolution.from_override,
                     });
@@ -355,9 +534,78 @@ pub fn preview_with_rows(
                 if let Some(hit) = rule_hits.get_mut(index) {
                     *hit += 1;
                 }
+                if let Some(stat) = rule_stats.get_mut(index) {
+                    stat.hits += 1;
+                    if resolution.empty {
+                        stat.empty += 1;
+                    }
+                    if final_name != raw_name && !resolution.from_override {
+                        stat.changed += 1;
+                    }
+                    if stat.samples.len() < 3 {
+                        stat.samples.push(RuleSample {
+                            raw_name: raw_name.clone(),
+                            final_name: final_name.clone(),
+                            group: group.clone(),
+                            from_override: resolution.from_override,
+                        });
+                    }
+                }
             }
         }
-        if row_limit > 0 && rows.len() < row_limit {
+
+        let summary = groups.entry(row.original.clone()).or_insert_with(|| {
+            let (target, target_kind) = rules.display_target(&row.original);
+            GroupSummary {
+                original: row.original.clone(),
+                target,
+                target_kind,
+                total: 0,
+                members: 0,
+                visible: 0,
+                output_excluded: 0,
+                kept_rescued: 0,
+                group_dropped: 0,
+                global_excluded: 0,
+                not_in_include: 0,
+                source_excluded: 0,
+                filtered: 0,
+                ambiguous: 0,
+            }
+        });
+        summary.total += 1;
+        if row.member {
+            summary.members += 1;
+        } else {
+            summary.filtered += 1;
+        }
+        if visible {
+            summary.visible += 1;
+        }
+        if row.output_hidden {
+            summary.output_excluded += 1;
+        }
+        if row.member
+            && row.action == Action::Keep
+            && matches!(
+                row.base_state,
+                BaseState::NotInInclude | BaseState::SourceExcluded
+            )
+        {
+            summary.kept_rescued += 1;
+        }
+        match row.base_state {
+            BaseState::GroupDropped => summary.group_dropped += 1,
+            BaseState::GlobalExcluded => summary.global_excluded += 1,
+            BaseState::NotInInclude => summary.not_in_include += 1,
+            BaseState::SourceExcluded => summary.source_excluded += 1,
+            BaseState::Kept => {}
+        }
+        if row.ambiguous {
+            summary.ambiguous += 1;
+        }
+
+        if in_scope && row_limit > 0 && rows.len() < row_limit {
             rows.push(PreviewRow {
                 key: if row.rule_key.is_empty() {
                     parts.key
@@ -367,7 +615,7 @@ pub fn preview_with_rows(
                 raw_name,
                 base_name,
                 final_name,
-                group: row.group.clone().unwrap_or_else(|| row.original.clone()),
+                group,
                 original_group: row.original.clone(),
                 tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
                 url_hash: crate::naming::url_hash(&row.entry.url),
@@ -398,11 +646,17 @@ pub fn preview_with_rows(
         orphan,
         rows,
         name_sample,
-        name_changed,
+        name_changed: rule_name_changed + channel_name_changed,
+        rule_name_changed,
+        channel_name_changed,
         empty_name,
         rule_hits,
+        rule_stats,
+        groups: groups.into_values().collect(),
         channel_total: detailed.rows.len(),
         truncated: row_limit > 0 && detailed.rows.len() > row_limit,
+        scope_total,
+        scope_truncated: row_limit > 0 && scope_total > row_limit,
     }
 }
 
@@ -1380,8 +1634,198 @@ mod tests {
         let result = preview_with_rows(&entries, &source, &[], 5, 2);
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.channel_total, 3);
+        assert_eq!(result.scope_total, 3);
         assert!(result.truncated);
+        assert!(result.scope_truncated);
         assert_eq!(result.visible, 3);
+    }
+
+    fn rules_of(source: &PreviewSource) -> GroupRules<'_> {
+        GroupRules {
+            group_map: &source.group_map,
+            group_mode: &source.group_mode,
+            merge_group: &source.merge_group,
+            merge_into: &source.merge_into,
+            merge_new: &source.merge_new,
+            unlisted_groups: &source.unlisted_groups,
+        }
+    }
+
+    #[test]
+    fn display_target_reports_actual_kind_and_gid() {
+        let mut source = PreviewSource {
+            group_mode: "map".into(),
+            unlisted_groups: "drop".into(),
+            ..PreviewSource::default()
+        };
+        source.group_map.insert("A".into(), "映射组".into());
+        source.merge_into.insert("B".into(), "gid-b".into());
+        source.merge_new.insert("C".into(), "新组".into());
+        let rules = rules_of(&source);
+
+        assert_eq!(
+            rules.display_target("A"),
+            (Some("映射组".into()), TargetKind::Map)
+        );
+        assert_eq!(
+            rules.display_target("B"),
+            (Some("gid-b".into()), TargetKind::MergeExisting)
+        );
+        assert_eq!(
+            rules.display_target("C"),
+            (Some("新组".into()), TargetKind::MergeNew)
+        );
+        assert_eq!(rules.display_target("D"), (None, TargetKind::Drop));
+        // 旧 target 语义不变：merge_into 不把 gid 写进预览分组。
+        assert_eq!(rules.target("B"), Some("B".into()));
+
+        let merge = PreviewSource {
+            group_mode: "merge".into(),
+            merge_group: "合集".into(),
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        assert_eq!(
+            rules_of(&merge).display_target("X"),
+            (Some("合集".into()), TargetKind::Merge)
+        );
+        let keep = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        assert_eq!(
+            rules_of(&keep).display_target("X"),
+            (Some("X".into()), TargetKind::Keep)
+        );
+    }
+
+    #[test]
+    fn group_summary_counts_states_and_display_target() {
+        let entries = vec![
+            entry("A1", "A", "1"),
+            entry("A2", "A", "2"),
+            entry("A3", "A", "3"),
+            entry("B1", "B", "4"),
+        ];
+        let mut source = PreviewSource {
+            group_mode: "map".into(),
+            group_map: BTreeMap::from([("A".to_string(), "A".to_string())]),
+            unlisted_groups: "drop".into(),
+            exclude: vec!["A3".into()],
+            ..PreviewSource::default()
+        };
+        set_override(&mut source, &entries[2], "A", "keep", None);
+
+        let result = preview_with_scope(&entries, &source, &["A2".into()], 5, 100, Some("A"));
+        assert_eq!(result.scope_total, 3);
+        assert_eq!(result.channel_total, 4);
+        assert_eq!(result.rows.len(), 3);
+        assert!(result.rows.iter().all(|row| row.original_group == "A"));
+
+        let summary_a = result
+            .groups
+            .iter()
+            .find(|group| group.original == "A")
+            .expect("A");
+        assert_eq!(summary_a.target.as_deref(), Some("A"));
+        assert_eq!(summary_a.target_kind, TargetKind::Map);
+        assert_eq!(summary_a.total, 3);
+        assert_eq!(summary_a.members, 2);
+        assert_eq!(summary_a.visible, 2);
+        assert_eq!(summary_a.output_excluded, 0);
+        assert_eq!(summary_a.kept_rescued, 1);
+        assert_eq!(summary_a.group_dropped, 0);
+        assert_eq!(summary_a.global_excluded, 1);
+        assert_eq!(summary_a.not_in_include, 0);
+        assert_eq!(summary_a.source_excluded, 1);
+        assert_eq!(summary_a.filtered, 1);
+
+        let summary_b = result
+            .groups
+            .iter()
+            .find(|group| group.original == "B")
+            .expect("B");
+        assert_eq!(summary_b.target, None);
+        assert_eq!(summary_b.target_kind, TargetKind::Drop);
+        assert_eq!(summary_b.total, 1);
+        assert_eq!(summary_b.filtered, 1);
+        assert_eq!(summary_b.group_dropped, 1);
+    }
+
+    #[test]
+    fn scope_filters_rows_after_full_summary() {
+        let entries = vec![
+            entry("A0", "A", "0"),
+            entry("A1", "A", "1"),
+            entry("A2", "A", "2"),
+            entry("B0", "B", "3"),
+            entry("B1", "B", "4"),
+        ];
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        let result = preview_with_scope(&entries, &source, &[], 5, 100, Some("B"));
+        assert_eq!(result.scope_total, 2);
+        assert_eq!(result.channel_total, 5);
+        assert_eq!(result.rows.len(), 2);
+        assert!(result.rows.iter().all(|row| row.original_group == "B"));
+        assert!(!result.truncated);
+        assert!(!result.scope_truncated);
+        assert_eq!(result.groups.len(), 2);
+
+        let result = preview_with_scope(&entries, &source, &[], 5, 1, Some("B"));
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.scope_total, 2);
+        assert!(result.scope_truncated);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn scope_can_read_group_after_global_limit() {
+        let mut entries: Vec<Entry> = (0..5001)
+            .map(|index| entry(&format!("A{index}"), "A", &format!("a{index}")))
+            .collect();
+        entries.push(entry("B0", "B", "b0"));
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        let result = preview_with_scope(&entries, &source, &[], 5, 5000, Some("B"));
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].raw_name, "B0");
+        assert_eq!(result.scope_total, 1);
+        assert!(result.truncated);
+        assert!(!result.scope_truncated);
+    }
+
+    #[test]
+    fn rule_stats_cover_override_and_rule_changes() {
+        let entries = vec![entry("CCTV-1", "央视", "1"), entry("CCTV-5", "央视", "5")];
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            name_rules: vec![NameRule {
+                kind: "wildcard".into(),
+                pattern: "CCTV-*".into(),
+                replacement: "央视-$1".into(),
+            }],
+            ..PreviewSource::default()
+        };
+        set_override(&mut source, &entries[0], "央视", "default", Some("一套"));
+
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        assert_eq!(result.rule_stats.len(), 1);
+        // CCTV-1 被频道级改名覆盖，不再计入规则命中。
+        assert_eq!(result.rule_stats[0].hits, 1);
+        assert_eq!(result.rule_stats[0].changed, 1);
+        assert_eq!(result.rule_stats[0].samples.len(), 1);
+        assert!(result.rule_stats[0]
+            .samples
+            .iter()
+            .all(|sample| !sample.from_override));
+        assert_eq!(result.rule_name_changed, 1);
+        assert_eq!(result.channel_name_changed, 1);
+        assert_eq!(result.name_changed, 2);
     }
 
     #[test]

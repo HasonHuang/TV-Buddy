@@ -105,6 +105,7 @@ pub async fn cache_flush(
     state.segments.clear();
     state.playlists.clear();
     state.sources.clear();
+    state.preview_snapshots.clear();
     tracing::info!(removed, "缓存已清空");
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }

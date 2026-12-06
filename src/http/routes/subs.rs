@@ -263,6 +263,12 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         }
         candidate = serde_json::from_value(base).unwrap_or(candidate);
     }
+    // 未配置的草稿保留请求里的 id，供快照绑定。已配置源以配置 id 为准。
+    if configured.is_none() {
+        if let Some(id) = input.get("id").and_then(Value::as_str) {
+            candidate.id = id.trim().to_string();
+        }
+    }
     candidate.url = url.to_string();
     candidate.group_map = source.group_map.clone();
     candidate.group_mode = source.group_mode.clone();
@@ -291,8 +297,43 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     }
 
     // 与「读取分组」同一套抓取参数：请求头、代理、按模式选超时。
-    let text = fetch_for(&state, &candidate, &config.playlist).await?;
-    let entries = m3u::parse(&text);
+    let snapshot_id = body
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let original_group = body
+        .get("original_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|group| !group.is_empty());
+    let scope = original_group.map(str::to_string);
+    let source_id = candidate.id.trim();
+    let source_id = (!source_id.is_empty()).then_some(source_id);
+    let fingerprint = crate::preview_snapshot::fingerprint(&candidate);
+    let mut snapshot_meta = None;
+    let text: Arc<str> = if let Some(id) = snapshot_id {
+        match state.preview_snapshots.get(id, source_id, &fingerprint) {
+            Ok((body, meta)) => {
+                snapshot_meta = Some(meta);
+                body
+            }
+            Err(crate::preview_snapshot::SnapshotError::Stale) => {
+                return Err(ApiError::conflict_code(
+                    "snapshot_stale",
+                    "抓取参数或源已变化，请重新读取频道",
+                ));
+            }
+            Err(crate::preview_snapshot::SnapshotError::Expired) => {
+                return Err(ApiError::conflict_code(
+                    "snapshot_expired",
+                    "频道快照已过期，请重新读取",
+                ));
+            }
+        }
+    } else {
+        Arc::from(fetch_for(&state, &candidate, &config.playlist).await?)
+    };
     let want_channels = body
         .get("want_channels")
         .and_then(Value::as_bool)
@@ -302,13 +343,20 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     } else {
         0
     };
-    let result = subs::preview_with_rows(
-        &entries,
-        &source,
-        &config.playlist.global_exclude,
+    let (entries, result) = compute_preview(
+        text.clone(),
+        source,
+        config.playlist.global_exclude.clone(),
         SAMPLE_LIMIT,
         row_limit,
-    );
+        scope.clone(),
+    )
+    .await?;
+    if want_channels && snapshot_id.is_none() {
+        snapshot_meta = state
+            .preview_snapshots
+            .insert(source_id, &fingerprint, &text);
+    }
 
     let sample: Vec<Value> = result
         .sample
@@ -337,6 +385,53 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "group": item.group,
                 "tvg_id": item.tvg_id,
                 "from_override": item.from_override,
+            })
+        })
+        .collect();
+    let groups: Vec<Value> = result
+        .groups
+        .iter()
+        .map(|group| {
+            json!({
+                "original": group.original,
+                "target": group.target,
+                "target_kind": group.target_kind.as_str(),
+                "total": group.total,
+                "members": group.members,
+                "visible": group.visible,
+                "output_excluded": group.output_excluded,
+                "kept_rescued": group.kept_rescued,
+                "group_dropped": group.group_dropped,
+                "global_excluded": group.global_excluded,
+                "not_in_include": group.not_in_include,
+                "source_excluded": group.source_excluded,
+                "filtered": group.filtered,
+                "ambiguous": group.ambiguous,
+            })
+        })
+        .collect();
+    let rule_stats: Vec<Value> = result
+        .rule_stats
+        .iter()
+        .map(|stat| {
+            let samples: Vec<Value> = stat
+                .samples
+                .iter()
+                .map(|sample| {
+                    json!({
+                        "raw_name": sample.raw_name,
+                        "final_name": sample.final_name,
+                        "group": sample.group,
+                        "from_override": sample.from_override,
+                    })
+                })
+                .collect();
+            json!({
+                "index": stat.index,
+                "hits": stat.hits,
+                "changed": stat.changed,
+                "empty": stat.empty,
+                "samples": samples,
             })
         })
         .collect();
@@ -400,10 +495,17 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             result.empty_name
         ));
     }
-    if result.truncated {
+    if scope.is_none() && result.channel_total > subs::PREVIEW_ROW_LIMIT {
         warnings.push(format!(
             "源里共 {} 条频道，只显示前 {} 条；请用分组或文本过滤缩小范围",
             result.channel_total,
+            subs::PREVIEW_ROW_LIMIT
+        ));
+    }
+    if scope.is_some() && result.scope_total > subs::PREVIEW_ROW_LIMIT {
+        warnings.push(format!(
+            "当前分组共 {} 条频道，只显示前 {} 条；请用搜索或状态筛选缩小范围",
+            result.scope_total,
             subs::PREVIEW_ROW_LIMIT
         ));
     }
@@ -447,6 +549,9 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         "kept_rescued": result.channel_kept,
         "sample": sample,
         "name_sample": name_sample,
+        "snapshot": snapshot_meta,
+        "groups": groups,
+        "rule_stats": rule_stats,
         "counts": {
             "total": result.trace.total,
             "after_group": result.trace.after_group,
@@ -458,6 +563,8 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             "output_excluded": result.output_excluded,
             "kept_rescued": result.channel_kept,
             "name_changed": result.name_changed,
+            "rule_name_changed": result.rule_name_changed,
+            "channel_name_changed": result.channel_name_changed,
             "empty_name": result.empty_name,
             "ambiguous": result.ambiguous,
             "orphan": result.orphan,
@@ -466,6 +573,8 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         "warnings": warnings,
         "channel_total": result.channel_total,
         "channels_truncated": result.truncated,
+        "channels_scope_total": result.scope_total,
+        "channels_scope_truncated": result.scope_truncated,
         "sync": sync,
         "trace": {
             "total": result.trace.total,
@@ -717,4 +826,29 @@ async fn fetch_for(
         .await
     };
     result.map_err(|error| ApiError::bad_gateway(format!("{error:#}")))
+}
+
+/// 在阻塞线程解析并计算预检。大源重算不占异步运行时。
+async fn compute_preview(
+    text: Arc<str>,
+    source: PreviewSource,
+    global_exclude: Vec<String>,
+    sample_limit: usize,
+    row_limit: usize,
+    original_group: Option<String>,
+) -> Result<(Vec<m3u::Entry>, subs::PreviewResult), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let entries = m3u::parse(&text);
+        let result = subs::preview_with_scope(
+            &entries,
+            &source,
+            &global_exclude,
+            sample_limit,
+            row_limit,
+            original_group.as_deref(),
+        );
+        (entries, result)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("预览计算失败：{error}")))
 }

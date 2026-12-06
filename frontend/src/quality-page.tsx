@@ -2557,7 +2557,7 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
                           className="chip"
                           title="到订阅源页编辑这个源"
                           onClick={() => {
-                            window.location.hash = '#/subs';
+                            window.location.hash = `#/subs/${encodeURIComponent(item.id)}`;
                           }}
                         >
                           编辑

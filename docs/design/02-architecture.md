@@ -102,7 +102,8 @@
 | `dash_timeshift` | 按轨道录制 DASH 切片、`dash-timeshift/{track}/playlist*`、`cache/dash_timeshift/` | P3.5 | S-TS-01、F-016 §5.1 |
 | `subtitle` | WebVTT 透传与 `.vtt` 伪装 | P1 | S-SUB-09、S-DIS-01 |
 | `logo` | 台标库 9 端点、`.orig/` 备份 | P2 | S-LOGO-01…04 |
-| `subs` | 订阅聚合、include/exclude、group_map | P2 | S-GAP-07 |
+| `subs` | 订阅聚合、include/exclude、group_map、预检汇总 | P2 | S-GAP-07 |
+| `preview_snapshot` | 面板预检正文快照：内存、LRU、TTL、源绑定 | P3 | S-GAP-07 |
 | `source_cache` | 订阅源正文与状态落盘、跨重启 TTL | P2 | S-GAP-07、F-020 |
 | `share` | master/follower 同步 | P2 | S-EP-09、S-AUTH-06 |
 | `edge` | `X-IPP-Edge-Secret` 校验、CF 网段 | P2 | S-EDGE-01…03 |
@@ -164,6 +165,7 @@ struct AppState {
     channels:    Arc<ChannelRuntime>,    // 看门狗状态、健康结果
     metrics:     Arc<Metrics>,           // 计数与采样
     upstream:    Arc<UpstreamClient>,    // 连接池复用
+    preview_snapshots: PreviewSnapshots, // 面板预检正文（内存，不落盘）
 }
 ```
 
@@ -172,6 +174,7 @@ struct AppState {
 - 播放路径**只读**配置快照；热重载用 `ArcSwap` 原子替换，避免锁竞争。
 - 会话与 Token 存内存（与目标一致：重启失效，F-004）。
 - 缓存索引在启动时重建，落盘文件为准。
+- 预检快照只存内存。30 分钟滑动 TTL，最多 4 个，单快照 8 MiB，总量 32 MiB。锁只保护表，不跨解析与预览持有。
 
 ## 7. 缓存设计
 

@@ -396,7 +396,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 方法 | 路径 | 响应 |
 | --- | --- | --- |
 | `GET` | `/api/panel/cache/stats` | 目标字段：`disk_bytes, m3u8_entries, segment_entries, segment_url_entries, sub_url_entries, dash_disk_bytes, timeshift_disk_bytes, recording_disk_bytes, livestream_disk_bytes`。附加字段：`disk_path, cdn_enabled, entries, bytes, playlist_cache_entries, segment_body_bytes, segment_index_bytes, segment_cache_bytes, recommend`。只有磁盘后端，响应不含后端字段；`recommend` 字段见 `04-config-and-storage.md` §11.4 |
-| `POST` | `/api/panel/cache/flush` | `{"ok":true,"removed":<文件数>}`；清 `m3u8`/`seg_url`/`seg_bytes`/`sub_url`，**保留 `dash`**（S-CACHE-06）；同时丢弃进程内索引、清单缓存与订阅源缓存 |
+| `POST` | `/api/panel/cache/flush` | `{"ok":true,"removed":<文件数>}`；清 `m3u8`/`seg_url`/`seg_bytes`/`sub_url`，**保留 `dash`**（S-CACHE-06）；同时丢弃进程内索引、清单缓存、订阅源缓存与预检快照 |
 | `GET` | `/api/panel/stats` | `{"version","uptime_secs","requests","playlists","segments","segment_hits","upstream_failures","online_window_secs","groups":[{"id","requests"}]}`。`groups` 只含配置中存在的分组；统计键有上限（分组 1024、频道 16384），未知路径只增加总请求数 |
 | `GET` | `/api/panel/metrics/history?range=5m` | `{"range","points":[{"ts","net_rx","net_tx","cpu_host","cpu_proc"}]}`。窗口：`5m`、`10m`、`1h`、`24h`、`7d`；未知值按 `5m`。原始采样 10 秒一行，SQLite 保留 7 天，查询时按窗口聚合 |
 | `GET` | `/api/panel/logs?limit=n` | `{"total","lines":[…]}`；`limit` 上限 500，默认 200；来源为进程内环形缓冲（500 行） |
@@ -714,7 +714,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | --- | --- | --- | --- |
 | GET | `/api/panel/subs/status` | — | `{"sources":[{"id","name","url","enabled","mode","error","channels","groups","last_ok","last_try","last_sync","added","updated","removed","skipped_removals","needs_review","zero_blocked","shrink_permille","duration_ms","syncing","queued","next_sync","ttl"}],"sync":{"enabled","schedule","interval_secs","daily_at"}}` |
 | POST | `/api/panel/subs/groups` | `{"url":"<m3u>"}` | `{"groups":[{"name","count"}],"total":<n>}` |
-| POST | `/api/panel/subs/preview` | `{"source":{"id"?,"url"?,"mode"?,"group_map":{…},"group_mode"?,"merge_group"?,"merge_into":{…}?,"merge_new":{…}?,"unlisted_groups"?,"include"?,"exclude"?,"name_rules"?:[…],"channel_overrides"?:{…},"headers"?,"proxy"?},"want_channels"?}` | `{"kept","members","visible","output_excluded","kept_rescued","sample":[…],"name_sample":[…],"counts":{…},"warnings":[…],"channel_total","channels_truncated","channels"?:[…],"sync"?,"trace":{"total","after_group","after_global_exclude","after_include","after_exclude","dropped_groups","out_groups":[{"name","count"}]}}` |
+| POST | `/api/panel/subs/preview` | `{"source":{"id"?,"url"?,"mode"?,"group_map":{…},"group_mode"?,"merge_group"?,"merge_into":{…}?,"merge_new":{…}?,"unlisted_groups"?,"include"?,"exclude"?,"name_rules"?:[…],"channel_overrides"?:{…},"headers"?,"proxy"?},"snapshot_id"?,"original_group"?,"want_channels"?}` | `{"kept","members","visible","output_excluded","kept_rescued","sample":[…],"name_sample":[…],"snapshot":{…}\|null,"groups":[…],"rule_stats":[…],"counts":{…},"warnings":[…],"channel_total","channels_truncated","channels_scope_total","channels_scope_truncated","channels"?:[…],"sync"?,"trace":{…}}` |
 
 规则：
 
@@ -740,9 +740,12 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - `kept` 与 `members` 是管理集成员数。`visible` 是输出可见数。`output_excluded` 是输出排除数。`kept_rescued` 是被保留救回的条目数。无覆盖时 `kept == members == visible`。
 - `sample` 与 `out_groups` 只统计输出可见成员。`sample` 最多 5 条。
 - `name_sample` 最多 20 条。字段为 `name`、`final_name`、`rule`（0 起）、`group`、`tvg_id`、`from_override`。
-- `counts` 含四阶段计数、`members`、`visible`、`output_excluded`、`kept_rescued`、`name_changed`、`empty_name`、`ambiguous`、`orphan`、`rule_hits[]`。`orphan` 只统计完全未命中的覆盖；歧义覆盖计入 `ambiguous`，不重复计入 `orphan`。
-- `warnings` 列出孤立覆盖、歧义覆盖、空名称回退与行截断。
+- `counts` 含四阶段计数、`members`、`visible`、`output_excluded`、`kept_rescued`、`name_changed`、`rule_name_changed`、`channel_name_changed`、`empty_name`、`ambiguous`、`orphan`、`rule_hits[]`。`name_changed` 是后两者之和。`orphan` 只统计完全未命中的覆盖；歧义覆盖计入 `ambiguous`，不重复计入 `orphan`。
+- `warnings` 列出孤立覆盖、歧义覆盖、空名称回退与行截断。scope 下的截断文案使用 `channels_scope_total`。
 - `channels` 只在 `want_channels=true` 时返回，最多 5000 行。行字段：`key`、`raw_name`、`base_name`、`final_name`、`group`、`original_group`、`tvg_id`、`url_hash`、`base_state`、`state`、`action`、`rule`、`name_from_channel`、`empty_name`、`fixed`、`current_name`。响应不含完整 URL。
+- `groups` 是上游原分组的完整汇总。字段：`original`、`target`、`target_kind`、`total`、`members`、`visible`、`output_excluded`、`kept_rescued`、`group_dropped`、`global_excluded`、`not_in_include`、`source_excluded`、`filtered`、`ambiguous`。`target_kind` 为 `keep`、`map`、`merge`、`merge_new`、`merge_existing` 或 `drop`。`merge_existing` 的 `target` 是目标分组 id。`merge_new` 与 `merge` 的 `target` 是组名。`target` 不含 `group_prefix`。
+- `rule_stats` 与 `name_rules` 顺序对齐。字段：`index`、`hits`、`changed`、`empty`、`samples`。`hits` 只统计输出可见行；`changed` 只统计规则实际生效（不含频道改名优先）。`samples` 最多 3 条，字段为 `raw_name`、`final_name`、`group`、`from_override`。
+- `channels_scope_total` 是当前 `original_group` 范围的原始行数。无 scope 时等于 `channel_total`。`channels_scope_truncated` 表示当前范围是否超过 5000 行。`channels_truncated` 保持全源语义。
 - `state` 为 `visible`、`excluded`、`kept` 或 `filtered`。`base_state` 为 `kept`、`not_in_include`、`source_excluded`、`global_excluded` 或 `group_dropped`。
 - 上限：名称规则 64 条/源；频道覆盖 5000 条/源；`pattern` 512 字节；`replacement` 1024 字节；最终名 200 字符。
 - 聚合源没有本地 EPG。输出排除无法过滤上游 EPG。客户端可能仍显示被排除频道的节目。
@@ -750,10 +753,23 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - 过滤词：频道名包含；`group:<文本>` 同时匹配原分组、映射分组与 `merge_new` 新组名；`id:<tvg-id>` 精确匹配；`url:<完整地址>` 精确匹配且区分大小写。
 - 过滤词含 `*` 或 `?` 时，裸词、`group:`、`id:` 改为整串通配符匹配。`*` 匹配任意长度，`?` 匹配一个字符。`idname:` 与 `url:` 仍精确匹配。
 - 所有处理器需要管理员会话。
+- `POST /api/panel/subs/groups` 保留兼容。新工作台用预览快照的 `groups`，不调用它。
 - 抓取超时 25 秒，正文上限 16 MiB。托管源预检使用草稿源的请求头与代理。
 - `ttl_secs=0` 按 3600 秒；状态 `channels` 为去重后并入条数。
 - 聚合按 URL 去重，范围覆盖同一源与多个源。
 - 源是 `mode=sync` 时，预览增加 `sync` 差异。字段见 [`11-subscription-sync.md`](11-subscription-sync.md) §8.3。
+
+### 6.16.1 预检快照与 scope
+
+- 首次读取：不带 `snapshot_id`，且 `want_channels=true`。服务端抓取、解析并保存上游正文。响应 `snapshot` 为 `{id,fetched_at,expires_at}`。
+- 重算：带 `snapshot_id`，同时提交完整 `source`。服务端校验抓取参数指纹与源 id，然后从快照正文解析。上游请求数为 0。
+- `snapshot_id` 失效：未知、过期或已淘汰 → `409`，`code=snapshot_expired`。抓取参数或源 id 不符 → `409`，`code=snapshot_stale`。两者都不自动回源。
+- 生命周期：只存内存。30 分钟滑动 TTL。最多 4 个快照。单个正文上限 8 MiB，总量上限 32 MiB。超限按最后使用时间淘汰。
+- 正文超过 8 MiB：本次仍返回行与汇总，但 `snapshot=null`。此后不能重算，修改规则后需重新读取。
+- 同一 `(fingerprint, source_id)` 再次读取时复用原 id。新源快照初始未绑定源；保存后第一次带 id 的重算认领该快照。
+- 清理：`POST /api/panel/cache/flush` 清空全部。删除源时清空该源。更新源时，若 URL、请求头、代理或模式变化，只清掉该源下与新参数不符的快照。这样，先读取新参数再保存时，新快照仍可重算。
+- `original_group`：只过滤响应的 `channels` 行。`groups`、`rule_stats`、`trace` 与顶层计数仍按全源计算。这样组内行被截断时，分组列表仍完整。
+- 行上限仍为 5000。每个 scope 单独计算 `channels_scope_total` 与 `channels_scope_truncated`。
 
 ### 6.17 自助解封（P3 已实现）
 

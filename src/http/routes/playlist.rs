@@ -261,6 +261,17 @@ pub async fn update_source(
     if gate_was_on && !gate_is_on {
         state.sources.update_status(&id, clear_gate);
     }
+    if existing.url.trim() != source.url.trim()
+        || existing.headers != source.headers
+        || existing.proxy != source.proxy
+        || existing.mode != source.mode
+    {
+        // 保留与新参数一致的快照。用户可能先读取再保存。
+        let fingerprint = crate::preview_snapshot::fingerprint(&source);
+        state
+            .preview_snapshots
+            .clear_source_changed(&id, &fingerprint);
+    }
     Ok(Json(json!({
         "ok": true,
         "source": source,
@@ -514,6 +525,7 @@ pub async fn delete_source(
         })
         .map_err(map_internal)?;
     state.sources.update_status(&id, clear_gate);
+    state.preview_snapshots.clear_source(&id);
     Ok(Json(json!({
         "ok": true,
         "channels": detached,

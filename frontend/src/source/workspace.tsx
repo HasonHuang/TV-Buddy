@@ -1,0 +1,1098 @@
+/** 订阅源全页工作台。 */
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+import { ApiError } from '../api';
+import type { Source } from '../playlist';
+import { syncModeOptions } from '../modes';
+import { NameRuleEditor } from '../name-rules';
+import {
+  Badge,
+  Card,
+  Confirm,
+  DateInput,
+  Empty,
+  Field,
+  Modal,
+  NumberBox,
+  Select,
+  Switch,
+  useToast,
+} from '../ui';
+import { GroupsChannels } from './groups-channels';
+import {
+  cleanSource,
+  isDirty,
+  lines,
+  newUid,
+  scopeKey,
+  toEditable,
+  toSource,
+  type EditableSource,
+  type ExistingGroupOption,
+  type ScopeView,
+  type SnapshotStatus,
+  type WorkspaceTab,
+} from './model';
+import { moveSnapshotKey, dropSnapshot } from './snapshot';
+import { SnapshotBar } from './snapshot-bar';
+import { Tabs } from './tabs';
+import { useSourceSnapshot } from './use-source-snapshot';
+import type { NameSuggestion } from './name-suggest';
+
+const TABS: { id: WorkspaceTab; label: string }[] = [
+  { id: 'basic', label: '基本' },
+  { id: 'channels', label: '分组与频道' },
+  { id: 'names', label: '批量改名' },
+  { id: 'sync', label: '同步' },
+  { id: 'advanced', label: '高级' },
+  { id: 'preview', label: '预检' },
+];
+
+function clock(value: number | undefined): string {
+  if (!value) return '—';
+  return new Date(value * 1000).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function valueOf(value: number | undefined | null): string {
+  return typeof value === 'number' ? value.toLocaleString() : '—';
+}
+
+/**
+ * 多行文本。编辑期间显示原文，解析结果只写回草稿。
+ *
+ * 若每次按键都用 `lines()` 的结果重建 value，空行会被过滤掉，表现为无法
+ * 换行。这里保留本地原文，失焦后再跟随外部值。
+ */
+function MultilineField({
+  label,
+  hint,
+  value,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: string;
+  onChange: (text: string) => void;
+}) {
+  const [text, setText] = useState(value);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (!editing) setText(value);
+  }, [value, editing]);
+  return (
+    <Field label={label} hint={hint}>
+      <textarea
+        className="multiline"
+        aria-label={label}
+        spellCheck={false}
+        value={text}
+        onFocus={() => setEditing(true)}
+        onChange={(event) => {
+          setText(event.target.value);
+          onChange(event.target.value);
+        }}
+        onBlur={() => setEditing(false)}
+      />
+    </Field>
+  );
+}
+
+function suggestionsOf(
+  rows: ScopeView['rows'] | undefined,
+): NameSuggestion[] | undefined {
+  if (!rows) return undefined;
+  const map = new Map<string, { name: string; count: number; groups: Set<string> }>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    // 同一频道可能重复出现在不同 scope 的响应里。
+    if (seen.has(row.key)) continue;
+    seen.add(row.key);
+    const name = row.raw_name.trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    const item = map.get(key) ?? { name, count: 0, groups: new Set<string>() };
+    item.count += 1;
+    item.groups.add(row.original_group || row.group || '（无分组）');
+    map.set(key, item);
+  }
+  return [...map.values()]
+    .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name))
+    .map((item) => ({ name: item.name, count: item.count, groups: [...item.groups] }));
+}
+
+export function SourceWorkspace({
+  initialSource,
+  isNew,
+  initialTab,
+  existingGroups,
+  backfillCount,
+  onTabChange,
+  onClose,
+  onSave,
+  onSavedId,
+  onBackfill,
+  onDirtyChange,
+}: {
+  initialSource: Source;
+  isNew: boolean;
+  initialTab: WorkspaceTab;
+  existingGroups: ExistingGroupOption[];
+  backfillCount: number;
+  onTabChange: (tab: WorkspaceTab) => void;
+  onClose: () => void;
+  onSave: (
+    source: Source,
+    options: { thenSync: boolean; keepContent: boolean | null },
+  ) => Promise<Source>;
+  onSavedId: (id: string) => void;
+  onBackfill: (id: string, count: number, mode: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const [draft, setDraft] = useState<EditableSource>(() => toEditable(initialSource));
+  const [baseline, setBaseline] = useState<Source>(() => cleanSource(initialSource));
+  const [isNewSource, setIsNewSource] = useState(isNew);
+  const [tab, setTab] = useState<WorkspaceTab>(initialTab);
+  const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [closeAfterSave, setCloseAfterSave] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [confirmRead, setConfirmRead] = useState(false);
+  const [pendingMode, setPendingMode] = useState<string | null>(null);
+  const [pendingContent, setPendingContent] = useState<{ channels: number; message: string } | null>(
+    null,
+  );
+  const [contentBusy, setContentBusy] = useState(false);
+  const { node, ok, err } = useToast();
+  const draftKey = useRef(isNew ? `new:${newUid()}` : '');
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const cacheKey = draft.id || draftKey.current;
+  const cacheKeyRef = useRef(cacheKey);
+  cacheKeyRef.current = cacheKey;
+  const isNewRef = useRef(isNewSource);
+  isNewRef.current = isNewSource;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const hook = useSourceSnapshot({
+    source: draft,
+    cacheKey,
+    activeTab: tab,
+    scope: selectedGroup,
+  });
+  const snapshot = hook.snapshot;
+  const counts = snapshot?.counts;
+  const groups = snapshot?.groups ?? [];
+  const allScope = snapshot?.scopes.get(scopeKey(null));
+  const loadedScope = snapshot?.scopes.get(scopeKey(selectedGroup));
+  const selectedGroupInfo = selectedGroup
+    ? groups.find((group) => group.original === selectedGroup)
+    : undefined;
+  // 快照不可重算时（过期、源过大或抓取参数已变），用已加载的「全部」行
+  // 在本地过滤分组，避免选组后显示空表。
+  const fallbackScope =
+    !loadedScope &&
+    allScope &&
+    selectedGroup &&
+    (hook.status === 'uncached' ||
+      hook.status === 'expired' ||
+      hook.status === 'stale')
+      ? (() => {
+          const rows = allScope.rows.filter((row) => row.original_group === selectedGroup);
+          const expected = selectedGroupInfo?.total;
+          return {
+            rows,
+            total: expected ?? rows.length,
+            truncated: Boolean(
+              allScope.truncated && expected !== undefined && rows.length < expected,
+            ),
+          };
+        })()
+      : undefined;
+  const scope = loadedScope ?? fallbackScope;
+  const rows = scope?.rows ?? [];
+  const total = scope?.total ?? selectedGroupInfo?.total ?? snapshot?.channelTotal ?? 0;
+  const truncated = scope?.truncated ?? false;
+  const dirty = useMemo(() => isDirty(draft, baseline), [draft, baseline]);
+  const hasEmptyRule = draft.name_rules.some((rule) => !rule.pattern.trim());
+  const tableDisabled =
+    hook.status === 'stale' || hook.status === 'reading' || hook.status === 'none';
+  const loadingRows =
+    !hasEmptyRule &&
+    !scope &&
+    (hook.reading ||
+      hook.pending ||
+      (tab === 'channels' &&
+        hook.status === 'ready' &&
+        Boolean(snapshot?.serverId)));
+
+  const patch = (value: Partial<EditableSource>) => {
+    setSaveError('');
+    setDraft((current) => ({ ...current, ...value }));
+  };
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  // 保存并同步成功后回到列表。用户若在保存期间继续编辑，就留在这里。
+  useEffect(() => {
+    if (!closeAfterSave || saving) return;
+    setCloseAfterSave(false);
+    if (!dirty) onClose();
+  }, [closeAfterSave, dirty, saving, onClose]);
+
+  // 地址栏在同一源的 tab 之间变化时，父级只更新路由；这里跟上。
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(
+    () => () => {
+      onDirtyChangeRef.current(false);
+      // 未保存的新源没有可复用的入口；释放它占用的前端快照槽。
+      if (isNewRef.current) dropSnapshot(cacheKeyRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!dirty) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [dirty]);
+
+  useEffect(() => {
+    if (selectedGroup && groups.every((group) => group.original !== selectedGroup)) {
+      setSelectedGroup(null);
+    }
+  }, [groups, selectedGroup]);
+
+  const changeTab = (next: WorkspaceTab) => {
+    setTab(next);
+    onTabChange(next);
+  };
+
+  const doRead = async () => {
+    const url = draft.url.trim();
+    if (!url) {
+      setSaveError('先填写源地址');
+      document.getElementById('source-url')?.focus();
+      return;
+    }
+    await hook.read();
+  };
+
+  const requestRead = () => {
+    if (draft.url.trim() === '') {
+      setSaveError('先填写源地址');
+      changeTab('basic');
+      window.setTimeout(() => document.getElementById('source-url')?.focus(), 0);
+      return;
+    }
+    const badRule = draft.name_rules.findIndex((rule) => !rule.pattern.trim());
+    if (badRule >= 0) {
+      setSaveError(`第 ${badRule + 1} 条名称规则的匹配模式不能为空`);
+      changeTab('names');
+      return;
+    }
+    if (snapshot) {
+      setConfirmRead(true);
+      return;
+    }
+    void doRead();
+  };
+
+  const validate = (): string => {
+    if (!draft.name.trim()) return '名称不能为空';
+    if (!draft.url.trim()) return '地址不能为空';
+    const badRule = draft.name_rules.findIndex((rule) => !rule.pattern.trim());
+    if (badRule >= 0) return `第 ${badRule + 1} 条名称规则的匹配模式不能为空`;
+    if (draft.mode === 'sync') {
+      const badExisting = Object.entries(draft.merge_into).some(
+        ([from, to]) => !from.trim() || !to.trim(),
+      );
+      if (badExisting) return '请为每个「并入已有组」选择目标分组';
+      const badNew = Object.entries(draft.merge_new).some(
+        ([from, to]) => !from.trim() || !to.trim(),
+      );
+      if (badNew) return '请填写每个「新建组」的组名';
+    }
+    return '';
+  };
+
+  const persist = async (thenSync: boolean, keepContent: boolean | null) => {
+    const problem = validate();
+    if (problem) {
+      setSaveError(problem);
+      err(problem);
+      return false;
+    }
+    setSaveError('');
+    setSaving(true);
+    const submitted = draft;
+    try {
+      const plain = cleanSource(toSource(draft));
+      const saved = await onSave(plain, { thenSync, keepContent });
+      // 保存期间用户可能继续编辑。只有草稿没有变化时，才能标记为已保存。
+      const untouched = draftRef.current === submitted;
+      const oldKey = cacheKey;
+      if (isNewSource && saved.id) {
+        moveSnapshotKey(oldKey, saved.id);
+        setIsNewSource(false);
+        onSavedId(saved.id);
+      }
+      setDraft((current) => ({ ...current, id: saved.id }));
+      setBaseline(cleanSource(saved));
+      if (untouched) {
+        onDirtyChangeRef.current(false);
+        if (thenSync) setCloseAfterSave(true);
+      }
+      ok('已保存');
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'content_exists') {
+        setPendingContent({ channels: 0, message: error.message });
+        return false;
+      }
+      const message =
+        error instanceof ApiError && error.code === 'stale_revision'
+          ? '配置已被其他会话修改。请刷新页面后重试。'
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      setSaveError(message);
+      err(message);
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveContent = async (keep: boolean) => {
+    setContentBusy(true);
+    try {
+      if (await persist(false, keep)) setPendingContent(null);
+    } finally {
+      setContentBusy(false);
+    }
+  };
+
+  const modePatch = (next: string) => ({
+    mode: next,
+    // 托管源禁止 passthrough；切换时归一为自动选择。
+    ...(next === 'sync' && draft.playback_mode === 'passthrough'
+      ? { playback_mode: 'auto' }
+      : {}),
+  });
+
+  const modeChange = (next: string) => {
+    if (next === draft.mode) return;
+    if (next !== 'sync' && (Object.keys(draft.merge_into).length > 0 || Object.keys(draft.merge_new).length > 0)) {
+      setPendingMode(next);
+      return;
+    }
+    patch(modePatch(next));
+  };
+
+  const suggestions = useMemo(() => {
+    if (hook.status === 'stale') return undefined;
+    const list = suggestionsOf(snapshot?.nameRows);
+    return list && list.length > 0 ? list : undefined;
+  }, [snapshot, hook.status]);
+
+  const summary = useMemo(
+    () =>
+      [
+        { label: '管理集', value: counts?.members, tone: 'neutral' },
+        { label: '输出可见', value: counts?.visible, tone: 'ok' },
+        { label: '输出排除', value: counts?.output_excluded, tone: 'warn' },
+        { label: '保留救回', value: counts?.kept_rescued, tone: 'accent' },
+        { label: '规则改名', value: counts?.rule_name_changed, tone: 'violet' },
+        { label: '频道改名', value: counts?.channel_name_changed, tone: 'violet' },
+        {
+          label: '警告',
+          value: snapshot?.warnings.length,
+          tone: (snapshot?.warnings.length ?? 0) > 0 ? 'danger' : 'neutral',
+        },
+      ] as const,
+    [counts, snapshot],
+  );
+
+  const tabItems = TABS.map((item) => ({
+    ...item,
+    badge:
+      item.id === 'channels' && groups.length > 0
+        ? String(groups.length)
+        : item.id === 'preview' && (snapshot?.warnings.length ?? 0) > 0
+          ? String(snapshot?.warnings.length)
+          : undefined,
+  }));
+
+  return (
+    <div className="source-workspace">
+      <header className="source-head">
+        <div className="source-head-main">
+          <button className="ghost source-back" onClick={onClose} disabled={saving}>
+            ← 返回
+          </button>
+          <div>
+            <h1>
+              {isNewSource ? '添加订阅源' : '编辑订阅源'} · {draft.name.trim() || '未命名'}
+            </h1>
+            <div className="row source-head-meta">
+              <Badge tone={draft.mode === 'sync' ? 'info' : 'muted'}>
+                {draft.mode === 'sync' ? '托管' : '聚合'}
+              </Badge>
+              {isNewSource && !dirty ? (
+                <span className="muted">新建</span>
+              ) : dirty ? (
+                <span className="dirty-dot">未保存</span>
+              ) : (
+                <span className="muted">已保存</span>
+              )}
+              <span className="muted">快照 {clock(snapshot?.fetchedAt)}</span>
+            </div>
+          </div>
+        </div>
+        <div className="row source-head-actions">
+          <button className="ghost" onClick={() => changeTab('preview')} disabled={saving}>
+            预检
+          </button>
+          <button
+            className="primary"
+            disabled={saving}
+            onClick={() => void persist(false, null)}
+          >
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </header>
+
+      <SnapshotBar
+        status={hook.status}
+        snapshot={snapshot}
+        reading={hook.reading}
+        pending={hook.pending}
+        error={hook.error}
+        onRead={requestRead}
+      />
+
+      <div className="summary-strip" aria-live="polite">
+        {summary.map((item) => (
+          <div
+            className={`summary-item ${item.tone}${typeof item.value === 'number' ? '' : ' unset'}`}
+            key={item.label}
+          >
+            <span>{item.label}</span>
+            <strong>{valueOf(item.value)}</strong>
+          </div>
+        ))}
+        {snapshot?.sync ? (
+          <div className="summary-item neutral">
+            <span>同步差异</span>
+            <strong>
+              +{snapshot.sync.add} / ~{snapshot.sync.update} / -{snapshot.sync.remove}
+            </strong>
+          </div>
+        ) : null}
+        {hook.pending ? <span className="summary-pending">更新中…</span> : null}
+      </div>
+
+      {saveError ? (
+        <p className="msg danger" role="alert">
+          {saveError}
+        </p>
+      ) : null}
+
+      <Tabs tabs={tabItems} value={tab} onChange={changeTab} />
+
+      <div className="source-body">
+        {tab === 'basic' ? (
+          <BasicSection draft={draft} patch={patch} onMode={modeChange} />
+        ) : null}
+
+        {tab === 'channels' ? (
+          <GroupsChannels
+            draft={draft}
+            groups={groups}
+            rows={rows}
+            total={total}
+            truncated={truncated}
+            loadingRows={loadingRows}
+            overrides={draft.channel_overrides}
+            existingGroups={existingGroups}
+            selected={selectedGroup}
+            disabled={tableDisabled}
+            onSelect={setSelectedGroup}
+            onDraft={patch}
+            onOverrides={(next) => patch({ channel_overrides: next })}
+            onNotice={ok}
+          />
+        ) : null}
+
+        {tab === 'names' ? (
+          <Card
+            title="批量改名规则"
+            note="类型、匹配原名、新名称与命中。"
+            tip="整名、包含、通配、正则。结果为空时回退原名。"
+          >
+            <NameRuleEditor
+              rules={draft.name_rules}
+              hits={hook.dataCurrent ? counts?.rule_hits : undefined}
+              stats={
+                hook.pending || !hook.dataCurrent ? undefined : snapshot?.ruleStats
+              }
+              pending={hook.pending}
+              suggestions={suggestions}
+              disabled={saving}
+              onChange={(rules) => patch({ name_rules: rules })}
+            />
+            <p className="hint">
+              频道级改名在「分组与频道」页；它优先于这里的规则。
+              {suggestions
+                ? `建议来自已加载 ${snapshot?.nameRows.length.toLocaleString() ?? 0} 条频道。`
+                : '读取频道后显示建议与命中数。'}
+            </p>
+          </Card>
+        ) : null}
+
+        {tab === 'sync' ? (
+          <SyncSection
+            draft={draft}
+            patch={patch}
+            snapshot={snapshot}
+            saving={saving}
+            backfillCount={backfillCount}
+            onBackfill={() =>
+              onBackfill(draft.id, backfillCount, baseline.playback_mode)
+            }
+            onSaveSync={() => void persist(true, null)}
+          />
+        ) : null}
+
+        {tab === 'advanced' ? <AdvancedSection draft={draft} patch={patch} /> : null}
+
+        {tab === 'preview' ? (
+          <PreviewSection
+            snapshot={snapshot}
+            status={hook.status}
+            canSync={draft.mode === 'sync'}
+            onRead={requestRead}
+            saving={saving}
+            onSave={() => void persist(false, null)}
+            onSaveSync={() => void persist(true, null)}
+          />
+        ) : null}
+      </div>
+
+      {confirmRead ? (
+        <Confirm
+          title="重新读取频道？"
+          text="会替换当前频道数据；未保存的修改会保留。"
+          confirmText="重新读取"
+          tone="primary"
+          busy={hook.reading}
+          onCancel={() => setConfirmRead(false)}
+          onConfirm={() => {
+            setConfirmRead(false);
+            void doRead();
+          }}
+        />
+      ) : null}
+
+      {pendingMode ? (
+        <Confirm
+          title="切换为聚合？"
+          text="切换后会忽略并清空「并入已有组」和「新建组」设置。保存时这些设置会丢失。"
+          confirmText="切换并清空"
+          onCancel={() => setPendingMode(null)}
+          onConfirm={() => {
+            patch({ ...modePatch(pendingMode), merge_into: {}, merge_new: {} });
+            setPendingMode(null);
+          }}
+        />
+      ) : null}
+
+      {pendingContent ? (
+        <Modal
+          title="源已有频道"
+          onClose={() => setPendingContent(null)}
+          footer={
+            <>
+              <button className="ghost" disabled={contentBusy} onClick={() => setPendingContent(null)}>
+                取消
+              </button>
+              <button className="ghost" disabled={contentBusy} onClick={() => void saveContent(false)}>
+                删除频道并保存
+              </button>
+              <button disabled={contentBusy} onClick={() => void saveContent(true)}>
+                保留频道并保存
+              </button>
+            </>
+          }
+        >
+          <p>
+            {pendingContent.message ||
+              '这个托管源已有频道。请选择保留为手工频道，还是一并删除。'}
+          </p>
+        </Modal>
+      ) : null}
+
+      {node}
+    </div>
+  );
+}
+
+function BasicSection({
+  draft,
+  patch,
+  onMode,
+}: {
+  draft: EditableSource;
+  patch: (value: Partial<EditableSource>) => void;
+  onMode: (mode: string) => void;
+}) {
+  return (
+    <Card title="基本" note="名称、地址和处理方式。">
+      <div className="form-grid two">
+        <Field label="名称">
+          <input
+            value={draft.name}
+            placeholder="订阅源名称"
+            onChange={(event) => patch({ name: event.target.value })}
+          />
+        </Field>
+        <Field label="启用">
+          <Switch checked={draft.enabled} onChange={(next) => patch({ enabled: next })} label="启用源" />
+        </Field>
+      </div>
+      <Field label="源地址" hint="支持 http(s) 的 M3U 地址。读取频道和保存都会使用这个地址。">
+        <input
+          id="source-url"
+          value={draft.url}
+          placeholder="https://example.com/playlist.m3u"
+          onChange={(event) => patch({ url: event.target.value })}
+        />
+      </Field>
+
+      <h3>处理方式</h3>
+      <div className="source-mode-cards" role="radiogroup" aria-label="处理方式">
+        <button
+          className={`source-mode-card${draft.mode === 'sync' ? ' active' : ''}`}
+          role="radio"
+          aria-checked={draft.mode === 'sync'}
+          onClick={() => onMode('sync')}
+        >
+          <strong>托管</strong>
+          <span>把源里的频道保存到本地。可以分组、授权、设置节目单。</span>
+        </button>
+        <button
+          className={`source-mode-card${draft.mode !== 'sync' ? ' active' : ''}`}
+          role="radio"
+          aria-checked={draft.mode !== 'sync'}
+          onClick={() => onMode('aggregate')}
+        >
+          <strong>聚合</strong>
+          <span>播放时读取源，不在本地保存。不能改频道、分组或授权。</span>
+        </button>
+      </div>
+    </Card>
+  );
+}
+
+function SyncSection({
+  draft,
+  patch,
+  snapshot,
+  saving,
+  backfillCount,
+  onBackfill,
+  onSaveSync,
+}: {
+  draft: EditableSource;
+  patch: (value: Partial<EditableSource>) => void;
+  snapshot: import('./model').StoredSnapshot | null;
+  saving: boolean;
+  backfillCount: number;
+  onBackfill: () => void;
+  onSaveSync: () => void;
+}) {
+  if (draft.mode !== 'sync') {
+    return <Empty text="聚合源不支持同步。切换到托管后可配置同步。" />;
+  }
+  return (
+    <Card title="同步" note="调度、播放模式与同步差异。">
+      <div className="form-grid">
+        <Field label="调度" hint={draft.schedule === 'inherit' ? '使用全局设置' : undefined}>
+          <Select
+            ariaLabel="调度"
+            value={draft.schedule}
+            options={[
+              { value: 'inherit', label: '继承全局', desc: '使用全局设置。' },
+              { value: 'interval', label: '按间隔', desc: '每隔一段时间同步。' },
+              { value: 'daily', label: '每天定时', desc: '每天在固定时间同步。' },
+            ]}
+            onChange={(next) => patch({ schedule: next })}
+            compact
+          />
+        </Field>
+        {draft.schedule === 'interval' ? (
+          <Field label="间隔（秒）" hint="0 表示使用全局值">
+            <NumberBox
+              min={0}
+              value={draft.sync_interval_secs}
+              onChange={(next) => patch({ sync_interval_secs: Number(next) || 0 })}
+            />
+          </Field>
+        ) : null}
+        {draft.schedule === 'daily' ? (
+          <Field label="每天时间" hint="留空表示使用全局值">
+            <DateInput
+              type="time"
+              ariaLabel="每天时间"
+              value={draft.sync_daily_at}
+              onChange={(next) => patch({ sync_daily_at: next })}
+            />
+          </Field>
+        ) : null}
+      </div>
+
+      <div className="form-grid two wide-controls">
+        <Field label="新分组与频道默认" tip="只影响之后新建的分组和频道。已有频道不受影响。">
+          <Select
+            ariaLabel="新分组与频道默认"
+            value={draft.playback_mode}
+            options={[
+              { value: 'auto', label: '自动选择', desc: '按源的类型自动选。' },
+              ...syncModeOptions(),
+            ]}
+            onChange={(next) => patch({ playback_mode: next })}
+            compact
+          />
+        </Field>
+        <Field label="新分组内容格式">
+          <Select
+            ariaLabel="新分组内容格式"
+            value={draft.format}
+            options={[
+              { value: 'auto', label: '自动', desc: '跟随源的类型。' },
+              { value: 'hls', label: 'HLS', desc: 'm3u8 清单。' },
+              { value: 'mpd', label: 'DASH', desc: 'mpd 清单。' },
+            ]}
+            onChange={(next) => patch({ format: next })}
+            compact
+          />
+        </Field>
+        <Field label="插入位置">
+          <Select
+            ariaLabel="插入位置"
+            value={draft.position}
+            options={[
+              { value: '', label: '继承全局', desc: '使用全局设置。' },
+              { value: 'top', label: '顶部', desc: '放在订阅开头。' },
+              { value: 'bottom', label: '底部', desc: '放在订阅末尾。' },
+            ]}
+            onChange={(next) => patch({ position: next })}
+            compact
+          />
+        </Field>
+        <Field label="单源上限" hint="0 表示使用全局值">
+          <NumberBox
+            min={0}
+            value={draft.max_channels}
+            onChange={(next) => patch({ max_channels: Number(next) || 0 })}
+          />
+        </Field>
+      </div>
+
+      {snapshot?.sync ? (
+        <div className="sync-diff">
+          <Badge tone="ok">新增 {snapshot.sync.add}</Badge>
+          <Badge tone="info">更新 {snapshot.sync.update}</Badge>
+          <Badge tone="warn">移除 {snapshot.sync.remove}</Badge>
+          <Badge tone="muted">分组 +{snapshot.sync.groups_add} / -{snapshot.sync.groups_remove}</Badge>
+          {snapshot.sync.groups_rename > 0 ? (
+            <Badge tone="info">分组改名 {snapshot.sync.groups_rename}</Badge>
+          ) : null}
+          {snapshot.sync.skipped_duplicates > 0 ? (
+            <Badge tone="muted">重复 {snapshot.sync.skipped_duplicates}</Badge>
+          ) : null}
+          {snapshot.sync.guard.over_limit ? <Badge tone="danger">超过单源上限</Badge> : null}
+          {snapshot.sync.guard.empty ? <Badge tone="danger">空清单拦截</Badge> : null}
+        </div>
+      ) : (
+        <p className="hint">读取频道后显示同步差异。</p>
+      )}
+
+      <div className="row between">
+        <span className="hint">
+          同步差异按当前草稿和最近快照计算；保存后由后台同步应用。
+        </span>
+        <div className="row">
+          {backfillCount > 0 && draft.id ? (
+            <button className="ghost" onClick={onBackfill}>
+              按源默认回填（{backfillCount} 条）
+            </button>
+          ) : null}
+          <button disabled={saving} onClick={onSaveSync}>
+            保存并同步
+          </button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function AdvancedSection({
+  draft,
+  patch,
+}: {
+  draft: EditableSource;
+  patch: (value: Partial<EditableSource>) => void;
+}) {
+  const proxy = draft.proxy ?? {
+    kind: 'http',
+    addr: '',
+    username: null,
+    password: null,
+  };
+  const patchProxy = (value: Partial<typeof proxy>) => {
+    patch({ proxy: { ...proxy, ...value } });
+  };
+  return (
+    <Card title="高级" note="抓取请求头、代理与源级过滤。">
+      <MultilineField
+        label="抓取请求头"
+        hint="每行一条「名称: 值」。读取播放列表时带上。"
+        value={draft.headers.join('\n')}
+        onChange={(text) => patch({ headers: lines(text) })}
+      />
+      <div className="form-grid two">
+        <Field label="代理类型" hint="一般不用填。">
+          <input
+            value={proxy.kind}
+            placeholder="http"
+            onChange={(event) => patchProxy({ kind: event.target.value })}
+          />
+        </Field>
+        <Field label="代理地址" hint="格式为 host:port。">
+          <input
+            value={proxy.addr}
+            placeholder="host:port"
+            onChange={(event) => patchProxy({ addr: event.target.value })}
+          />
+        </Field>
+        <Field label="代理用户名" hint="代理需要登录时填写。">
+          <input
+            value={proxy.username ?? ''}
+            autoComplete="off"
+            onChange={(event) => patchProxy({ username: event.target.value })}
+          />
+        </Field>
+        <Field label="代理密码" hint="代理需要登录时填写。">
+          <input
+            type="password"
+            value={proxy.password ?? ''}
+            autoComplete="new-password"
+            onChange={(event) => patchProxy({ password: event.target.value })}
+          />
+        </Field>
+      </div>
+
+      <h3>源级过滤</h3>
+      <div className="form-grid two">
+        <MultilineField
+          label="只保留"
+          hint="只保留匹配的频道。每行一条；支持 * 和 ?。可写 group:、id: 或 url: 前缀。"
+          value={draft.include.join('\n')}
+          onChange={(text) => patch({ include: lines(text) })}
+        />
+        <MultilineField
+          label="排除"
+          hint="匹配的频道不进入同步计划，也不参与质量检测。每行一条；支持 * 和 ?。"
+          value={draft.exclude.join('\n')}
+          onChange={(text) => patch({ exclude: lines(text) })}
+        />
+      </div>
+      <p className="hint">
+        源级过滤先于频道动作。频道级「保留」可救回被只保留/排除过滤的频道，但不能越过全局排除或分组丢弃。
+      </p>
+    </Card>
+  );
+}
+
+function PreviewSection({
+  snapshot,
+  status,
+  canSync,
+  saving,
+  onRead,
+  onSave,
+  onSaveSync,
+}: {
+  snapshot: import('./model').StoredSnapshot | null;
+  status: SnapshotStatus;
+  canSync: boolean;
+  saving: boolean;
+  onRead: () => void;
+  onSave: () => void;
+  onSaveSync: () => void;
+}) {
+  if (!snapshot) {
+    return (
+      <Empty
+        text={status === 'reading' ? '正在读取频道…' : '读取频道后显示预检结果。'}
+        action={<button onClick={onRead}>读取频道</button>}
+      />
+    );
+  }
+  const counts = snapshot.counts;
+  return (
+    <div className="preview-page">
+      <Card title="预检结果" note="计数来自同一份频道快照；修改规则后自动重算，不回源。">
+        <div className="preview-metrics">
+          <span>源总条数 <strong>{valueOf(counts.total)}</strong></span>
+          <span>管理集 <strong>{valueOf(counts.members)}</strong></span>
+          <span>输出可见 <strong>{valueOf(counts.visible)}</strong></span>
+          <span>输出排除 <strong>{valueOf(counts.output_excluded)}</strong></span>
+          <span>保留救回 <strong>{valueOf(counts.kept_rescued)}</strong></span>
+          <span>规则改名 <strong>{valueOf(counts.rule_name_changed)}</strong></span>
+          <span>频道改名 <strong>{valueOf(counts.channel_name_changed)}</strong></span>
+          <span>空名称 <strong>{valueOf(counts.empty_name)}</strong></span>
+          <span>歧义 <strong>{valueOf(counts.ambiguous)}</strong></span>
+          <span>孤立设置 <strong>{valueOf(counts.orphan)}</strong></span>
+        </div>
+        {snapshot.warnings.length > 0 ? (
+          <div className="preview-warnings">
+            {snapshot.warnings.map((warning, index) => (
+              <p className="msg warn" key={`${warning}-${index}`}>
+                {warning}
+              </p>
+            ))}
+          </div>
+        ) : (
+          <p className="muted">没有警告。</p>
+        )}
+        <div className="row between">
+          <span className="hint">保存后由后台同步/聚合应用预检结果。</span>
+          {canSync ? (
+            <button disabled={saving} onClick={onSaveSync}>
+              保存并同步
+            </button>
+          ) : (
+            <button disabled={saving} onClick={onSave}>
+              保存
+            </button>
+          )}
+        </div>
+      </Card>
+
+      <Card title="分组与丢弃" note="按上游原名统计。含当前草稿的分组规则。">
+        {snapshot.trace.out_groups.length === 0 ? (
+          <p className="muted">没有输出分组。</p>
+        ) : (
+          <p className="muted">
+            {snapshot.trace.out_groups.map((item) => `${item.name} ${item.count}`).join('、')}
+          </p>
+        )}
+        {snapshot.trace.dropped_groups.length > 0 ? (
+          <p className="msg warn">
+            丢弃分组：{snapshot.trace.dropped_groups.join('、')}
+          </p>
+        ) : null}
+      </Card>
+
+      <Card title="名称变化" note="最多显示 20 条。频道级改名优先。">
+        {snapshot.nameSample.length === 0 ? (
+          <p className="muted">没有名称变化。</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>原名</th>
+                  <th>新名</th>
+                  <th>来源</th>
+                  <th>分组</th>
+                </tr>
+              </thead>
+              <tbody>
+                {snapshot.nameSample.map((item, index) => (
+                  <tr key={`${item.name}-${index}`}>
+                    <td dir="auto">{item.name}</td>
+                    <td dir="auto">{item.final_name}</td>
+                    <td>
+                      {item.from_override
+                        ? '频道改名'
+                        : item.rule === null
+                          ? '—'
+                          : `规则 ${item.rule + 1}`}
+                    </td>
+                    <td dir="auto">{item.group}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card title="频道样例" note="最多 5 条输出可见频道。">
+        {snapshot.sample.length === 0 ? (
+          <p className="muted">没有输出频道。</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>频道</th>
+                  <th>分组</th>
+                  <th>tvg-id</th>
+                </tr>
+              </thead>
+              <tbody>
+                {snapshot.sample.map((item, index) => (
+                  <tr key={`${item.name}-${index}`}>
+                    <td dir="auto">{item.name}</td>
+                    <td dir="auto">{item.group}</td>
+                    <td className="mono">{item.tvg_id || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card title="规则命中" note="只统计可见行；频道级改名优先。">
+        {snapshot.ruleStats.length === 0 ? (
+          <p className="muted">没有名称规则。</p>
+        ) : (
+          <div className="preview-rule-list">
+            {snapshot.ruleStats.map((stat) => (
+              <div className="preview-rule" key={stat.index}>
+                <span>规则 {stat.index + 1}</span>
+                <Badge tone="info">命中 {stat.hits}</Badge>
+                <Badge tone="ok">改名 {stat.changed}</Badge>
+                {stat.empty > 0 ? <Badge tone="warn">空结果 {stat.empty}</Badge> : null}
+                {stat.samples.map((sample, index) => (
+                  <span className="muted" key={`${sample.raw_name}-${index}`} dir="auto">
+                    {sample.raw_name} → {sample.final_name}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}

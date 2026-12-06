@@ -1,0 +1,458 @@
+/** 分组与频道融合视图。 */
+
+import { useEffect, useMemo, useState } from 'react';
+
+import type { ChannelOverride, PreviewChannel, PreviewGroup } from '../api';
+import { Badge, Confirm, Field, Loading, Select } from '../ui';
+import {
+  displayGroupOf,
+  groupModeOf,
+  mapText,
+  ownValue,
+  parseMap,
+  targetModeOf,
+  unlistedModeOf,
+  type EditableSource,
+  type ExistingGroupOption,
+} from './model';
+import { ChannelTable } from './channel-table';
+
+type ProcessMode = 'default' | 'map' | 'new' | 'existing';
+
+/** 映射文本。编辑期间保留空行，避免回车即被解析结果抹掉。 */
+function MapEditor({
+  value,
+  onChange,
+}: {
+  value: Record<string, string>;
+  onChange: (next: Record<string, string>) => void;
+}) {
+  const [text, setText] = useState(() => mapText(value));
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (!editing) setText(mapText(value));
+  }, [value, editing]);
+  return (
+    <textarea
+      className="multiline"
+      aria-label="分组批量映射"
+      spellCheck={false}
+      value={text}
+      onFocus={() => setEditing(true)}
+      onChange={(event) => {
+        setText(event.target.value);
+        onChange(parseMap(event.target.value));
+      }}
+      onBlur={() => setEditing(false)}
+    />
+  );
+}
+
+export function GroupsChannels({
+  draft,
+  groups,
+  rows,
+  total,
+  truncated,
+  loadingRows,
+  overrides,
+  existingGroups,
+  selected,
+  disabled,
+  onSelect,
+  onDraft,
+  onOverrides,
+  onNotice,
+}: {
+  draft: EditableSource;
+  groups: PreviewGroup[];
+  rows: PreviewChannel[];
+  total: number;
+  truncated: boolean;
+  loadingRows: boolean;
+  overrides: Record<string, ChannelOverride>;
+  existingGroups: ExistingGroupOption[];
+  selected: string | null;
+  disabled?: boolean;
+  onSelect: (group: string | null) => void;
+  onDraft: (patch: Partial<EditableSource>) => void;
+  onOverrides: (next: Record<string, ChannelOverride>) => void;
+  onNotice: (message: string) => void;
+}) {
+  const [groupQuery, setGroupQuery] = useState('');
+  const [pendingMap, setPendingMap] = useState<string | null>(null);
+
+  const displayGroups = useMemo(
+    () => buildDisplayGroups(draft, groups, existingGroups),
+    [draft, groups, existingGroups],
+  );
+
+  const selectedGroup = selected
+    ? groups.find((group) => group.original === selected)
+    : null;
+  const selectedMode: ProcessMode = selected
+    ? targetModeOf(draft, selected) !== 'default'
+      ? (targetModeOf(draft, selected) as ProcessMode)
+      : groupModeOf(draft) === 'map' &&
+          Object.prototype.hasOwnProperty.call(draft.group_map, selected)
+        ? 'map'
+        : 'default'
+    : 'default';
+  const selectedDisplay = selected ? displayGroups.get(selected) : undefined;
+  const filteredGroups = groups.filter((group) => {
+    const needle = groupQuery.trim().toLowerCase();
+    if (!needle) return true;
+    const target = displayGroups.get(group.original) ?? '丢弃';
+    return `${group.original} ${target}`.toLowerCase().includes(needle);
+  });
+
+  const affected = groups.filter((group) => group.original !== selected);
+  const affectedChannels = affected.reduce((sum, group) => sum + group.members, 0);
+  const dropAll =
+    groups.length > 0 &&
+    groups.every((group) => displayGroups.get(group.original) === null);
+
+  const deleteGroupKeys = (name: string, source: EditableSource): EditableSource => {
+    const groupMap = { ...source.group_map };
+    const mergeInto = { ...source.merge_into };
+    const mergeNew = { ...source.merge_new };
+    delete groupMap[name];
+    delete mergeInto[name];
+    delete mergeNew[name];
+    return { ...source, group_map: groupMap, merge_into: mergeInto, merge_new: mergeNew };
+  };
+
+  const writeMode = (mode: ProcessMode) => {
+    if (!selected) return;
+    const base = deleteGroupKeys(selected, draft);
+    if (mode === 'default') {
+      onDraft({
+        group_map: base.group_map,
+        merge_into: base.merge_into,
+        merge_new: base.merge_new,
+      });
+      return;
+    }
+    if (mode === 'map') {
+      const current = ownValue(draft.group_map, selected);
+      onDraft({
+        group_mode: 'map',
+        group_map: { ...base.group_map, [selected]: current || selected },
+        merge_into: base.merge_into,
+        merge_new: base.merge_new,
+      });
+      return;
+    }
+    if (mode === 'existing') {
+      onDraft({
+        group_map: base.group_map,
+        merge_into: { ...base.merge_into, [selected]: ownValue(draft.merge_into, selected) },
+        merge_new: base.merge_new,
+      });
+      return;
+    }
+    onDraft({
+      group_map: base.group_map,
+      merge_into: base.merge_into,
+      merge_new: { ...base.merge_new, [selected]: ownValue(draft.merge_new, selected) || selected },
+    });
+  };
+
+  const changeMode = (next: ProcessMode) => {
+    if (disabled) return;
+    if (next === 'map' && groupModeOf(draft) !== 'map') {
+      setPendingMap(selected);
+      return;
+    }
+    writeMode(next);
+  };
+
+  const options = [
+    { value: 'default', label: '跟随默认', desc: '使用全局分组规则。' },
+    { value: 'map', label: '映射为', desc: '写入映射表；会切换全局映射模式。' },
+    ...(draft.mode === 'sync'
+      ? [
+          { value: 'existing', label: '并入已有组', desc: '保留目标组的名称与设置。' },
+          { value: 'new', label: '新建组', desc: '写入新组名；同名会合并。' },
+        ]
+      : []),
+  ];
+
+  return (
+    <div className="groups-channels">
+      <details className="group-defaults">
+        <summary>
+          分组默认 · {groupModeOf(draft) === 'keep' ? '保留原名' : groupModeOf(draft) === 'map' ? '按映射改名' : '全部并成一组'}
+          {' · '}映射外{unlistedModeOf(draft) === 'drop' ? '丢弃' : '保留'}
+        </summary>
+        <div className="form-grid group-defaults-grid">
+          <Field label="分组方式" tip="未单独设置目标的分组使用这条规则。">
+            <Select
+              ariaLabel="分组方式"
+              value={groupModeOf(draft)}
+              options={[
+                { value: 'keep', label: '保留原名', desc: '分组名不变。' },
+                { value: 'map', label: '按映射改名', desc: '按映射表更换分组名。' },
+                { value: 'merge', label: '全部并成一组', desc: '所有分组放进同一个分组。' },
+              ]}
+              onChange={(next) => onDraft({ group_mode: next })}
+              compact
+            />
+          </Field>
+          {groupModeOf(draft) === 'merge' ? (
+            <Field label="合并到分组" hint="未单独设置目标的分组都放进这个分组。">
+              <input
+                value={draft.merge_group}
+                placeholder="目标分组名"
+                onChange={(event) => onDraft({ merge_group: event.target.value })}
+              />
+            </Field>
+          ) : null}
+          <Field label="映射外分组" hint="没有写进映射表的分组怎么处理。">
+            <Select
+              ariaLabel="映射外分组"
+              value={unlistedModeOf(draft)}
+              options={[
+                { value: 'drop', label: '丢弃', desc: '不导入这些分组。' },
+                { value: 'keep', label: '保留', desc: '按原样或合并规则导入。' },
+              ]}
+              onChange={(next) => onDraft({ unlisted_groups: next })}
+              compact
+            />
+          </Field>
+          {draft.mode === 'sync' ? (
+            <Field label="分组名前缀" hint="只影响托管源新建的分组显示名；并入已有组时不加。">
+              <input
+                value={draft.group_prefix}
+                placeholder="留空则保留原名"
+                onChange={(event) => onDraft({ group_prefix: event.target.value })}
+              />
+            </Field>
+          ) : null}
+        </div>
+        <p className="hint">
+          映射表的键同时是分组选择集。映射外分组按上面的设置处理。
+        </p>
+        <details className="group-bulk-map">
+          <summary>高级：批量映射</summary>
+          <p className="hint">
+            每行「源组=目标组」。应用后会切换为「按映射改名」；逐组控件与这里是同一份数据。
+          </p>
+          <MapEditor
+            value={draft.group_map}
+            onChange={(next) => onDraft({ group_map: next })}
+          />
+          <div className="row">
+            <button
+              className="ghost"
+              onClick={() => {
+                onDraft({ group_mode: 'map' });
+                onNotice('已切换为按映射改名');
+              }}
+            >
+              应用批量映射
+            </button>
+          </div>
+        </details>
+        {dropAll ? (
+          <p className="msg warn">
+            当前设置会丢弃所有分组，不会导入任何频道。请检查分组方式、映射表与「映射外分组」。
+          </p>
+        ) : null}
+      </details>
+
+      <div className="groups-split">
+        <aside className="group-list" aria-label="源分组">
+          <input
+            type="search"
+            aria-label="搜索分组"
+            placeholder="搜索分组"
+            value={groupQuery}
+            onChange={(event) => setGroupQuery(event.target.value)}
+          />
+          <button
+            className={`group-item all${selected === null ? ' active' : ''}`}
+            aria-pressed={selected === null}
+            onClick={() => onSelect(null)}
+          >
+            <span>全部频道</span>
+            <span className="group-count">{groups.reduce((sum, group) => sum + group.total, 0)}</span>
+          </button>
+          {filteredGroups.map((group) => {
+            const target = displayGroups.get(group.original);
+            const label = group.original.trim() || '（无分组）';
+            const targetLabel = target === null ? '丢弃' : target ?? '—';
+            const mapped = target !== null && target !== group.original;
+            const primary = mapped ? targetLabel : label;
+            const title = mapped
+              ? `${label} → ${targetLabel}`
+              : target === null
+                ? `${label}（丢弃）`
+                : label;
+            return (
+              <button
+                key={group.original}
+                className={`group-item${selected === group.original ? ' active' : ''}`}
+                aria-pressed={selected === group.original}
+                aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条`}
+                onClick={() => onSelect(group.original)}
+              >
+                <span className="group-name" title={title} dir="auto">
+                  {primary}
+                </span>
+                <span className="group-tail">
+                  {target === null ? <Badge tone="warn">丢弃</Badge> : null}
+                  <span className="group-count">{group.total}</span>
+                </span>
+              </button>
+            );
+          })}
+          {groups.length === 0 ? <p className="muted">读取频道后显示分组。</p> : null}
+        </aside>
+
+        <section className="group-main" aria-label={selected ? `分组 ${selected}` : '全部频道'}>
+          {selectedGroup ? (
+            <div className="group-process">
+              <div className="group-process-head">
+                <strong dir="auto">{selectedGroup.original}</strong>
+                <span className="muted">
+                  组内 {selectedGroup.total} · 管理集 {selectedGroup.members} · 可见{' '}
+                  {selectedGroup.visible} · 排除 {selectedGroup.output_excluded} · 过滤{' '}
+                  {selectedGroup.filtered}
+                </span>
+              </div>
+              <div className="group-process-controls">
+                <Select
+                  ariaLabel={`${selectedGroup.original} 目标方式`}
+                  value={selectedMode}
+                  options={options}
+                  onChange={(next) => changeMode(next as ProcessMode)}
+                  disabled={disabled}
+                  compact
+                />
+                {selectedMode === 'map' ? (
+                  <input
+                    aria-label={`${selectedGroup.original} 映射目标`}
+                    value={ownValue(draft.group_map, selectedGroup.original)}
+                    placeholder="目标分组名"
+                    disabled={disabled}
+                    onChange={(event) =>
+                      onDraft({
+                        group_map: {
+                          ...draft.group_map,
+                          [selectedGroup.original]: event.target.value,
+                        },
+                      })
+                    }
+                  />
+                ) : null}
+                {selectedMode === 'existing' ? (
+                  <Select
+                    ariaLabel={`${selectedGroup.original} 并入分组`}
+                    value={ownValue(draft.merge_into, selectedGroup.original)}
+                    placeholder="选择已有分组"
+                    options={[
+                      { value: '', label: '选择已有分组' },
+                      ...existingGroups.map((group) => ({
+                        value: group.id,
+                        label: group.name,
+                      })),
+                    ]}
+                    disabled={disabled}
+                    onChange={(next) =>
+                      onDraft({
+                        merge_into: {
+                          ...draft.merge_into,
+                          [selectedGroup.original]: next,
+                        },
+                      })
+                    }
+                    compact
+                  />
+                ) : null}
+                {selectedMode === 'new' ? (
+                  <input
+                    aria-label={`${selectedGroup.original} 新组名`}
+                    value={ownValue(draft.merge_new, selectedGroup.original)}
+                    placeholder="新组名"
+                    disabled={disabled}
+                    onChange={(event) =>
+                      onDraft({
+                        merge_new: {
+                          ...draft.merge_new,
+                          [selectedGroup.original]: event.target.value,
+                        },
+                      })
+                    }
+                  />
+                ) : null}
+              </div>
+              <p className="hint">
+                最终分组：
+                <span dir="auto">{selectedDisplay === null ? '丢弃' : selectedDisplay ?? '—'}</span>。
+                当前版本不支持按组丢弃；请用「映射外分组」或源级过滤。
+              </p>
+            </div>
+          ) : (
+            <div className="group-process">
+              <strong>全部频道</strong>
+              <span className="muted">选择左侧分组可处理该组；全选只作用于当前筛选结果。</span>
+            </div>
+          )}
+
+          {loadingRows ? (
+            <Loading text="正在加载当前分组…" compact />
+          ) : (
+            <ChannelTable
+              rows={rows}
+              total={total}
+              truncated={truncated}
+              overrides={overrides}
+              displayGroups={displayGroups}
+              scopeKey={selected ?? 'all'}
+              disabled={disabled}
+              onChange={onOverrides}
+              onNotice={onNotice}
+            />
+          )}
+        </section>
+      </div>
+
+      {pendingMap ? (
+        <Confirm
+          title="切换为映射模式？"
+          text={`当前分组方式是「${
+            groupModeOf(draft) === 'merge' ? '全部并成一组' : '保留原名'
+          }」。切换后，未映射的分组将按「映射外分组：${
+            unlistedModeOf(draft) === 'drop' ? '丢弃' : '保留'
+          }」处理。影响 ${affected.length} 个其他分组、约 ${affectedChannels} 个频道。`}
+          confirmText="切换并映射"
+          tone="primary"
+          onCancel={() => setPendingMap(null)}
+          onConfirm={() => {
+            writeMode('map');
+            setPendingMap(null);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** 供工作台构建最终分组显示。 */
+export function buildDisplayGroups(
+  draft: EditableSource,
+  groups: PreviewGroup[],
+  existingGroups: ExistingGroupOption[],
+): Map<string, string | null> {
+  const resolve = (id: string) =>
+    existingGroups.find((group) => group.id === id)?.name ?? '（目标分组已删除）';
+  const map = new Map<string, string | null>();
+  for (const group of groups) {
+    map.set(
+      group.original,
+      displayGroupOf(draft, group.original, resolve, unlistedModeOf(draft) === 'drop'),
+    );
+  }
+  return map;
+}
