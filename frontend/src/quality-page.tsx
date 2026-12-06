@@ -154,7 +154,7 @@ const QUALITY_PRESETS: QualityPreset[] = [
       'quality.sample_secs': 2,
       'quality.sample_segments': 2,
       'quality.ffprobe': true,
-      'quality.probe_concurrency': 2,
+      'quality.probe_concurrency': 1,
       'quality.max_ffprobe_per_run': 0,
     }),
   },
@@ -1572,7 +1572,7 @@ function RulesTab({
           </Field>
           <Field
             label="并发"
-            tip="同时采集切片并运行 ffprobe 的数量。许可不足时本轮跳过识别，不排队等待。"
+            tip="ffprobe 子进程并发数。超过上限时排队；等待超时只跳过本次识别。"
             hint="1–4"
           >
             <NumberInput

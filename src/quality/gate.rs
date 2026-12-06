@@ -536,9 +536,13 @@ pub async fn filter_plan(
     // 整轮只检测一次 ffprobe 可用性。
     let probe = ProbeSignature::from_config(config, state.ffprobe_ready().await);
     let gates = ProbeGates {
-        probe_semaphore: Arc::new(tokio::sync::Semaphore::new(
-            config.quality.probe_concurrency as usize,
+        capture_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::quality::probe::capture_permits(
+                1,
+                (config.quality.ffprobe_sample_kb as usize).saturating_mul(1024),
+            ),
         )),
+        ffprobe_semaphore: state.ffprobe_pool.load_full(),
         ffprobe_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
     };

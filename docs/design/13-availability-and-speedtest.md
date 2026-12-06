@@ -330,7 +330,7 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
 | `cron` | string | `0 */6 * * *` | 5 段 cron 表达式。 |
 | `timeout_secs` | u64 | `10` | 单频道总超时。 |
 | `concurrency` | u32 | `2` | 网络并发。范围 1–32。 |
-| `probe_concurrency` | u32 | `1` | `ffprobe` 并发与采集上限。范围 1–4。 |
+| `probe_concurrency` | u32 | `1` | `ffprobe` 子进程并发。范围 1–4。超过时排队。 |
 | `ffprobe_timeout_secs` | u64 | `5` | 单次 `ffprobe` 进程超时。范围 1–30。 |
 | `ffprobe_sample_kb` | u64 | `512` | 送给 `ffprobe` 的最大字节数。范围 64–2048。 |
 | `speed_timeout_secs` | u64 | `10` | 测速请求超时。 |
@@ -627,14 +627,15 @@ fMP4 限制见 §5.6。
 - 只对第一个成功响应的采样切片采集。
 - 从切片开头读取，最多 `ffprobe_sample_kb` KiB。
 - 测速的字节计数不变。
-- 需要采集时，先获取 `probe_semaphore` 许可。许可数为 `probe_concurrency`。许可覆盖采集与进程调用。
-- 获取许可失败时，不采集。测速继续。分辨率保持未知。
-- 峰值采集内存不超过 `probe_concurrency × ffprobe_sample_kb`。默认 1 × 512 KiB。最大 8 MiB。
+- 需要采集时，先获取采集许可。许可数 = `min(探测并发, 8 MiB / ffprobe_sample_kb)`。正常配置下等于探测并发，不等待。
+- 采集完成后，再获取 ffprobe 进程许可。许可数为 `probe_concurrency`。等待上限为 `speed_timeout_secs`。
+- 采集或进程等待超时、达到单轮上限时，不运行进程。测速继续。分辨率保持未知。
+- 单个运行的峰值采集内存不超过 8 MiB。引擎与门控并行时多保留 1 个缓冲。
 
 命令。字节只经标准输入传递，不经过 shell：
 
 ```bash
-ffprobe -v error -probesize 512K -analyzeduration 1000000 \
+ffprobe -v error -threads 1 -probesize 512K -analyzeduration 1000000 \
   -select_streams v:0 -show_entries stream=codec_type,width,height \
   -of json -
 ```
@@ -651,7 +652,7 @@ ffprobe -v error -probesize 512K -analyzeduration 1000000 \
 
 失败处理：
 
-- 以下情况都保持分辨率未知：未安装、进程失败、超时、输出无法解析、没有视频流、达到单轮上限、许可不可用。
+- 以下情况都保持分辨率未知：未安装、进程失败、超时、输出无法解析、没有视频流、达到单轮上限、采集或进程等待超时。
 - 判定使用兜底速率，见 §4.1 `fallback_speed_mib`。
 - 不记 `probe_error`。
 - 不改变可达性、延迟与速率。
@@ -1227,7 +1228,7 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 | `probe_mode` | `reachability` | 与现有健康探测等价。 |
 | `interval_hours` | 6 | 6 小时一轮；也可改用 cron。 |
 | `concurrency` | 2 | 128 MB 机器可用。 |
-| `probe_concurrency` | 1 | `ffprobe` 并发与采集上限。 |
+| `probe_concurrency` | 1 | `ffprobe` 子进程并发。超过时排队。 |
 | `ffprobe` | false | 需要画质筛选时再开。 |
 | `max_ffprobe_per_run` | 32 | 低配限制单轮进程数。`0` 表示不限。 |
 | `ffprobe_min_speed_mib` | 0.5 | 速率低于此值不启动进程。 |
@@ -1259,7 +1260,7 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 | 2 万频道健康条目 | 约 2–4 MB | 现有 `Health` 结构。 |
 | 单轮播放清单缓冲 | 最多 `concurrency × max_playlist_kb`，默认约 4 MB | 解析后立即释放。 |
 | 测速缓冲 | 不整段缓存。边读边计数，峰值约 `concurrency × 64 KB` | 禁止把 4 MiB 样本放进内存。 |
-| 分辨率采集缓冲 | 不超过 `probe_concurrency × ffprobe_sample_kb` | 默认 512 KiB。最大 8 MiB。 |
+| 分辨率采集缓冲 | 单轮不超过 8 MiB | 默认约 2.5 MiB（探测并发 5，512 KiB）。引擎与门控并行时多 1 个缓冲。 |
 | `ffprobe` 输出 | 小于 64 KB/次 | 只读 JSON 摘要。 |
 
 约束：

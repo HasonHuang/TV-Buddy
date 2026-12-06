@@ -76,6 +76,8 @@ pub struct AppState {
     pub ffmpeg_install: Arc<crate::tools::install::Installer>,
     /// ffprobe 可用性缓存。`None` 表示尚未检测。
     pub ffprobe_ready: tokio::sync::RwLock<Option<bool>>,
+    /// ffprobe 子进程许可。引擎与同步门控共享，限制同时运行的进程数。
+    pub ffprobe_pool: ArcSwap<tokio::sync::Semaphore>,
     /// 运行指标。
     pub stats: Stats,
     /// 出网字节、在线观众与资源占用。
@@ -156,6 +158,7 @@ impl AppState {
         let estimate = crate::cache_estimate::Estimator::load_or_default(&cache_dir);
         estimate.set_auto_tune(config.cache.auto_tune);
         let channel_keys = channel_keys_of(&config);
+        let ffprobe_permits = config.quality.probe_concurrency.max(1) as usize;
         let state = Self {
             db_path,
             conn,
@@ -186,6 +189,7 @@ impl AppState {
             cache_dir,
             ffmpeg_install: Arc::new(crate::tools::install::Installer::new()),
             ffprobe_ready: tokio::sync::RwLock::new(None),
+            ffprobe_pool: ArcSwap::from_pointee(tokio::sync::Semaphore::new(ffprobe_permits)),
             stats: Stats::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             watchdog: Watchdog::new(),
@@ -459,6 +463,11 @@ impl AppState {
         self.stats.retain_groups(|id| group_ids.contains(id));
         self.stats.retain_channels(|key| channel_keys.contains(key));
         self.channel_keys.store(Arc::new(channel_keys));
+        // 进程许可按新配置重建。进行中的运行继续使用旧许可，结束后不再复用。
+        self.ffprobe_pool
+            .store(Arc::new(tokio::sync::Semaphore::new(
+                config.quality.probe_concurrency.max(1) as usize,
+            )));
         self.config.store(Arc::new(config));
     }
 

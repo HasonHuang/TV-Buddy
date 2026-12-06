@@ -381,10 +381,14 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
     };
     // 整轮只检测一次 ffprobe 可用性。
     let probe = ProbeSignature::from_config(&config, state.ffprobe_ready().await);
+    let concurrency = usize::try_from(config.quality.concurrency.clamp(1, 32)).unwrap_or(1);
+    let capture_permits = crate::quality::probe::capture_permits(
+        concurrency,
+        (config.quality.ffprobe_sample_kb as usize).saturating_mul(1024),
+    );
     let gates = ProbeGates {
-        probe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
-            config.quality.probe_concurrency as usize,
-        )),
+        capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(capture_permits)),
+        ffprobe_semaphore: state.ffprobe_pool.load_full(),
         ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
     };
@@ -413,7 +417,6 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         min_remove_count: usize::try_from(config.quality.min_remove_count).unwrap_or(usize::MAX),
         base_channels: guard_base_channels(&config, &spec.scope),
     };
-    let concurrency = usize::try_from(config.quality.concurrency.clamp(1, 32)).unwrap_or(1);
     let budget_bytes = config.quality.budget_mb_per_run.saturating_mul(1024 * 1024);
     let time_budget = config.quality.gate_time_budget_secs;
     let started = Instant::now();

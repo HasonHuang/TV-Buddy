@@ -1084,7 +1084,7 @@ pub struct QualityCfg {
     pub ffprobe: bool,
     /// 单次 ffprobe 进程超时（秒）。1–30。超时后分辨率保持未知。
     pub ffprobe_timeout_secs: u64,
-    /// ffprobe 并发许可数。1–4。许可不足时本轮跳过识别，不排队。
+    /// ffprobe 子进程并发数。1–4。超过上限时排队，等待超时只跳过本次识别。
     pub probe_concurrency: u32,
     /// 单轮 ffprobe 尝试上限。0 表示不限。失败的尝试也计数。
     pub max_ffprobe_per_run: u64,

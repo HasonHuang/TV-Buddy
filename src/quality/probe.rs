@@ -37,9 +37,16 @@ pub struct ProbeLimits {
     pub ffprobe_min_speed_mib: f64,
 }
 
+/// 采集缓冲的内存预算。与设计文档的 8 MiB 承诺一致。
+pub const CAPTURE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
 /// 单轮探测的并发与次数句柄。
+///
+/// 采集许可限制缓冲内存。进程许可限制 ffprobe 子进程。两者分开：
+/// 采集可以按探测并发进行，进程按 CPU 能力排队。
 pub struct ProbeGates {
-    pub probe_semaphore: Arc<tokio::sync::Semaphore>,
+    pub capture_semaphore: Arc<tokio::sync::Semaphore>,
+    pub ffprobe_semaphore: Arc<tokio::sync::Semaphore>,
     pub ffprobe_counter: Arc<std::sync::atomic::AtomicU64>,
     pub max_ffprobe_per_run: u64,
 }
@@ -47,11 +54,18 @@ pub struct ProbeGates {
 impl ProbeGates {
     pub fn unlimited() -> Self {
         Self {
-            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            capture_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             ffprobe_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             max_ffprobe_per_run: 0,
         }
     }
+}
+
+/// 采集许可数。受限探测并发与内存预算。
+pub fn capture_permits(concurrency: usize, sample_bytes: usize) -> usize {
+    let by_memory = (CAPTURE_BUDGET_BYTES / sample_bytes.max(1)).max(1);
+    concurrency.clamp(1, 32).min(by_memory).max(1)
 }
 
 /// 探测输出。
@@ -418,6 +432,7 @@ async fn detect_resolution(
 
     let mut command = tokio::process::Command::new(path);
     command.arg("-v").arg("error");
+    command.arg("-threads").arg("1");
     if is_mpegts(bytes) {
         command.arg("-f").arg("mpegts");
     }
@@ -743,22 +758,22 @@ pub async fn probe(
                 reason = "ffprobe 未就绪",
                 "跳过分辨率识别"
             );
-        } else if !reserve_ffprobe_attempt(&gates.ffprobe_counter, gates.max_ffprobe_per_run) {
-            tracing::debug!(
-                source = "unknown",
-                reason = "单轮上限达到",
-                "跳过分辨率识别"
-            );
         } else {
-            match gates.probe_semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
+            // 采集许可限制并发缓冲的内存。许可数与探测并发一致时不会等待。
+            match tokio::time::timeout(
+                limits.speed_timeout,
+                gates.capture_semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => {
                     capture_permit = Some(permit);
                     capture = Some(Vec::with_capacity(limits.ffprobe_sample_bytes));
                 }
-                Err(_) => {
+                _ => {
                     tracing::debug!(
                         source = "unknown",
-                        reason = "并发许可不可用",
+                        reason = "等待采集许可超时",
                         "跳过分辨率识别"
                     );
                 }
@@ -815,14 +830,51 @@ pub async fn probe(
             .speed_mib
             .is_some_and(|speed| speed >= limits.ffprobe_min_speed_mib);
         if speed_ok && !bytes.is_empty() {
-            match detect_resolution(&limits.ffprobe_path, &bytes, limits.ffprobe_timeout).await {
-                Ok((width, height)) => {
-                    measurement.width = measurement.width.or(Some(width));
-                    measurement.height = measurement.height.or(Some(height));
-                    tracing::debug!(source = "ffprobe", width, height, "分辨率识别完成");
+            // 进程许可限制 CPU 并发。排队有上限，超时只跳过识别，不判不可达。
+            match tokio::time::timeout(
+                limits.speed_timeout,
+                gates.ffprobe_semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(process_permit)) => {
+                    if reserve_ffprobe_attempt(&gates.ffprobe_counter, gates.max_ffprobe_per_run) {
+                        match detect_resolution(
+                            &limits.ffprobe_path,
+                            &bytes,
+                            limits.ffprobe_timeout,
+                        )
+                        .await
+                        {
+                            Ok((width, height)) => {
+                                measurement.width = measurement.width.or(Some(width));
+                                measurement.height = measurement.height.or(Some(height));
+                                tracing::debug!(
+                                    source = "ffprobe",
+                                    width,
+                                    height,
+                                    "分辨率识别完成"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::debug!(source = "unknown", %error, "分辨率识别失败");
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            source = "unknown",
+                            reason = "单轮上限达到",
+                            "跳过分辨率识别"
+                        );
+                    }
+                    drop(process_permit);
                 }
-                Err(error) => {
-                    tracing::debug!(source = "unknown", %error, "分辨率识别失败");
+                _ => {
+                    tracing::debug!(
+                        source = "unknown",
+                        reason = "等待 ffprobe 进程许可超时",
+                        "跳过分辨率识别"
+                    );
                 }
             }
         }
@@ -1185,21 +1237,11 @@ high/index.m3u8\n";
     }
 
     #[test]
-    fn probe_semaphore_bounds_capture_permits() {
-        use std::sync::Arc;
-        let gates = ProbeGates {
-            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            ffprobe_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            max_ffprobe_per_run: 0,
-        };
-        let first = gates
-            .probe_semaphore
-            .clone()
-            .try_acquire_owned()
-            .expect("第一个许可");
-        assert!(gates.probe_semaphore.clone().try_acquire_owned().is_err());
-        drop(first);
-        assert!(gates.probe_semaphore.clone().try_acquire_owned().is_ok());
+    fn capture_permits_follow_concurrency_and_memory_budget() {
+        assert_eq!(capture_permits(5, 512 * 1024), 5, "预算内按并发");
+        assert_eq!(capture_permits(32, 512 * 1024), 16, "上限 8 MiB");
+        assert_eq!(capture_permits(5, 2 * 1024 * 1024), 4, "样本越大许可越少");
+        assert_eq!(capture_permits(1, 2 * 1024 * 1024), 1);
     }
 
     #[tokio::test]
@@ -1382,7 +1424,7 @@ high/index.m3u8\n";
     }
 
     #[tokio::test]
-    async fn probe_skips_capture_when_semaphore_is_held() {
+    async fn probe_waits_for_capture_permit_then_captures() {
         let dir = std::env::temp_dir().join(format!("tvb-ffprobe-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("建目录");
         let marker = dir.join("ran");
@@ -1398,12 +1440,64 @@ high/index.m3u8\n";
             ..ProbeLimits::for_test()
         };
         let gates = ProbeGates {
-            probe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             max_ffprobe_per_run: 0,
         };
         let held = gates
-            .probe_semaphore
+            .capture_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("许可");
+        let url = serve_hls_segment().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        });
+        let out = probe(
+            &reqwest::Client::new(),
+            &url,
+            &[],
+            ProbeMode::Full,
+            None,
+            &limits,
+            &gates,
+        )
+        .await;
+        release.await.expect("释放任务");
+        assert_eq!(out.measurement.width, Some(1280), "等待后应识别分辨率");
+        assert_eq!(out.measurement.height, Some(720));
+        assert!(marker.exists(), "应运行 ffprobe");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn probe_skips_capture_when_capture_wait_times_out() {
+        let dir = std::env::temp_dir().join(format!("tvb-ffprobe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let marker = dir.join("ran");
+        let body = format!(
+            "#!/bin/sh\necho x >> {}\ncat > /dev/null\nprintf '{{\"streams\":[{{\"codec_type\":\"video\",\"width\":1280,\"height\":720}}]}}'\n",
+            marker.display()
+        );
+        let script = write_script(&dir, body.as_bytes());
+        let limits = ProbeLimits {
+            ffprobe: true,
+            ffprobe_ready: true,
+            ffprobe_path: script,
+            speed_timeout: Duration::from_millis(100),
+            ..ProbeLimits::for_test()
+        };
+        let gates = ProbeGates {
+            capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            max_ffprobe_per_run: 0,
+        };
+        let _held = gates
+            .capture_semaphore
             .clone()
             .acquire_owned()
             .await
@@ -1419,10 +1513,53 @@ high/index.m3u8\n";
             &gates,
         )
         .await;
-        assert!(out.measurement.width.is_none(), "无许可时不采集");
+        assert!(out.measurement.width.is_none(), "超时后不采集");
         assert!(out.measurement.speed_mib.is_some(), "测速继续");
         assert!(!marker.exists(), "不得运行 ffprobe");
-        drop(held);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_all_detect_resolution() {
+        let dir = std::env::temp_dir().join(format!("tvb-ffprobe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let marker = dir.join("runs");
+        let body = format!(
+            "#!/bin/sh\necho x >> {}\ncat > /dev/null\nprintf '{{\"streams\":[{{\"codec_type\":\"video\",\"width\":1280,\"height\":720}}]}}'\n",
+            marker.display()
+        );
+        let script = write_script(&dir, body.as_bytes());
+        let limits = ProbeLimits {
+            ffprobe: true,
+            ffprobe_ready: true,
+            ffprobe_path: script,
+            ..ProbeLimits::for_test()
+        };
+        let gates = ProbeGates {
+            capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            ffprobe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            max_ffprobe_per_run: 0,
+        };
+        let first = serve_hls_segment().await;
+        let second = serve_hls_segment().await;
+        let client = reqwest::Client::new();
+        let (a, b) = tokio::join!(
+            probe(&client, &first, &[], ProbeMode::Full, None, &limits, &gates),
+            probe(
+                &client,
+                &second,
+                &[],
+                ProbeMode::Full,
+                None,
+                &limits,
+                &gates
+            ),
+        );
+        assert_eq!(a.measurement.width, Some(1280), "第一个候选应有分辨率");
+        assert_eq!(b.measurement.width, Some(1280), "第二个候选应有分辨率");
+        let runs = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(runs.lines().count(), 2, "两个候选都运行 ffprobe");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1443,7 +1580,8 @@ high/index.m3u8\n";
             ..ProbeLimits::for_test()
         };
         let gates = ProbeGates {
-            probe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            ffprobe_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             max_ffprobe_per_run: 1,
         };
