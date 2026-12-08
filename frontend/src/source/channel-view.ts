@@ -3,7 +3,7 @@
 import type { ChannelOverride, PreviewChannel } from '../api';
 
 export type RowAction = 'default' | 'keep' | 'exclude';
-export type RowState = 'visible' | 'excluded' | 'kept' | 'filtered';
+export type RowState = 'visible' | 'excluded' | 'kept' | 'filtered' | 'group_filtered';
 
 export type RowView = {
   row: PreviewChannel;
@@ -32,9 +32,11 @@ export function viewOf(
   if (base === 'group_dropped' || base === 'global_excluded') {
     state = 'filtered';
   } else if (action === 'exclude') {
-    state = base === 'kept' ? 'excluded' : 'filtered';
+    state = base === 'kept' ? 'excluded' : base === 'group_not_in_include' ? 'group_filtered' : 'filtered';
   } else if (action === 'keep') {
     state = base === 'kept' ? 'visible' : 'kept';
+  } else if (base === 'group_not_in_include') {
+    state = 'group_filtered';
   } else {
     state = base === 'kept' ? 'visible' : 'filtered';
   }
@@ -82,6 +84,7 @@ export function stateLabel(state: RowState, base: string): string {
   if (state === 'excluded') return '已排除';
   if (state === 'kept') return '保留救回';
   if (state === 'visible') return '输出可见';
+  if (state === 'group_filtered') return '组内未保留';
   if (base === 'group_dropped') return '分组丢弃';
   if (base === 'global_excluded') return '全局排除';
   if (base === 'not_in_include') return '未命中只保留';
@@ -219,11 +222,20 @@ export function summarize(views: RowView[]): {
   excluded: number;
   kept: number;
   filtered: number;
+  groupFiltered: number;
   renamed: number;
 } {
-  const counts = { visible: 0, excluded: 0, kept: 0, filtered: 0, renamed: 0 };
+  const counts = {
+    visible: 0,
+    excluded: 0,
+    kept: 0,
+    filtered: 0,
+    groupFiltered: 0,
+    renamed: 0,
+  };
   for (const view of views) {
-    counts[view.state] += 1;
+    if (view.state === 'group_filtered') counts.groupFiltered += 1;
+    else counts[view.state] += 1;
     if (view.renamed) counts.renamed += 1;
   }
   return counts;

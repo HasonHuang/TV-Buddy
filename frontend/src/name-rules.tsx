@@ -66,6 +66,7 @@ export function NameRuleEditor({
   pending,
   suggestions,
   disabled,
+  scope = 'source',
   onChange,
 }: {
   rules: EditableRule[];
@@ -76,6 +77,7 @@ export function NameRuleEditor({
   /** 有快照时传入已加载频道建议；无快照时保持普通输入。 */
   suggestions?: NameSuggestion[];
   disabled?: boolean;
+  scope?: 'source' | 'global';
   onChange: (rules: EditableRule[]) => void;
 }) {
   const [sample, setSample] = useState<string | null>(null);
@@ -116,7 +118,9 @@ export function NameRuleEditor({
     <div className="name-rules">
       <div className="row name-rules-head">
         <span className="hint">
-          按顺序匹配上游原名，首条命中生效。只改显示名，不删除频道；频道级改名优先。
+          {scope === 'global'
+            ? '全局规则在源级规则未命中时生效；频道级改名优先。只改显示名，不删除频道。'
+            : '按顺序匹配上游原名，首条命中生效。只改显示名，不删除频道；频道级改名优先。'}
         </span>
         <button className="ghost" disabled={disabled || rules.length >= MAX_RULES} onClick={add}>
           <Icon name="plus" size={12} />
@@ -124,7 +128,9 @@ export function NameRuleEditor({
         </button>
       </div>
       {rules.length >= MAX_RULES ? (
-        <p className="hint">每个源最多 {MAX_RULES} 条名称规则。</p>
+        <p className="hint">
+          {scope === 'global' ? '全局' : '每个源'}最多 {MAX_RULES} 条名称规则。
+        </p>
       ) : null}
 
       {rules.length === 0 && <p className="muted">还没有名称规则。</p>}
@@ -185,7 +191,7 @@ export function NameRuleEditor({
                   onChange={(event) => update(rule.uid, { pattern: event.target.value })}
                 />
               )}
-              {kind === 'literal' && !suggestions ? (
+              {kind === 'literal' && !suggestions && scope === 'source' ? (
                 <span className="hint">读取频道后显示建议；也可以直接输入完整名称。</span>
               ) : null}
             </div>

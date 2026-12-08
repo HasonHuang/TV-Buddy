@@ -196,6 +196,12 @@ impl Config {
         for source in &mut self.playlist.sources {
             source.normalize();
         }
+        for rule in &mut self.playlist.name_rules {
+            rule.normalize();
+        }
+        self.playlist.sync_daily_times =
+            normalize_daily_times(std::mem::take(&mut self.playlist.sync_daily_times));
+        strip_legacy(&mut self.playlist.extra, &["sync_daily_at"]);
         let source_modes: std::collections::HashMap<String, String> = self
             .playlist
             .sources
@@ -1498,13 +1504,17 @@ pub struct PlaylistCfg {
     /// `top` 或 `bottom`。
     pub merge_position: String,
     pub global_exclude: Vec<String>,
+    /// 全局频道改名规则。源级未命中时按序首条命中。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub name_rules: Vec<NameRule>,
     /// 自动同步总开关。手动触发不受限。
     pub sync_enabled: bool,
     /// 全局默认调度：`interval` 或 `daily`。
     pub sync_schedule: String,
     pub sync_interval_secs: u64,
-    /// 每天固定时间，`HH:MM`，服务器本地时区。
-    pub sync_daily_at: String,
+    /// 每天固定时间点，`HH:MM`，服务器本地时区。按时间升序。
+    #[serde(default = "default_global_daily_times")]
+    pub sync_daily_times: Vec<String>,
     /// 允许空清单清空内容。关闭时 0 条硬拦截。
     pub sync_allow_empty: bool,
     /// 移除比例达到该值时标红。只影响显示。
@@ -1529,10 +1539,11 @@ impl Default for PlaylistCfg {
             merge_ttl_secs: 300,
             merge_position: "bottom".into(),
             global_exclude: Vec::new(),
+            name_rules: Vec::new(),
             sync_enabled: true,
             sync_schedule: "interval".into(),
             sync_interval_secs: 21600,
-            sync_daily_at: "03:30".into(),
+            sync_daily_times: default_global_daily_times(),
             sync_allow_empty: false,
             sync_warn_removal_ratio: 0.2,
             sync_max_channels: 20000,
@@ -1543,6 +1554,22 @@ impl Default for PlaylistCfg {
             extra: Extra::new(),
         }
     }
+}
+
+fn default_global_daily_times() -> Vec<String> {
+    vec!["03:30".to_string()]
+}
+
+/// 清理每天时间：trim、去空、排序、去重。格式由校验拒绝。
+pub fn normalize_daily_times(times: Vec<String>) -> Vec<String> {
+    let mut times: Vec<String> = times
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    times.sort();
+    times.dedup();
+    times
 }
 
 /// 源级名称规则。按序首条命中。
@@ -1563,6 +1590,28 @@ impl Default for NameRule {
             pattern: String::new(),
             replacement: String::new(),
         }
+    }
+}
+
+impl NameRule {
+    /// 清理类型与不可见字符。源级与全局规则共用。
+    pub fn normalize(&mut self) {
+        self.kind = self
+            .kind
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if self.kind.is_empty() {
+            self.kind = "literal".to_string();
+        }
+        self.pattern = self.pattern.chars().filter(|ch| !ch.is_control()).collect();
+        self.replacement = self
+            .replacement
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
     }
 }
 
@@ -1611,14 +1660,18 @@ pub struct PlaylistSource {
     /// 频道名白名单；支持 `group:` / `id:` / `url:` 前缀。
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// 上游原分组名 → 组内白名单。空列表表示全收。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_include: BTreeMap<String, Vec<String>>,
     /// `aggregate`（默认）渲染时拼接；`sync` 物化进总清单。
     pub mode: String,
     /// `inherit`（默认）、`interval` 或 `daily`。
     pub schedule: String,
     /// 0 继承全局。非零范围 300–2592000。
     pub sync_interval_secs: u64,
-    /// `HH:MM`。空值继承全局。
-    pub sync_daily_at: String,
+    /// `HH:MM` 列表。空值继承全局。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sync_daily_times: Vec<String>,
     /// 新分组显示名前缀。空值 = 保留原名。
     /// 控制字符会被移除，避免截断 `#EXTINF`。
     pub group_prefix: String,
@@ -1679,23 +1732,35 @@ impl PlaylistSource {
             self.unlisted_groups = "keep".to_string();
         }
         for rule in &mut self.name_rules {
-            rule.kind = rule
-                .kind
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .collect();
-            if rule.kind.is_empty() {
-                rule.kind = "literal".to_string();
-            }
-            rule.pattern = rule.pattern.chars().filter(|ch| !ch.is_control()).collect();
-            rule.replacement = rule
-                .replacement
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .collect();
+            rule.normalize();
         }
+        self.sync_daily_times = normalize_daily_times(std::mem::take(&mut self.sync_daily_times));
+        strip_legacy(&mut self.extra, &["sync_daily_at"]);
+        let group_include = std::mem::take(&mut self.group_include);
+        let mut normalized_groups = BTreeMap::new();
+        for (key, patterns) in group_include {
+            let key = key.trim().to_string();
+            if key.is_empty() || key.chars().any(char::is_control) {
+                continue;
+            }
+            let mut cleaned: Vec<String> = patterns
+                .into_iter()
+                .map(|pattern| {
+                    pattern
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>()
+                })
+                .map(|pattern| pattern.trim().to_string())
+                .filter(|pattern| !pattern.is_empty())
+                .collect();
+            cleaned.sort();
+            cleaned.dedup();
+            if !cleaned.is_empty() {
+                normalized_groups.insert(key, cleaned);
+            }
+        }
+        self.group_include = normalized_groups;
         let overrides = std::mem::take(&mut self.channel_overrides);
         let mut normalized = BTreeMap::new();
         for (key, mut item) in overrides {
@@ -1737,10 +1802,11 @@ impl Default for PlaylistSource {
             unlisted_groups: "keep".into(),
             include: Vec::new(),
             exclude: Vec::new(),
+            group_include: BTreeMap::new(),
             mode: "aggregate".into(),
             schedule: "inherit".into(),
             sync_interval_secs: 0,
-            sync_daily_at: String::new(),
+            sync_daily_times: Vec::new(),
             group_prefix: String::new(),
             playback_mode: "auto".into(),
             format: "auto".into(),

@@ -53,6 +53,7 @@ export type StoredSnapshot = {
   groups: import('../api').PreviewGroup[];
   counts: import('../api').PreviewCounts;
   ruleStats: import('../api').PreviewRuleStat[];
+  globalRuleStats: import('../api').PreviewRuleStat[];
   nameSample: import('../api').PreviewNameSample[];
   sample: import('../api').SubsPreview['sample'];
   trace: import('../api').SubsPreview['trace'];
@@ -95,6 +96,27 @@ function cleanTargets(map: Record<string, string>): Record<string, string> {
   );
 }
 
+/** 逐组白名单：trim、去空、去重、稳定排序。 */
+export function cleanGroupInclude(
+  map: Record<string, string[]> | undefined,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const entries = Object.entries(map ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  for (const [rawKey, values] of entries) {
+    const key = rawKey.trim();
+    if (!key || /[\u0000-\u001f\u007f]/.test(key)) continue;
+    const patterns = [...new Set((values ?? []).map((value) => value.trim()).filter(Boolean))];
+    patterns.sort();
+    if (patterns.length > 0) out[key] = patterns;
+  }
+  return out;
+}
+
+/** 每天时间：trim、去空、排序、去重；格式由保存前校验。 */
+export function cleanDailyTimes(times: string[] | undefined): string[] {
+  return [...new Set((times ?? []).map((value) => value.trim()).filter(Boolean))].sort();
+}
+
 /** 保存前的归一。剥掉空动作、空覆盖与前端 uid。 */
 export function cleanSource(source: Source): Source {
   const proxy = source.proxy?.addr.trim() ? source.proxy : null;
@@ -130,6 +152,8 @@ export function cleanSource(source: Source): Source {
     proxy,
     merge_into: sync ? cleanTargets(source.merge_into) : {},
     merge_new: sync ? cleanTargets(source.merge_new) : {},
+    group_include: cleanGroupInclude(source.group_include),
+    sync_daily_times: cleanDailyTimes(source.sync_daily_times),
     name_rules: (source.name_rules ?? []).map((rule) => ({
       ...rule,
       kind: (rule.kind || 'literal').trim().toLowerCase() || 'literal',

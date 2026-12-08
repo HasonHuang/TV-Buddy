@@ -58,7 +58,7 @@
 | `mode` | string | `aggregate` | `aggregate` 渲染时拼接；`sync` 物化 |
 | `schedule` | string | `inherit` | `inherit` / `interval` / `daily` |
 | `sync_interval_secs` | u64 | 0 | 0 继承全局。非零范围 300–2592000 |
-| `sync_daily_at` | string | 空 | `HH:MM`。空继承全局 |
+| `sync_daily_times` | Vec\<string\> | 空 | `HH:MM` 数组。空继承全局；最多 24 个 |
 | `group_prefix` | string | 空 | 新分组名前缀。空值 = 保留原名 |
 | `playback_mode` | string | `auto` | `auto` / `proxy` / `remux` / `dash` / `redirect` / `rewrite`。托管源禁止 `passthrough` |
 | `format` | string | `auto` | `auto` / `hls` / `mpd` |
@@ -68,12 +68,13 @@
 | `max_channels` | u64 | 0 | 0 继承全局 |
 | `merge_into` | BTreeMap\<string,string\> | 空 | 上游分组名 → 已有分组 id。显式并入 |
 | `merge_new` | BTreeMap\<string,string\> | 空 | 上游分组名 → 新组名。显式合并到新组；同名共用一组 |
+| `group_include` | BTreeMap\<string,Vec\<string\>\> | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
 | `name_rules` | Vec\<NameRule\> | 空 | 源级名称规则。按序首条命中。最多 64 条 |
 | `channel_overrides` | BTreeMap\<string,ChannelOverride\> | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
 
-`NameRule` 字段：`kind`（`literal` / `contains` / `wildcard` / `regex`）、`pattern`、`replacement`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。频道级 `new_name` 优先于全部源级规则。规则结果为空时用上游原名。
+`NameRule` 字段：`kind`（`literal` / `contains` / `wildcard` / `regex`）、`pattern`、`replacement`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。频道级 `new_name` 优先于全部源级规则。规则结果为空时用上游原名。源级未命中时才应用全局规则；源级命中后不再回退全局。频道级 `new_name` 优先。
 
-`ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include` 与 `exclude`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
+`ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include`、源 `exclude` 与 `group_include`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
 
 规则键与匹配顺序见 [`03-http-contract.md`](03-http-contract.md) §6.16。频道侧用 `source_name` 保存上游原名。删除频道时，先清除该频道的覆盖，再用 `source_name` 写排除键。因此旧的 `keep` 不会让删除的频道回流。
 
@@ -86,13 +87,14 @@
 - 源 `id` 非空且全局唯一。
 - `mode` ∈ `aggregate` / `sync`。`schedule` ∈ `inherit` / `interval` / `daily`。
 - `sync_interval_secs` 为 0，或在 300–2592000 之间。
-- `sync_daily_at` 为空，或合法的 `HH:MM`。
+- `sync_daily_times` 的每一项都是合法 `HH:MM`，最多 24 个。源级每天定时时，有效列表（源级或全局）不能为空。
 - `playback_mode` 不含 `passthrough` 时才允许托管源。
 - `format` ∈ `auto` / `hls` / `mpd`。`position` ∈ 空 / `top` / `bottom`。
 - `merge_into` 的键与值都不能为空。
 - `merge_new` 的键与值都不能为空。
 - 同一个上游分组同时出现在两张表中时，`merge_into` 优先。
-- `name_rules`：`kind` 合法，`pattern` 非空且不超过 512 字节，`replacement` 不超过 1024 字节，正则可编译。错误信息带 1 起的规则序号。
+- `name_rules`：`kind` 合法，`pattern` 非空且不超过 512 字节，`replacement` 不超过 1024 字节，正则可编译。错误信息带 1 起的规则序号。全局规则同样校验，最多 64 条。
+- `group_include`：键非空、无控制字符、不超过 512 字节；模式非空、不超过 512 字节；合计不超过 5000 条。
 - `channel_overrides`：键格式合法，`url_hash` 为 64 位十六进制，动作合法，`new_name` 不超过 200 字符。覆盖项至少有一个新名称或非 `default` 动作。
 
 ### 3.2 全局配置 `[playlist]`
@@ -102,13 +104,14 @@
 | `sync_enabled` | bool | true | 自动同步总开关。手动触发不受限 |
 | `sync_schedule` | string | `interval` | 全局默认调度：`interval` / `daily` |
 | `sync_interval_secs` | u64 | 21600 | 默认间隔 6 小时 |
-| `sync_daily_at` | string | `03:30` | 每天固定时间，服务器本地时间 |
+| `sync_daily_times` | Vec\<string\> | `["03:30"]` | 每天时间点，服务器本地时间；排序去重，最多 24 个 |
 | `sync_allow_empty` | bool | false | 允许空清单清空内容 |
 | `sync_warn_removal_ratio` | f64 | 0.2 | 移除比例达到该值时标红。只影响显示 |
 | `sync_max_channels` | u64 | 20000 | 单源频道上限 |
 | `sync_total_warn` | u64 | 5000 | 总频道数警告阈值 |
 | `sync_concurrency` | u64 | 1 | 同步并发。当前串行执行 |
 | `sync_fetch_timeout_secs` | u64 | 25 | 单次抓取超时。范围 1–600 |
+| `name_rules` | Vec\<NameRule\> | 空 | 全局名称规则；源级未命中时生效。最多 64 条 |
 
 ### 3.3 分组 `[[groups]]`
 
@@ -283,11 +286,11 @@
 - 全局 `sync_enabled=false` 时跳过自动同步。手动同步仍可用。
 - 每个 `mode=sync`、`enabled=true` 的源独立计时。
 - 间隔：`now >= last_try + interval`。间隔最小 300 秒。
-- 每天：`last_try` 之后的第一个本地 `HH:MM`。
+- 每天：`last_try` 之后最近的本地时间点；多个时间点取最小。
   - 本地时间用 `server.timezone_offset_hours` 计算。不引入时区数据库。
-  - 时间已过则排到明天。
+  - 所有时间点都已过则排到明天最早的时间点。
 - 启动补跑：`last_try=0` 视为到期。
-- 源或全局为每天定时时，至少一处要能解析 `HH:MM`。否则保存返回 `400`，不退化成「上次 +24 小时」。
+- 源或全局为每天定时时，有效时间列表不能为空。否则保存返回 `400`，不退化成「上次 +24 小时」。
 - 到期源按配置顺序串行执行。源之间等待 1 秒。
 - 失败退避：1、2、4… 分钟，上限 60 分钟。只用于间隔调度。成功或空清单拦截后清零。
 - 手动同步更新 `last_try`。自动周期从手动时间重新计算。
@@ -332,7 +335,7 @@
     "enabled": true,
     "schedule": "interval",
     "interval_secs": 21600,
-    "daily_at": "03:30"
+    "daily_times": ["03:30", "15:00"]
   }
 }
 ```
@@ -464,8 +467,8 @@
 4. 基本：名称、启用、地址、聚合/托管。
 5. 分组与频道：分组默认、左侧上游分组、组处理条、频道表。
 6. 批量改名：规则行、类型、匹配原名、新名称、命中、样例、上移/下移/删除。整名带建议。
-7. 同步：调度、间隔、每天时间、单源上限、播放模式、格式、插入位置、回填、保存并同步。
-8. 高级：请求头、代理、源级只保留/排除。
+7. 同步：调度、间隔、每天时间（可多个）、单源上限、播放模式、格式、插入位置、回填、保存并同步。
+8. 高级：请求头、代理。源级过滤在「分组与频道」。
 9. 预检：计数、警告、规则统计、同步差异。
 
 分组与频道：

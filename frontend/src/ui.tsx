@@ -296,6 +296,7 @@ export function Confirm({
   confirmText = '确认删除',
   tone = 'danger',
   busy,
+  children,
   onCancel,
   onConfirm,
 }: {
@@ -304,6 +305,7 @@ export function Confirm({
   confirmText?: string;
   tone?: 'danger' | 'primary';
   busy?: boolean;
+  children?: React.ReactNode;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -327,6 +329,7 @@ export function Confirm({
       }
     >
       <p className="muted">{text}</p>
+      {children}
     </Modal>
   );
 }

@@ -397,6 +397,7 @@ export type PreviewChannel = {
   state: string;
   action: string;
   rule: number | null;
+  rule_scope: string | null;
   name_from_channel: boolean;
   empty_name: boolean;
   fixed: boolean;
@@ -407,6 +408,7 @@ export type PreviewNameSample = {
   name: string;
   final_name: string;
   rule: number | null;
+  rule_scope: string | null;
   group: string;
   tvg_id: string;
   from_override: boolean;
@@ -418,17 +420,21 @@ export type PreviewCounts = {
   after_global_exclude: number;
   after_include: number;
   after_exclude: number;
+  after_group_include: number;
   members: number;
   visible: number;
   output_excluded: number;
   kept_rescued: number;
   name_changed: number;
   rule_name_changed: number;
+  global_rule_name_changed: number;
   channel_name_changed: number;
   empty_name: number;
   ambiguous: number;
   orphan: number;
+  group_not_in_include: number;
   rule_hits: number[];
+  global_rule_hits: number[];
 };
 
 /** 预检分组汇总。`target_kind=merge_existing` 时 `target` 是分组 gid。 */
@@ -445,6 +451,8 @@ export type PreviewGroup = {
   global_excluded: number;
   not_in_include: number;
   source_excluded: number;
+  group_not_in_include: number;
+  after_group_include: number;
   filtered: number;
   ambiguous: number;
 };
@@ -498,6 +506,7 @@ export type SubsPreview = {
   snapshot: PreviewSnapshotMeta | null;
   groups: PreviewGroup[];
   rule_stats: PreviewRuleStat[];
+  global_rule_stats: PreviewRuleStat[];
   counts: PreviewCounts;
   warnings: string[];
   channel_total: number;
@@ -512,6 +521,7 @@ export type SubsPreview = {
     after_global_exclude: number;
     after_include: number;
     after_exclude: number;
+    after_group_include: number;
     dropped_groups: string[];
     out_groups: { name: string; count: number }[];
   };

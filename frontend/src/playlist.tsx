@@ -5,14 +5,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import type { ChannelOverride, NameRule } from './api';
 import { modeText } from './modes';
+import { DailyTimesInput } from './daily-times';
+import { NameRuleEditor } from './name-rules';
 import { SourceWorkspace } from './source/workspace';
-import type { WorkspaceTab } from './source/model';
-import { cleanSource, lines } from './source/model';
-import { dropSnapshot } from './source/snapshot';
+import type { EditableRule, WorkspaceTab } from './source/model';
+import { cleanDailyTimes, cleanSource, lines, newUid } from './source/model';
+import { clearSnapshots, dropSnapshot } from './source/snapshot';
 import {
   Badge,
   Confirm,
-  DateInput,
   Empty,
   Field,
   HoverTip,
@@ -37,10 +38,11 @@ export type Source = {
   group_map: Record<string, string>;
   include: string[];
   exclude: string[];
+  group_include: Record<string, string[]>;
   mode: string;
   schedule: string;
   sync_interval_secs: number;
-  sync_daily_at: string;
+  sync_daily_times: string[];
   group_prefix: string;
   playback_mode: string;
   format: string;
@@ -63,10 +65,11 @@ type GlobalCfg = {
   merge_ttl_secs: number;
   merge_position: string;
   global_exclude: string[];
+  name_rules: EditableRule[];
   sync_enabled: boolean;
   sync_schedule: string;
   sync_interval_secs: number;
-  sync_daily_at: string;
+  sync_daily_times: string[];
   sync_allow_empty: boolean;
   sync_warn_removal_ratio: number;
   sync_max_channels: number;
@@ -170,10 +173,11 @@ const GLOBAL_DEFAULT: GlobalCfg = {
   merge_ttl_secs: 300,
   merge_position: 'bottom',
   global_exclude: [],
+  name_rules: [],
   sync_enabled: true,
   sync_schedule: 'interval',
   sync_interval_secs: 21600,
-  sync_daily_at: '03:30',
+  sync_daily_times: ['03:30'],
   sync_allow_empty: false,
   sync_warn_removal_ratio: 0.2,
   sync_max_channels: 20000,
@@ -195,11 +199,12 @@ function blankSource(): Source {
     group_map: {},
     include: [],
     exclude: [],
+    group_include: {},
     // 新源默认托管：频道落盘后才能分组、授权、设节目单。
     mode: 'sync',
     schedule: 'inherit',
     sync_interval_secs: 0,
-    sync_daily_at: '',
+    sync_daily_times: [],
     group_prefix: '',
     playback_mode: 'auto',
     format: 'auto',
@@ -422,7 +427,11 @@ export function PlaylistPage({
   const load = useCallback(async () => {
     try {
       const next = await api<GlobalCfg & { sources?: Partial<Source>[] }>('GET', '/playlist');
-      setGlobal({ ...GLOBAL_DEFAULT, ...next });
+      setGlobal({
+        ...GLOBAL_DEFAULT,
+        ...next,
+        name_rules: (next.name_rules ?? []).map((rule) => ({ ...rule, uid: newUid() })),
+      });
       setSources((next.sources ?? []).map((source) => ({ ...blankSource(), ...source })));
       const status = await api<{ sources: Status[] }>('GET', '/subs/status').catch(() => ({
         sources: [],
@@ -504,9 +513,26 @@ export function PlaylistPage({
   }, []);
 
   const saveGlobal = async () => {
+    if (global.sync_schedule === 'daily' && cleanDailyTimes(global.sync_daily_times).length === 0) {
+      err('每天定时至少需要一个时间点');
+      return;
+    }
+    const badRule = global.name_rules.findIndex((rule) => !rule.pattern.trim());
+    if (badRule >= 0) {
+      err(`第 ${badRule + 1} 条全局名称规则的匹配模式不能为空`);
+      return;
+    }
+    const nameRules: NameRule[] = global.name_rules.map(
+      ({ uid: _uid, ...rule }) => rule,
+    );
     try {
-      await api('PUT', '/playlist/settings', global);
+      await api('PUT', '/playlist/settings', {
+        ...global,
+        name_rules: nameRules,
+        sync_daily_times: cleanDailyTimes(global.sync_daily_times),
+      });
       ok('全局设置已保存');
+      clearSnapshots();
       await load();
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
@@ -737,6 +763,7 @@ export function PlaylistPage({
             initialTab={route.tab}
             existingGroups={allGroups.map(({ id, name }) => ({ id, name }))}
             backfillCount={backfillCount}
+            globalDailyTimes={global.sync_daily_times}
             onTabChange={changeWorkspaceTab}
             onClose={closeWorkspace}
             onSave={persistSource}
@@ -977,16 +1004,14 @@ export function PlaylistPage({
             />
           </Field>
           {global.sync_schedule === 'daily' ? (
-            <label>
-              默认每天时间
-              <Tip text="每天执行同步的时间。" />
-              <DateInput
-                type="time"
+            <Field className="span-all" label="默认每天时间" tip="每天执行同步的时间；可添加多个。">
+              <DailyTimesInput
+                value={global.sync_daily_times}
+                onChange={(next) => setGlobal({ ...global, sync_daily_times: next })}
                 ariaLabel="默认每天时间"
-                value={global.sync_daily_at}
-                onChange={(next) => setGlobal({ ...global, sync_daily_at: next })}
+                emptyHint="至少添加一个时间点。"
               />
-            </label>
+            </Field>
           ) : (
             <label>
               默认间隔（秒）
@@ -1084,6 +1109,17 @@ export function PlaylistPage({
             </span>
           </label>
         </div>
+        <details className="name-rules-card global-name-rules">
+          <summary>
+            全局改名规则 · {global.name_rules.length} 条
+            <Tip text="源级规则未命中时按顺序应用。频道级改名优先；只改显示名，不删除频道。" />
+          </summary>
+          <NameRuleEditor
+            scope="global"
+            rules={global.name_rules}
+            onChange={(rules) => setGlobal({ ...global, name_rules: rules })}
+          />
+        </details>
         <MultilineBox
           label="全局排除"
           tip="这些名字不会出现在聚合和同步结果里。每行一条。支持 *（任意长度）和 ?（一个字符）通配符。"

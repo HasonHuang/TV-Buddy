@@ -105,10 +105,11 @@ fn apply_global_settings(target: &mut PlaylistCfg, cfg: &PlaylistCfg) {
     target.merge_ttl_secs = cfg.merge_ttl_secs.clamp(30, 86_400);
     target.merge_position = cfg.merge_position.clone();
     target.global_exclude = cfg.global_exclude.clone();
+    target.name_rules = cfg.name_rules.clone();
     target.sync_enabled = cfg.sync_enabled;
     target.sync_schedule = cfg.sync_schedule.clone();
     target.sync_interval_secs = cfg.sync_interval_secs;
-    target.sync_daily_at = cfg.sync_daily_at.clone();
+    target.sync_daily_times = cfg.sync_daily_times.clone();
     target.sync_allow_empty = cfg.sync_allow_empty;
     target.sync_warn_removal_ratio = cfg.sync_warn_removal_ratio;
     target.sync_max_channels = cfg.sync_max_channels;

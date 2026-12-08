@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::{
     config::{
-        model::{Channel, Group, PlaylistSource},
+        model::{Channel, Group, NameRule, PlaylistSource},
         Config,
     },
     health::Health,
@@ -21,7 +21,7 @@ use crate::{
         rules::{effective_rules, Reason},
         state::{url_hash, QualityState},
     },
-    subs::{matches_filter, FilterItem, GroupRules},
+    subs::{filter_decision, FilterItem, GroupRules},
 };
 
 /// 渲染某个用户的订阅。
@@ -762,7 +762,7 @@ mod tests {
 /// 空列表表示不过滤。
 pub fn aggregate(source: &PlaylistSource, global_exclude: &[String], body: &str) -> String {
     let mut seen = HashSet::new();
-    aggregate_seen(source, global_exclude, body, &mut seen).0
+    aggregate_seen(source, &[], global_exclude, body, &mut seen).0
 }
 
 /// 聚合单个源，并把已并入的 URL 记入 `seen`。
@@ -770,6 +770,7 @@ pub fn aggregate(source: &PlaylistSource, global_exclude: &[String], body: &str)
 /// 目标按 URL 去重，范围覆盖同一源和多个源（F-020）。返回正文与实际并入条数。
 pub fn aggregate_seen(
     source: &PlaylistSource,
+    global_name_rules: &[NameRule],
     global_exclude: &[String],
     body: &str,
     seen: &mut HashSet<String>,
@@ -785,8 +786,8 @@ pub fn aggregate_seen(
         merge_new: &no_merge_new,
         unlisted_groups: &source.unlisted_groups,
     };
-    let rule_active = !source.name_rules.is_empty() || !source.channel_overrides.is_empty();
-    let resolver = Resolver::new(source);
+    let resolver = Resolver::new(source, global_name_rules);
+    let rule_active = !resolver.is_empty();
     let mut out = String::new();
     let mut added = 0usize;
     let mut pending: Vec<&str> = Vec::new();
@@ -817,29 +818,35 @@ pub fn aggregate_seen(
         let Some(group) = rules.target(&original) else {
             continue;
         };
+        let parsed = crate::m3u::Entry {
+            name: meta.0.clone(),
+            tvg_id: (!meta.2.trim().is_empty()).then(|| meta.2.clone()),
+            group_title: Some(original.clone()),
+            url: trimmed.to_string(),
+            ..crate::m3u::Entry::default()
+        };
+        let parts = RefParts::from_entry(&parsed, &original);
         let item = FilterItem {
-            name: &meta.0,
+            name: &parts.name,
             original: &original,
             group: &group,
             tvg_id: &meta.2,
             url: trimmed,
+            key: &parts.key,
         };
-        let global = matches_filter(global_exclude, &item);
-        let included = source.include.is_empty() || matches_filter(&source.include, &item);
-        let excluded = matches_filter(&source.exclude, &item);
-        if global {
+        let decision = filter_decision(
+            &source.include,
+            &source.exclude,
+            &source.group_include,
+            global_exclude,
+            &item,
+        );
+        if decision.global {
             continue;
         }
-        let base_kept = included && !excluded;
+        let group_ok = !decision.group_configured || decision.group_included;
+        let base_kept = decision.included && !decision.excluded && group_ok;
         let (action, final_name) = if rule_active {
-            let parsed = crate::m3u::Entry {
-                name: meta.0.clone(),
-                tvg_id: (!meta.2.trim().is_empty()).then(|| meta.2.clone()),
-                group_title: Some(original.clone()),
-                url: trimmed.to_string(),
-                ..crate::m3u::Entry::default()
-            };
-            let parts = RefParts::from_entry(&parsed, &original);
             let (action, _, _) = resolver.action_parts(&parts);
             let resolved = resolver.resolve_parts(&parts, &meta.0);
             let name = if resolved.name.trim().is_empty() {
@@ -987,6 +994,31 @@ mod aggregate_tests {
         assert!(out.contains("CCTV-1") && !out.contains("CCTV-5"));
         let out = aggregate(&source(&[], &[]), &["group:体育".to_string()], BODY);
         assert!(!out.contains("CCTV-5"));
+    }
+
+    #[test]
+    fn group_include_narrows_aggregate_output() {
+        let mut source = source(&[], &[]);
+        source
+            .group_include
+            .insert("新闻".into(), vec!["id:b".into()]);
+        let out = aggregate(&source, &[], BODY);
+        assert!(!out.contains("CCTV-1"), "{out}");
+        assert!(out.contains("CCTV-5"), "{out}");
+    }
+
+    #[test]
+    fn global_name_rules_apply_to_aggregate() {
+        let source = source(&[], &[]);
+        let rules = vec![NameRule {
+            kind: "literal".into(),
+            pattern: "CCTV-1".into(),
+            replacement: "央视一套".into(),
+        }];
+        let mut seen = HashSet::new();
+        let (out, _) = aggregate_seen(&source, &rules, &[], BODY, &mut seen);
+        assert!(out.contains("央视一套"), "{out}");
+        assert!(!out.contains(",CCTV-1"), "{out}");
     }
 
     #[test]
@@ -1154,7 +1186,7 @@ mod aggregate_tests {
         set_action(&mut src, &hidden, "新闻", "exclude", None);
 
         let mut seen = HashSet::new();
-        let (out, added) = aggregate_seen(&src, &[], BODY, &mut seen);
+        let (out, added) = aggregate_seen(&src, &[], &[], BODY, &mut seen);
         assert!(!out.contains("CCTV-1"), "{out}");
         assert_eq!(added, 1);
         assert!(!seen.contains("http://a/1.m3u8"));

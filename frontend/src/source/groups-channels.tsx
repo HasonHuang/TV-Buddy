@@ -16,6 +16,8 @@ import {
   type ExistingGroupOption,
 } from './model';
 import { ChannelTable } from './channel-table';
+import { baseOverride } from './channel-view';
+import { PatternListEditor } from '../pattern-list';
 
 type ProcessMode = 'default' | 'map' | 'new' | 'existing';
 
@@ -261,6 +263,36 @@ export function GroupsChannels({
         ) : null}
       </details>
 
+      <details className="source-filters">
+        <summary>
+          源级过滤（作用于整个源） · 只保留 {draft.include.length} / 排除 {draft.exclude.length}
+        </summary>
+        <div className="source-filter-grid">
+          <PatternListEditor
+            label="源级只保留"
+            hint="留空 = 全部保留；任一条命中即保留。支持 *、? 与 group:、id:、idname:、url:、name:、key: 前缀。"
+            value={draft.include}
+            onChange={(include) => onDraft({ include })}
+            disabled={disabled}
+          />
+          <PatternListEditor
+            label="源级排除"
+            hint="留空 = 不排除；命中优先于只保留。支持同样的前缀与通配符。"
+            value={draft.exclude}
+            onChange={(exclude) => onDraft({ exclude })}
+            disabled={disabled}
+          />
+        </div>
+        <p className="hint">
+          顺序：分组丢弃 → 全局排除 → 源级只保留 → 源级排除 → 组内只保留 → 频道动作。
+          组内只保留只能进一步收窄；频道级「保留」可救回源级/组内过滤。
+        </p>
+        <p className="hint">
+          过滤按上游原名/原分组匹配，不按改名后的名称；name: 与 key: 是精确匹配。
+          全局排除在全局设置中维护。
+        </p>
+      </details>
+
       <div className="groups-split">
         <aside className="group-list" aria-label="源分组">
           <input
@@ -284,23 +316,31 @@ export function GroupsChannels({
             const targetLabel = target === null ? '丢弃' : target ?? '—';
             const mapped = target !== null && target !== group.original;
             const primary = mapped ? targetLabel : label;
+            const whitelist = draft.group_include[group.original]?.length ?? 0;
             const title = mapped
-              ? `${label} → ${targetLabel}`
+              ? `${label} → ${targetLabel}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`
               : target === null
                 ? `${label}（丢弃）`
-                : label;
+                : `${label}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`;
             return (
               <button
                 key={group.original}
                 className={`group-item${selected === group.original ? ' active' : ''}`}
                 aria-pressed={selected === group.original}
-                aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条`}
+                aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条${
+                  whitelist > 0 ? `，组内白名单 ${whitelist} 条` : ''
+                }`}
                 onClick={() => onSelect(group.original)}
               >
                 <span className="group-name" title={title} dir="auto">
                   {primary}
                 </span>
                 <span className="group-tail">
+                  {whitelist > 0 ? (
+                    <span className="group-flag" title={`组内白名单 ${whitelist} 条规则`}>
+                      白
+                    </span>
+                  ) : null}
                   {target === null ? <Badge tone="warn">丢弃</Badge> : null}
                   <span className="group-count">{group.total}</span>
                 </span>
@@ -316,9 +356,9 @@ export function GroupsChannels({
               <div className="group-process-head">
                 <strong dir="auto">{selectedGroup.original}</strong>
                 <span className="muted">
-                  组内 {selectedGroup.total} · 管理集 {selectedGroup.members} · 可见{' '}
-                  {selectedGroup.visible} · 排除 {selectedGroup.output_excluded} · 过滤{' '}
-                  {selectedGroup.filtered}
+                  组内 {selectedGroup.total} · 命中 {selectedGroup.after_group_include} · 组内过滤{' '}
+                  {selectedGroup.group_not_in_include} · 救回 {selectedGroup.kept_rescued} · 可见{' '}
+                  {selectedGroup.visible}
                 </span>
               </div>
               <div className="group-process-controls">
@@ -387,10 +427,36 @@ export function GroupsChannels({
                   />
                 ) : null}
               </div>
+              <div className="group-whitelist">
+                <div className="row between">
+                  <strong>组内只保留</strong>
+                  <span className="muted">
+                    {(draft.group_include[selectedGroup.original] ?? []).length > 0
+                      ? `白名单 ${(draft.group_include[selectedGroup.original] ?? []).length} 条规则`
+                      : '全部保留'}
+                  </span>
+                </div>
+                {selectedDisplay === null ? (
+                  <p className="hint">分组目标为「丢弃」，不会导入；白名单暂不生效。</p>
+                ) : (
+                  <PatternListEditor
+                    label={`${selectedGroup.original} 组内白名单`}
+                    hint="留空 = 全部保留；未匹配频道不导入；以后新增频道默认不保留；源级过滤仍会生效。"
+                    value={draft.group_include[selectedGroup.original] ?? []}
+                    onChange={(patterns) => {
+                      const next = { ...draft.group_include };
+                      if (patterns.length > 0) next[selectedGroup.original] = patterns;
+                      else delete next[selectedGroup.original];
+                      onDraft({ group_include: next });
+                    }}
+                    disabled={disabled}
+                  />
+                )}
+              </div>
               <p className="hint">
                 最终分组：
                 <span dir="auto">{selectedDisplay === null ? '丢弃' : selectedDisplay ?? '—'}</span>。
-                当前版本不支持按组丢弃；请用「映射外分组」或源级过滤。
+                组内白名单只作用于这个上游分组；映射到同一目标的其他分组不受影响。
               </p>
             </div>
           ) : (
@@ -410,8 +476,28 @@ export function GroupsChannels({
               overrides={overrides}
               displayGroups={displayGroups}
               scopeKey={selected ?? 'all'}
+              groupKey={selected}
               disabled={disabled}
               onChange={onOverrides}
+              onWhitelist={(patterns, keepKeys) => {
+                const next = { ...draft.group_include };
+                if (patterns.length > 0) next[selected ?? ''] = patterns;
+                else delete next[selected ?? ''];
+                onDraft({ group_include: next });
+                if (keepKeys.length > 0) {
+                  const nextOverrides = { ...overrides };
+                  for (const key of keepKeys) {
+                    const row = rows.find((item) => item.key === key);
+                    if (row) {
+                      nextOverrides[key] = {
+                        ...baseOverride(row, nextOverrides[key]),
+                        action: 'keep',
+                      };
+                    }
+                  }
+                  onOverrides(nextOverrides);
+                }
+              }}
               onNotice={onNotice}
             />
           )}

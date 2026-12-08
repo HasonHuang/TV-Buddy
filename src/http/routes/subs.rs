@@ -3,7 +3,11 @@
 //! 证据：S-GAP-07。响应形状自定，字段保留目标的 `trace` 结构。
 //! 所有端点都需要管理员会话；只接受 `http`/`https` 源地址。
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::{Query, State},
@@ -83,7 +87,7 @@ async fn status_body(state: Arc<AppState>) -> Json<Value> {
             "enabled": config.playlist.sync_enabled,
             "schedule": config.playlist.sync_schedule,
             "interval_secs": config.playlist.sync_interval_secs,
-            "daily_at": config.playlist.sync_daily_at,
+            "daily_times": config.playlist.sync_daily_times,
         },
     }))
 }
@@ -189,7 +193,9 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             unlisted_groups: configured.unlisted_groups.clone(),
             include: configured.include.clone(),
             exclude: configured.exclude.clone(),
+            group_include: configured.group_include.clone(),
             name_rules: configured.name_rules.clone(),
+            global_name_rules: Vec::new(),
             channel_overrides: configured.channel_overrides.clone(),
         })
         .unwrap_or_else(|| PreviewSource {
@@ -212,6 +218,25 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     }
     if input.get("exclude").is_some() {
         source.exclude = strings(&input, "exclude");
+    }
+    if let Some(map) = input.get("group_include") {
+        let map = map
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("source.group_include 必须是对象"))?;
+        source.group_include.clear();
+        for (group, value) in map {
+            let patterns = value.as_array().ok_or_else(|| {
+                ApiError::bad_request("source.group_include 的值必须是字符串数组")
+            })?;
+            let mut list = Vec::with_capacity(patterns.len());
+            for pattern in patterns {
+                let pattern = pattern.as_str().ok_or_else(|| {
+                    ApiError::bad_request("source.group_include 的值必须是字符串数组")
+                })?;
+                list.push(pattern.to_string());
+            }
+            source.group_include.insert(group.clone(), list);
+        }
     }
     if let Some(map) = input.get("group_map") {
         let map = map
@@ -278,6 +303,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     candidate.unlisted_groups = source.unlisted_groups.clone();
     candidate.include = source.include.clone();
     candidate.exclude = source.exclude.clone();
+    candidate.group_include = source.group_include.clone();
 
     // 聚合输出不读取显式目标。先清空，再归一，
     // 避免残留目标让 unlisted_groups=drop 保留下来。预检与聚合清单一致。
@@ -292,7 +318,13 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     candidate.normalize();
     source.name_rules = candidate.name_rules.clone();
     source.channel_overrides = candidate.channel_overrides.clone();
+    source.group_include = candidate.group_include.clone();
+    // 全局改名规则只认服务端配置；客户端字段被忽略。
+    source.global_name_rules = config.playlist.name_rules.clone();
     if let Err(error) = crate::naming::validate_source(&candidate) {
+        return Err(ApiError::bad_request(format!("{error:#}")));
+    }
+    if let Err(error) = crate::config::validate_group_include(&candidate) {
         return Err(ApiError::bad_request(format!("{error:#}")));
     }
 
@@ -343,6 +375,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     } else {
         0
     };
+    let whitelist_groups: Vec<String> = source.group_include.keys().cloned().collect();
     let (entries, result) = compute_preview(
         text.clone(),
         source,
@@ -382,6 +415,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "name": item.name,
                 "final_name": item.final_name,
                 "rule": item.rule,
+                "rule_scope": item.rule_scope,
                 "group": item.group,
                 "tvg_id": item.tvg_id,
                 "from_override": item.from_override,
@@ -405,6 +439,8 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "global_excluded": group.global_excluded,
                 "not_in_include": group.not_in_include,
                 "source_excluded": group.source_excluded,
+                "group_not_in_include": group.group_not_in_include,
+                "after_group_include": group.after_group_include,
                 "filtered": group.filtered,
                 "ambiguous": group.ambiguous,
             })
@@ -412,6 +448,32 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         .collect();
     let rule_stats: Vec<Value> = result
         .rule_stats
+        .iter()
+        .map(|stat| {
+            let samples: Vec<Value> = stat
+                .samples
+                .iter()
+                .map(|sample| {
+                    json!({
+                        "raw_name": sample.raw_name,
+                        "final_name": sample.final_name,
+                        "group": sample.group,
+                        "from_override": sample.from_override,
+                    })
+                })
+                .collect();
+            json!({
+                "index": stat.index,
+                "hits": stat.hits,
+                "changed": stat.changed,
+                "empty": stat.empty,
+                "samples": samples,
+            })
+        })
+        .collect();
+
+    let global_rule_stats: Vec<Value> = result
+        .global_rule_stats
         .iter()
         .map(|stat| {
             let samples: Vec<Value> = stat
@@ -468,6 +530,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "state": row.state,
                 "action": row.action,
                 "rule": row.rule,
+                "rule_scope": row.rule_scope,
                 "name_from_channel": row.name_from_channel,
                 "empty_name": row.empty_name,
                 "fixed": fixed,
@@ -476,7 +539,23 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         })
         .collect();
 
+    let present_groups: HashSet<&str> = result
+        .groups
+        .iter()
+        .map(|group| group.original.as_str())
+        .collect();
+    let missing_whitelist_groups: Vec<&str> = whitelist_groups
+        .iter()
+        .map(String::as_str)
+        .filter(|group| !present_groups.contains(group))
+        .collect();
+
     let mut warnings = Vec::new();
+    if !missing_whitelist_groups.is_empty() {
+        let mut names = missing_whitelist_groups;
+        names.sort_unstable();
+        warnings.push(format!("组内白名单分组在上游不存在：{}", names.join("、")));
+    }
     if result.orphan > 0 {
         warnings.push(format!(
             "有 {} 条频道设置未匹配当前源，上游可能已改名或删除",
@@ -552,23 +631,32 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         "snapshot": snapshot_meta,
         "groups": groups,
         "rule_stats": rule_stats,
+        "global_rule_stats": global_rule_stats,
         "counts": {
             "total": result.trace.total,
             "after_group": result.trace.after_group,
             "after_global_exclude": result.trace.after_global_exclude,
             "after_include": result.trace.after_include,
             "after_exclude": result.trace.after_exclude,
+            "after_group_include": result.trace.after_group_include,
             "members": result.members,
             "visible": result.visible,
             "output_excluded": result.output_excluded,
             "kept_rescued": result.channel_kept,
             "name_changed": result.name_changed,
             "rule_name_changed": result.rule_name_changed,
+            "global_rule_name_changed": result.global_rule_name_changed,
             "channel_name_changed": result.channel_name_changed,
             "empty_name": result.empty_name,
             "ambiguous": result.ambiguous,
             "orphan": result.orphan,
             "rule_hits": result.rule_hits,
+            "global_rule_hits": result.global_rule_hits,
+            "group_not_in_include": result
+                .groups
+                .iter()
+                .map(|group| group.group_not_in_include)
+                .sum::<usize>(),
         },
         "warnings": warnings,
         "channel_total": result.channel_total,
@@ -582,6 +670,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             "after_global_exclude": result.trace.after_global_exclude,
             "after_include": result.trace.after_include,
             "after_exclude": result.trace.after_exclude,
+            "after_group_include": result.trace.after_group_include,
             "dropped_groups": result.dropped_groups,
             "out_groups": out_groups,
         },

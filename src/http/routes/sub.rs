@@ -195,8 +195,13 @@ async fn aggregate_sources(
                 }
             }
         };
-        let (piece, channels) =
-            playlist::aggregate_seen(source, &config.playlist.global_exclude, &body, &mut seen);
+        let (piece, channels) = playlist::aggregate_seen(
+            source,
+            &config.playlist.name_rules,
+            &config.playlist.global_exclude,
+            &body,
+            &mut seen,
+        );
         extra.push_str(&piece);
         state.sources.set_channels(&source.id, channels);
     }

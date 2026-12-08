@@ -11,6 +11,9 @@ use anyhow::bail;
 pub use model::Config;
 pub use store::ConfigStore;
 
+/// 每天时间点的上限。
+pub(crate) const MAX_DAILY_TIMES: usize = 24;
+
 /// 全量保存时，调用方持有的版本已过期。
 #[derive(Debug, thiserror::Error)]
 #[error("配置已被更新，当前版本 {0}")]
@@ -314,12 +317,18 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
     {
         bail!("playlist.sync_interval_secs 必须在 300–2592000 之间");
     }
+    crate::naming::validate_rules(&playlist.name_rules, "全局名称规则")?;
     if playlist.sync_schedule == "daily" {
-        if !valid_daily_at(&playlist.sync_daily_at) {
-            bail!("playlist.sync_daily_at 必须是 HH:MM");
+        if playlist.sync_daily_times.is_empty() {
+            bail!("playlist.sync_daily_times 至少需要一个 HH:MM");
         }
-    } else if !playlist.sync_daily_at.is_empty() && !valid_daily_at(&playlist.sync_daily_at) {
-        bail!("playlist.sync_daily_at 必须是 HH:MM");
+        if !valid_daily_times(&playlist.sync_daily_times) {
+            bail!("playlist.sync_daily_times 必须是 HH:MM，且最多 24 个");
+        }
+    } else if !playlist.sync_daily_times.is_empty()
+        && !valid_daily_times(&playlist.sync_daily_times)
+    {
+        bail!("playlist.sync_daily_times 必须是 HH:MM，且最多 24 个");
     }
     if playlist.sync_fetch_timeout_secs == 0 || playlist.sync_fetch_timeout_secs > 600 {
         bail!("playlist.sync_fetch_timeout_secs 必须在 1–600 之间");
@@ -354,16 +363,15 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
             _ => playlist.sync_schedule == "daily",
         };
         if daily {
-            let at = if source.sync_daily_at.trim().is_empty() {
-                playlist.sync_daily_at.trim()
-            } else {
-                source.sync_daily_at.trim()
-            };
-            if !valid_daily_at(at) {
+            let times = effective_daily_times(playlist, source);
+            if times.is_empty() {
                 bail!(
                     "订阅源 {} 为每天定时，但源级与全局的每天时间都为空",
                     source.id
                 );
+            }
+            if !valid_daily_times(times) {
+                bail!("订阅源 {} 的每天时间必须是 HH:MM，且最多 24 个", source.id);
             }
         }
         if source.sync_interval_secs != 0 && !(300..=2_592_000).contains(&source.sync_interval_secs)
@@ -373,8 +381,11 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
                 source.id
             );
         }
-        if !source.sync_daily_at.is_empty() && !valid_daily_at(&source.sync_daily_at) {
-            bail!("订阅源 {} 的 sync_daily_at 必须是 HH:MM", source.id);
+        if !source.sync_daily_times.is_empty() && !valid_daily_times(&source.sync_daily_times) {
+            bail!(
+                "订阅源 {} 的 sync_daily_times 必须是 HH:MM，且最多 24 个",
+                source.id
+            );
         }
         match source.playback_mode.as_str() {
             "auto" | "proxy" | "remux" | "dash" | "redirect" | "rewrite" => {}
@@ -402,7 +413,48 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
                 bail!("订阅源 {} 的 merge_new 不能有空键或空值", source.id);
             }
         }
+        validate_group_include(source)?;
         crate::naming::validate_source(source)?;
+    }
+    Ok(())
+}
+
+/// 逐组白名单的上限与模式检查。
+pub(crate) fn validate_group_include(
+    source: &crate::config::model::PlaylistSource,
+) -> anyhow::Result<()> {
+    let total: usize = source.group_include.values().map(Vec::len).sum();
+    if total > crate::naming::MAX_CHANNEL_OVERRIDES {
+        bail!(
+            "订阅源 {} 的组内白名单超过 {} 条",
+            source.id,
+            crate::naming::MAX_CHANNEL_OVERRIDES
+        );
+    }
+    for (group, patterns) in &source.group_include {
+        if group.trim().is_empty() || group.chars().any(char::is_control) {
+            bail!("订阅源 {} 的组内白名单不能有空分组名或控制字符", source.id);
+        }
+        if group.len() > crate::naming::MAX_PATTERN_BYTES {
+            bail!("订阅源 {} 的组内白名单分组名过长", source.id);
+        }
+        for pattern in patterns {
+            if pattern.trim().is_empty() || pattern.chars().any(char::is_control) {
+                bail!(
+                    "订阅源 {} 的分组 {} 的组内白名单不能有空模式或控制字符",
+                    source.id,
+                    group
+                );
+            }
+            if pattern.len() > crate::naming::MAX_PATTERN_BYTES {
+                bail!(
+                    "订阅源 {} 的分组 {} 的组内白名单模式超过 {} 字节",
+                    source.id,
+                    group,
+                    crate::naming::MAX_PATTERN_BYTES
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -419,6 +471,25 @@ pub(crate) fn valid_daily_at(value: &str) -> bool {
         return false;
     };
     hour < 24 && minute < 60
+}
+
+/// 非空、上限内、全部是 `HH:MM`。
+pub(crate) fn valid_daily_times(times: &[String]) -> bool {
+    !times.is_empty()
+        && times.len() <= MAX_DAILY_TIMES
+        && times.iter().all(|value| valid_daily_at(value))
+}
+
+/// 源级非空用源级，否则用全局。
+pub(crate) fn effective_daily_times<'a>(
+    playlist: &'a crate::config::model::PlaylistCfg,
+    source: &'a crate::config::model::PlaylistSource,
+) -> &'a [String] {
+    if source.sync_daily_times.is_empty() {
+        &playlist.sync_daily_times
+    } else {
+        &source.sync_daily_times
+    }
 }
 
 #[cfg(test)]
@@ -526,7 +597,7 @@ mod tests {
     fn daily_source_without_time_is_rejected() {
         let mut config = config_with_source(source("sync"));
         config.playlist.sync_schedule = "interval".into();
-        config.playlist.sync_daily_at.clear();
+        config.playlist.sync_daily_times.clear();
         config.playlist.sources[0].schedule = "daily".into();
         let error = validate(&config).expect_err("源级与全局都没有时间时应拒绝");
         assert!(error.to_string().contains("每天时间"), "{error}");
@@ -536,7 +607,7 @@ mod tests {
     fn daily_source_inherits_global_time() {
         let mut config = config_with_source(source("sync"));
         config.playlist.sync_schedule = "daily".into();
-        config.playlist.sync_daily_at = "04:15".into();
+        config.playlist.sync_daily_times = vec!["04:15".into()];
         config.playlist.sources[0].schedule = "daily".into();
         validate(&config).expect("源级留空应继承全局时间");
     }
@@ -557,7 +628,7 @@ mod tests {
         assert!(validate(&config_with_source(source)).is_err());
 
         let mut config = Config::default();
-        config.playlist.sync_daily_at = "3:30".into();
+        config.playlist.sync_daily_times = vec!["3:30".into()];
         assert!(validate(&config).is_err());
 
         let mut config = Config::default();
@@ -611,7 +682,7 @@ mod tests {
     fn interval_schedule_allows_empty_daily_time() {
         let mut config = Config::default();
         config.playlist.sync_schedule = "interval".into();
-        config.playlist.sync_daily_at.clear();
+        config.playlist.sync_daily_times.clear();
         validate(&config).expect("间隔调度不要求每天时间");
     }
 
@@ -619,8 +690,57 @@ mod tests {
     fn daily_schedule_requires_daily_time() {
         let mut config = Config::default();
         config.playlist.sync_schedule = "daily".into();
-        config.playlist.sync_daily_at.clear();
+        config.playlist.sync_daily_times.clear();
         assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn daily_schedule_accepts_multiple_times() {
+        let mut config = Config::default();
+        config.playlist.sync_schedule = "daily".into();
+        config.playlist.sync_daily_times = vec!["15:00".into(), "03:30".into()];
+        validate(&config).expect("多个时间点合法");
+        config.playlist.sync_daily_times = vec!["25:00".into()];
+        assert!(validate(&config).is_err());
+        config.playlist.sync_daily_times = (0..25)
+            .map(|index| format!("{:02}:00", index % 24))
+            .collect();
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn global_name_rules_are_validated() {
+        let mut config = Config::default();
+        config.playlist.name_rules = vec![crate::config::model::NameRule {
+            kind: "regex".into(),
+            pattern: "(".into(),
+            replacement: String::new(),
+        }];
+        let error = validate(&config).expect_err("非法全局规则应拒绝");
+        assert!(error.to_string().contains("全局名称规则"), "{error}");
+    }
+
+    #[test]
+    fn legacy_sync_daily_at_is_ignored() {
+        let mut config: Config = serde_json::from_str(
+            r#"{"playlist":{"sync_daily_at":"04:00","sources":[{"id":"s","sync_daily_at":"05:00"}]}}"#,
+        )
+        .expect("旧配置可读");
+        config.normalize();
+        assert_eq!(config.playlist.sync_daily_times, vec!["03:30"]);
+        assert!(!config.playlist.extra.contains_key("sync_daily_at"));
+        assert!(config.playlist.sources[0].sync_daily_times.is_empty());
+        assert!(!config.playlist.sources[0]
+            .extra
+            .contains_key("sync_daily_at"));
+    }
+
+    #[test]
+    fn group_include_rejects_empty_pattern() {
+        let mut source = source("sync");
+        source.group_include.insert("组".into(), vec!["  ".into()]);
+        let error = validate(&config_with_source(source)).expect_err("空模式应拒绝");
+        assert!(error.to_string().contains("组内白名单"), "{error}");
     }
 
     #[test]

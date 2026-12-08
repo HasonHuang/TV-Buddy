@@ -162,7 +162,9 @@ pub fn preview_source(source: &PlaylistSource) -> PreviewSource {
         unlisted_groups: source.unlisted_groups.clone(),
         include: source.include.clone(),
         exclude: source.exclude.clone(),
+        group_include: source.group_include.clone(),
         name_rules: source.name_rules.clone(),
+        global_name_rules: Vec::new(),
         channel_overrides: source.channel_overrides.clone(),
     }
 }
@@ -217,7 +219,7 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
         &preview_source(source),
         &config.playlist.global_exclude,
     );
-    let resolver = crate::naming::Resolver::new(source);
+    let resolver = crate::naming::Resolver::new(source, &config.playlist.name_rules);
     let rule_active = !resolver.is_empty();
 
     // 其他来源（含手工）已占用的地址。隐藏频道不占用地址，
@@ -1438,7 +1440,8 @@ async fn run_due(state: &Arc<AppState>, failures: &mut HashMap<String, u32>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Schedule {
     Interval(u64),
-    Daily(String),
+    /// 当天分钟数，升序去重。
+    Daily(Vec<u32>),
 }
 
 /// 取源的生效调度。`inherit` 用全局默认。
@@ -1448,12 +1451,13 @@ pub fn schedule_of(playlist: &PlaylistCfg, source: &PlaylistSource) -> Schedule 
         _ => playlist.sync_schedule.trim(),
     };
     if kind == "daily" {
-        let at = if source.sync_daily_at.trim().is_empty() {
-            playlist.sync_daily_at.trim()
-        } else {
-            source.sync_daily_at.trim()
-        };
-        return Schedule::Daily(at.to_string());
+        let mut times: Vec<u32> = crate::config::effective_daily_times(playlist, source)
+            .iter()
+            .filter_map(|value| parse_hhmm(value).map(|(hour, minute)| hour * 60 + minute))
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        return Schedule::Daily(times);
     }
     let secs = if source.sync_interval_secs > 0 {
         source.sync_interval_secs
@@ -1476,26 +1480,29 @@ pub fn next_run_at(
     }
     match schedule_of(playlist, source) {
         Schedule::Interval(secs) => last_try.saturating_add(secs),
-        Schedule::Daily(at) => next_daily_after(last_try, offset_hours, &at),
+        Schedule::Daily(times) => next_daily_after(last_try, offset_hours, &times),
     }
 }
 
-/// `HH:MM` 的下一次本地时间，返回 Unix 秒。
+/// 每天多个时间点的下一次本地时间，返回 Unix 秒。
 ///
-/// `last` 之后的第一个该时刻。本地时间用 `server.timezone_offset_hours`，
-/// 不引入时区数据库。
-pub fn next_daily_after(last: u64, offset_hours: i32, at: &str) -> u64 {
-    let Some((hour, minute)) = parse_hhmm(at) else {
+/// 取严格晚于 `last` 的最近时刻；全部已过则取明天最早。
+pub fn next_daily_after(last: u64, offset_hours: i32, times: &[u32]) -> u64 {
+    if times.is_empty() {
         return last.saturating_add(86_400);
-    };
+    }
     let offset = i64::from(offset_hours) * 3600;
     let local = last as i64 + offset;
     let day = local.div_euclid(86_400);
-    let mut target = day * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60;
-    if target <= local {
-        target += 86_400;
+    let mut best: Option<i64> = None;
+    for minute in times {
+        let mut target = day * 86_400 + i64::from(*minute) * 60;
+        if target <= local {
+            target += 86_400;
+        }
+        best = Some(best.map_or(target, |current| current.min(target)));
     }
-    let unix = target - offset;
+    let unix = best.unwrap_or(local) - offset;
     unix.max(0) as u64
 }
 
@@ -2516,6 +2523,23 @@ mod tests {
     }
 
     #[test]
+    fn plan_applies_global_name_rule_when_source_misses() {
+        let mut config = config_with_source();
+        config
+            .playlist
+            .name_rules
+            .push(crate::config::model::NameRule {
+                kind: "literal".into(),
+                pattern: "c1".into(),
+                replacement: "全局新名".into(),
+            });
+        let source = source();
+        let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        assert_eq!(plan.channels[0].name, "全局新名");
+    }
+
+    #[test]
     fn plan_copies_existing_group_quality() {
         let mut config = config_with_source();
         let source = source();
@@ -3221,13 +3245,13 @@ mod tests {
         daily.schedule = "daily".into();
         assert_eq!(
             schedule_of(&playlist, &daily),
-            Schedule::Daily("03:30".into())
+            Schedule::Daily(vec![3 * 60 + 30])
         );
 
-        daily.sync_daily_at = "06:15".into();
+        daily.sync_daily_times = vec!["06:15".into()];
         assert_eq!(
             schedule_of(&playlist, &daily),
-            Schedule::Daily("06:15".into())
+            Schedule::Daily(vec![6 * 60 + 15])
         );
     }
 
@@ -3235,9 +3259,20 @@ mod tests {
     fn daily_next_time_uses_offset() {
         // 2026-01-01 00:00:00 UTC，东八区是 08:00。
         let now = 1_767_225_600;
-        let next = next_daily_after(now, 8, "09:00");
+        let next = next_daily_after(now, 8, &[9 * 60]);
         assert_eq!(next, now + 3600);
-        let next = next_daily_after(now, 8, "07:00");
+        let next = next_daily_after(now, 8, &[7 * 60]);
+        assert_eq!(next, now + 23 * 3600);
+    }
+
+    #[test]
+    fn daily_next_time_uses_earliest_upcoming_of_many() {
+        // 本地 08:00。03:30 已过，09:00 最近，15:00 更晚。
+        let now = 1_767_225_600;
+        let next = next_daily_after(now, 8, &[15 * 60, 9 * 60, 3 * 60 + 30]);
+        assert_eq!(next, now + 3600);
+        // 全部已过，取明天最早。
+        let next = next_daily_after(now, 8, &[7 * 60, 8 * 60]);
         assert_eq!(next, now + 23 * 3600);
     }
 

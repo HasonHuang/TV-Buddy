@@ -5,12 +5,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import type { Source } from '../playlist';
 import { syncModeOptions } from '../modes';
+import { DailyTimesInput } from '../daily-times';
 import { NameRuleEditor } from '../name-rules';
 import {
   Badge,
   Card,
   Confirm,
-  DateInput,
   Empty,
   Field,
   Modal,
@@ -130,6 +130,7 @@ export function SourceWorkspace({
   initialTab,
   existingGroups,
   backfillCount,
+  globalDailyTimes,
   onTabChange,
   onClose,
   onSave,
@@ -142,6 +143,7 @@ export function SourceWorkspace({
   initialTab: WorkspaceTab;
   existingGroups: ExistingGroupOption[];
   backfillCount: number;
+  globalDailyTimes: string[];
   onTabChange: (tab: WorkspaceTab) => void;
   onClose: () => void;
   onSave: (
@@ -315,6 +317,30 @@ export function SourceWorkspace({
     if (!draft.url.trim()) return '地址不能为空';
     const badRule = draft.name_rules.findIndex((rule) => !rule.pattern.trim());
     if (badRule >= 0) return `第 ${badRule + 1} 条名称规则的匹配模式不能为空`;
+    const groupPatterns = Object.entries(draft.group_include ?? {});
+    const totalPatterns = groupPatterns.reduce((sum, [, patterns]) => sum + patterns.length, 0);
+    if (totalPatterns > 5000) return '组内白名单超过 5000 条规则';
+    for (const [group, patterns] of groupPatterns) {
+      if (!group.trim()) return '组内白名单不能有空分组名';
+      for (const pattern of patterns) {
+        if (!pattern.trim()) return `分组「${group}」的组内白名单有空规则`;
+        if (new TextEncoder().encode(pattern).length > 512) {
+          return `分组「${group}」的组内白名单规则超过 512 字节`;
+        }
+      }
+    }
+    const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const ownTimes = draft.sync_daily_times ?? [];
+    if (ownTimes.length > 24) return '每天时间最多 24 个';
+    const badTime = ownTimes.find((value) => !clock.test(value));
+    if (badTime !== undefined) return `每天时间格式必须是 HH:MM：${badTime}`;
+    const effectiveTimes = ownTimes.length > 0 ? ownTimes : globalDailyTimes;
+    if (draft.schedule === 'daily') {
+      if (effectiveTimes.length === 0) return '每天定时至少需要一个时间点';
+      if (effectiveTimes.length > 24) return '每天时间最多 24 个';
+      const badInherited = effectiveTimes.find((value) => !clock.test(value));
+      if (badInherited !== undefined) return `全局每天时间格式必须是 HH:MM：${badInherited}`;
+    }
     if (draft.mode === 'sync') {
       const badExisting = Object.entries(draft.merge_into).some(
         ([from, to]) => !from.trim() || !to.trim(),
@@ -415,7 +441,9 @@ export function SourceWorkspace({
         { label: '输出可见', value: counts?.visible, tone: 'ok' },
         { label: '输出排除', value: counts?.output_excluded, tone: 'warn' },
         { label: '保留救回', value: counts?.kept_rescued, tone: 'accent' },
-        { label: '规则改名', value: counts?.rule_name_changed, tone: 'violet' },
+        { label: '组内未保留', value: counts?.group_not_in_include, tone: 'warn' },
+        { label: '源规则改名', value: counts?.rule_name_changed, tone: 'violet' },
+        { label: '全局改名', value: counts?.global_rule_name_changed, tone: 'violet' },
         { label: '频道改名', value: counts?.channel_name_changed, tone: 'violet' },
         {
           label: '警告',
@@ -556,7 +584,7 @@ export function SourceWorkspace({
               onChange={(rules) => patch({ name_rules: rules })}
             />
             <p className="hint">
-              频道级改名在「分组与频道」页；它优先于这里的规则。
+              源级规则未命中时才应用全局规则；频道级改名优先。频道级改名在「分组与频道」页。
               {suggestions
                 ? `建议来自已加载 ${snapshot?.nameRows.length.toLocaleString() ?? 0} 条频道。`
                 : '读取频道后显示建议与命中数。'}
@@ -571,6 +599,7 @@ export function SourceWorkspace({
             snapshot={snapshot}
             saving={saving}
             backfillCount={backfillCount}
+            globalDailyTimes={globalDailyTimes}
             onBackfill={() =>
               onBackfill(draft.id, backfillCount, baseline.playback_mode)
             }
@@ -714,6 +743,7 @@ function SyncSection({
   snapshot,
   saving,
   backfillCount,
+  globalDailyTimes,
   onBackfill,
   onSaveSync,
 }: {
@@ -722,6 +752,7 @@ function SyncSection({
   snapshot: import('./model').StoredSnapshot | null;
   saving: boolean;
   backfillCount: number;
+  globalDailyTimes: string[];
   onBackfill: () => void;
   onSaveSync: () => void;
 }) {
@@ -754,12 +785,20 @@ function SyncSection({
           </Field>
         ) : null}
         {draft.schedule === 'daily' ? (
-          <Field label="每天时间" hint="留空表示使用全局值">
-            <DateInput
-              type="time"
-              ariaLabel="每天时间"
-              value={draft.sync_daily_at}
-              onChange={(next) => patch({ sync_daily_at: next })}
+          <Field
+            className="span-all"
+            label="每天时间"
+            hint={
+              draft.sync_daily_times.length === 0
+                ? `留空继承全局：${globalDailyTimes.length > 0 ? globalDailyTimes.join('、') : '未设置'}`
+                : '可添加多个时间点。'
+            }
+          >
+            <DailyTimesInput
+              value={draft.sync_daily_times}
+              onChange={(next) => patch({ sync_daily_times: next })}
+              ariaLabel="源每天时间"
+              emptyHint="留空继承全局时间。"
             />
           </Field>
         ) : null}
@@ -868,7 +907,7 @@ function AdvancedSection({
     patch({ proxy: { ...proxy, ...value } });
   };
   return (
-    <Card title="高级" note="抓取请求头、代理与源级过滤。">
+    <Card title="高级" note="抓取请求头与代理。源级过滤在「分组与频道」。">
       <MultilineField
         label="抓取请求头"
         hint="每行一条「名称: 值」。读取播放列表时带上。"
@@ -908,22 +947,8 @@ function AdvancedSection({
       </div>
 
       <h3>源级过滤</h3>
-      <div className="form-grid two">
-        <MultilineField
-          label="只保留"
-          hint="只保留匹配的频道。每行一条；支持 * 和 ?。可写 group:、id: 或 url: 前缀。"
-          value={draft.include.join('\n')}
-          onChange={(text) => patch({ include: lines(text) })}
-        />
-        <MultilineField
-          label="排除"
-          hint="匹配的频道不进入同步计划，也不参与质量检测。每行一条；支持 * 和 ?。"
-          value={draft.exclude.join('\n')}
-          onChange={(text) => patch({ exclude: lines(text) })}
-        />
-      </div>
       <p className="hint">
-        源级过滤先于频道动作。频道级「保留」可救回被只保留/排除过滤的频道，但不能越过全局排除或分组丢弃。
+        源级「只保留 / 排除」已移到「分组与频道」页的「源级过滤」卡片；频道级「保留」仍可救回源级与组内过滤。
       </p>
     </Card>
   );
@@ -964,7 +989,9 @@ function PreviewSection({
           <span>输出可见 <strong>{valueOf(counts.visible)}</strong></span>
           <span>输出排除 <strong>{valueOf(counts.output_excluded)}</strong></span>
           <span>保留救回 <strong>{valueOf(counts.kept_rescued)}</strong></span>
-          <span>规则改名 <strong>{valueOf(counts.rule_name_changed)}</strong></span>
+          <span>组内未保留 <strong>{valueOf(counts.group_not_in_include)}</strong></span>
+          <span>源规则改名 <strong>{valueOf(counts.rule_name_changed)}</strong></span>
+          <span>全局改名 <strong>{valueOf(counts.global_rule_name_changed)}</strong></span>
           <span>频道改名 <strong>{valueOf(counts.channel_name_changed)}</strong></span>
           <span>空名称 <strong>{valueOf(counts.empty_name)}</strong></span>
           <span>歧义 <strong>{valueOf(counts.ambiguous)}</strong></span>
@@ -1034,7 +1061,9 @@ function PreviewSection({
                         ? '频道改名'
                         : item.rule === null
                           ? '—'
-                          : `规则 ${item.rule + 1}`}
+                          : item.rule_scope === 'global'
+                            ? `全局规则 ${item.rule + 1}`
+                            : `源规则 ${item.rule + 1}`}
                     </td>
                     <td dir="auto">{item.group}</td>
                   </tr>
@@ -1072,7 +1101,7 @@ function PreviewSection({
         )}
       </Card>
 
-      <Card title="规则命中" note="只统计可见行；频道级改名优先。">
+      <Card title="源级规则命中" note="源级规则优先；只统计可见行；频道级改名优先。">
         {snapshot.ruleStats.length === 0 ? (
           <p className="muted">没有名称规则。</p>
         ) : (
@@ -1080,6 +1109,28 @@ function PreviewSection({
             {snapshot.ruleStats.map((stat) => (
               <div className="preview-rule" key={stat.index}>
                 <span>规则 {stat.index + 1}</span>
+                <Badge tone="info">命中 {stat.hits}</Badge>
+                <Badge tone="ok">改名 {stat.changed}</Badge>
+                {stat.empty > 0 ? <Badge tone="warn">空结果 {stat.empty}</Badge> : null}
+                {stat.samples.map((sample, index) => (
+                  <span className="muted" key={`${sample.raw_name}-${index}`} dir="auto">
+                    {sample.raw_name} → {sample.final_name}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <Card title="全局规则命中" note="源级未命中时应用；只统计可见行。">
+        {snapshot.globalRuleStats.length === 0 ? (
+          <p className="muted">没有全局名称规则。</p>
+        ) : (
+          <div className="preview-rule-list">
+            {snapshot.globalRuleStats.map((stat) => (
+              <div className="preview-rule" key={`global-${stat.index}`}>
+                <span>全局规则 {stat.index + 1}</span>
                 <Badge tone="info">命中 {stat.hits}</Badge>
                 <Badge tone="ok">改名 {stat.changed}</Badge>
                 {stat.empty > 0 ? <Badge tone="warn">空结果 {stat.empty}</Badge> : null}

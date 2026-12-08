@@ -4861,6 +4861,189 @@ async fn subs_preview_supports_wildcards() {
     assert_eq!(body["trace"]["after_exclude"], 1, "{body}");
 }
 
+#[tokio::test]
+async fn subs_preview_group_include_narrows_with_source_filter() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let request = serde_json::json!({
+        "source": {
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "unlisted_groups": "keep",
+            "group_include": {"远端组": ["id:keep"]}
+        },
+        "want_channels": true
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["kept"], 1, "{body}");
+    assert_eq!(body["trace"]["after_exclude"], 3, "{body}");
+    assert_eq!(body["trace"]["after_group_include"], 1, "{body}");
+    assert_eq!(body["counts"]["group_not_in_include"], 2, "{body}");
+    let rows = body["channels"].as_array().expect("频道行");
+    let skip = rows
+        .iter()
+        .find(|row| row["raw_name"] == "跳过频道")
+        .expect("跳过行");
+    assert_eq!(skip["base_state"], "group_not_in_include");
+}
+
+#[tokio::test]
+async fn subs_preview_applies_global_name_rules_and_reports_scope() {
+    let extra = r#"{"playlist":{"name_rules":[{"kind":"literal","pattern":"远端频道","replacement":"远端改名"}]}}"#;
+    let fixture = fixture_with_extra(extra).await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let request = serde_json::json!({
+        "source": {
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "unlisted_groups": "keep"
+        },
+        "want_channels": true
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["counts"]["global_rule_name_changed"], 1, "{body}");
+    assert_eq!(body["counts"]["rule_name_changed"], 0, "{body}");
+    let rows = body["channels"].as_array().expect("频道行");
+    let row = rows
+        .iter()
+        .find(|row| row["raw_name"] == "远端频道")
+        .expect("远端行");
+    assert_eq!(row["final_name"], "远端改名");
+    assert_eq!(row["rule_scope"], "global");
+}
+
+#[tokio::test]
+async fn source_save_roundtrips_group_include_and_daily_times() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let request = serde_json::json!({
+        "name": "新源",
+        "url": format!("{}/extra.m3u8", fixture.upstream),
+        "enabled": false,
+        "mode": "sync",
+        "schedule": "daily",
+        "sync_daily_times": ["15:00", "03:30"],
+        "group_include": {"远端组": ["id:keep"]},
+        "unlisted_groups": "keep"
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/playlist/sources", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("保存源");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(
+        body["source"]["sync_daily_times"],
+        serde_json::json!(["03:30", "15:00"])
+    );
+    assert_eq!(
+        body["source"]["group_include"],
+        serde_json::json!({"远端组": ["id:keep"]})
+    );
+}
+
+#[tokio::test]
+async fn global_settings_save_name_rules_and_daily_times() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let playlist: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("读取播放列表")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    let mut next = playlist;
+    next["sync_schedule"] = serde_json::json!("daily");
+    next["sync_daily_times"] = serde_json::json!(["15:00", "03:30"]);
+    next["name_rules"] = serde_json::json!([{
+        "kind": "literal",
+        "pattern": "远端频道",
+        "replacement": "远端改名"
+    }]);
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/playlist/settings", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(next.to_string())
+        .send()
+        .await
+        .expect("保存全局设置");
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("再读")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    assert_eq!(
+        saved["sync_daily_times"],
+        serde_json::json!(["03:30", "15:00"])
+    );
+    assert_eq!(saved["name_rules"][0]["pattern"], "远端频道");
+    let status: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/subs/status", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("状态")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    assert_eq!(
+        status["sync"]["daily_times"],
+        serde_json::json!(["03:30", "15:00"])
+    );
+}
+
 /// 计数型伪上游。每次请求 `/source.m3u8` 增加一次。
 async fn serve_counted_playlist(body: String) -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));

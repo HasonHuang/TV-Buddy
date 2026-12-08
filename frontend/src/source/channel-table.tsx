@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChannelOverride, PreviewChannel } from '../api';
 import { Icon } from '../icons';
-import { Badge, Select } from '../ui';
+import { Badge, Confirm, Select } from '../ui';
 import {
   bulkAction,
   bulkClearRename,
@@ -36,6 +36,7 @@ const STATE_OPTIONS: { value: StateFilter; label: string; desc?: string }[] = [
   { value: 'excluded', label: '已排除' },
   { value: 'kept', label: '保留救回' },
   { value: 'filtered', label: '被过滤' },
+  { value: 'group_filtered', label: '组内未保留' },
 ];
 
 export function ChannelTable({
@@ -45,8 +46,10 @@ export function ChannelTable({
   overrides,
   displayGroups,
   scopeKey,
+  groupKey,
   disabled,
   onChange,
+  onWhitelist,
   onNotice,
 }: {
   rows: PreviewChannel[];
@@ -57,8 +60,11 @@ export function ChannelTable({
   displayGroups: Map<string, string | null>;
   /** 切换分组时清空选择。 */
   scopeKey: string;
+  /** 当前原分组；null 表示「全部频道」。 */
+  groupKey: string | null;
   disabled?: boolean;
   onChange: (next: Record<string, ChannelOverride>) => void;
+  onWhitelist: (patterns: string[], keepKeys: string[]) => void;
   onNotice: (message: string) => void;
 }) {
   const [keyword, setKeyword] = useState('');
@@ -69,6 +75,15 @@ export function ChannelTable({
   const [editingKey, setEditingKey] = useState('');
   const [editingName, setEditingName] = useState('');
   const [live, setLive] = useState('');
+  const [whitelistConfirm, setWhitelistConfirm] = useState<{
+    patterns: string[];
+    keepKeys: string[];
+    selectedCount: number;
+    softCount: number;
+    unselectedKeep: number;
+    excludedSelected: number;
+  } | null>(null);
+  const [keepSoft, setKeepSoft] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const skipBlurRef = useRef(false);
@@ -190,6 +205,73 @@ export function ChannelTable({
     announce(`已清除 ${result.done} 条频道改名`);
   };
 
+  const buildWhitelist = () => {
+    if (!groupKey || selected.size === 0 || truncated) return;
+    if (displayGroups.get(groupKey) === null) return;
+    const selectedViews = views.filter(
+      (view) =>
+        selected.has(view.row.key) &&
+        view.row.base_state !== 'group_dropped' &&
+        view.row.base_state !== 'global_excluded',
+    );
+    if (selectedViews.length === 0) return;
+
+    const idCounts = new Map<string, number>();
+    const nameCounts = new Map<string, number>();
+    for (const view of views) {
+      const id = view.row.tvg_id.trim().toLowerCase();
+      const name = view.row.raw_name.trim().toLowerCase();
+      if (id) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+      if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    const tooLong = (value: string) => new TextEncoder().encode(value).length > 512;
+    const patterns = new Set<string>();
+    const softKeys: string[] = [];
+    let excludedSelected = 0;
+    for (const view of selectedViews) {
+      const { row } = view;
+      if (view.state === 'excluded') excludedSelected += 1;
+      if (row.base_state === 'not_in_include' || row.base_state === 'source_excluded') {
+        softKeys.push(row.key);
+      }
+      const id = row.tvg_id.trim();
+      const name = row.raw_name.trim();
+      if (
+        id &&
+        !/[*?]/.test(id) &&
+        idCounts.get(id.toLowerCase()) === 1 &&
+        !tooLong(`id:${id}`)
+      ) {
+        patterns.add(`id:${id}`);
+      } else if (
+        name &&
+        !/[*?]/.test(name) &&
+        nameCounts.get(name.toLowerCase()) === 1 &&
+        !tooLong(`name:${name}`)
+      ) {
+        patterns.add(`name:${name}`);
+      } else {
+        patterns.add(`key:${row.key}`);
+      }
+    }
+    const unselectedKeep = views.filter(
+      (view) =>
+        !selected.has(view.row.key) &&
+        view.action === 'keep' &&
+        view.row.base_state !== 'group_dropped' &&
+        view.row.base_state !== 'global_excluded',
+    ).length;
+    setWhitelistConfirm({
+      patterns: [...patterns],
+      keepKeys: softKeys,
+      selectedCount: selectedViews.length,
+      softCount: softKeys.length,
+      unselectedKeep,
+      excludedSelected,
+    });
+    setKeepSoft(softKeys.length > 0);
+  };
+
   const commitEditing = (key: string) => {
     const view = viewByKey.get(key);
     if (!view) {
@@ -215,6 +297,14 @@ export function ChannelTable({
     return view ? canExclude(view) : false;
   });
   const canBulkClear = [...selected].some((key) => viewByKey.get(key)?.renamed);
+  const canWhitelist = [...selected].some((key) => {
+    const view = viewByKey.get(key);
+    return (
+      view !== undefined &&
+      view.row.base_state !== 'group_dropped' &&
+      view.row.base_state !== 'global_excluded'
+    );
+  });
 
   return (
     <div className="channel-table">
@@ -228,6 +318,7 @@ export function ChannelTable({
           <Badge tone="info">输出可见 {counts.visible}</Badge>
           <Badge tone="warn">已排除 {counts.excluded}</Badge>
           <Badge tone="ok">保留救回 {counts.kept}</Badge>
+          <Badge tone="warn">组内未保留 {counts.groupFiltered}</Badge>
           <Badge tone="muted">被过滤 {counts.filtered}</Badge>
           <Badge tone="muted">频道改名 {counts.renamed}</Badge>
         </div>
@@ -477,6 +568,20 @@ export function ChannelTable({
             <button className="chip" disabled={disabled || !canBulkKeep} onClick={() => applyBulk('keep')}>
               保留所选
             </button>
+            {groupKey && displayGroups.get(groupKey) !== null ? (
+              <button
+                className="chip danger"
+                disabled={disabled || truncated || !canWhitelist}
+                title={
+                  truncated
+                    ? '当前分组未加载完整，不能用选择集建立白名单'
+                    : '只保留所选频道；其他频道以后也不再导入'
+                }
+                onClick={buildWhitelist}
+              >
+                组内只保留
+              </button>
+            ) : null}
             <button
               className="chip"
               disabled={disabled || !canBulkExclude}
@@ -501,12 +606,59 @@ export function ChannelTable({
         </div>
       ) : null}
 
+      {whitelistConfirm ? (
+        <Confirm
+          title="建立组内白名单？"
+          tone="danger"
+          confirmText="替换组内白名单"
+          text={`分组「${groupKey ?? ''}」保留所选 ${whitelistConfirm.selectedCount} 条。其余未选频道默认不导入（已有频道级「保留」的除外）；以后新增频道也不保留；将替换现有组白名单；源级过滤仍生效。`}
+          onCancel={() => setWhitelistConfirm(null)}
+          onConfirm={() => {
+            onWhitelist(
+              whitelistConfirm.patterns,
+              keepSoft ? whitelistConfirm.keepKeys : [],
+            );
+            setSelected(new Set());
+            setWhitelistConfirm(null);
+            announce(
+              `已设置组内白名单：${whitelistConfirm.patterns.length} 条规则${
+                keepSoft && whitelistConfirm.softCount > 0
+                  ? `，同时保留 ${whitelistConfirm.softCount} 条`
+                  : ''
+              }`,
+            );
+          }}
+        >
+          {whitelistConfirm.softCount > 0 ? (
+            <label className="check-line whitelist-check">
+              <input
+                type="checkbox"
+                checked={keepSoft}
+                onChange={(event) => setKeepSoft(event.target.checked)}
+              />
+              同时将 {whitelistConfirm.softCount} 条被源级过滤的所选频道设为保留
+              <span className="hint">不勾选时，它们仍不会导入。</span>
+            </label>
+          ) : null}
+          {whitelistConfirm.unselectedKeep > 0 ? (
+            <p className="msg warn">
+              组内已有 {whitelistConfirm.unselectedKeep} 条未选频道设为「保留」，它们仍会导入；需要移除时请在表中改回默认动作。
+            </p>
+          ) : null}
+          {whitelistConfirm.excludedSelected > 0 ? (
+            <p className="hint">
+              所选中有 {whitelistConfirm.excludedSelected} 条频道级「排除」，仍只隐藏输出，不会被白名单抵消。
+            </p>
+          ) : null}
+        </Confirm>
+      ) : null}
+
       <span className="sr-only" aria-live="polite">
         {live}
       </span>
 
       <p className="hint">
-        排除只影响播放列表与 EPG；被排除频道仍参与质量检测。保留可越过源级只保留/排除，
+        排除只影响播放列表与 EPG；被排除频道仍参与质量检测。保留可越过源级只保留/排除与组内白名单，
         不能越过全局排除与分组丢弃。「恢复默认动作」只清动作，频道改名单独清除。
       </p>
     </div>

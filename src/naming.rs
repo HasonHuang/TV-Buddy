@@ -223,12 +223,36 @@ fn extra_str<'a>(channel: &'a Channel, key: &str) -> &'a str {
         .trim()
 }
 
+/// 规则作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuleScope {
+    #[default]
+    Source,
+    Global,
+}
+
+impl RuleScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Global => "global",
+        }
+    }
+}
+
+/// 命中的规则。`index` 是原始数组下标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleRef {
+    pub scope: RuleScope,
+    pub index: usize,
+}
+
 /// 规则编译后的名称解析结果。
 #[derive(Debug, Clone)]
 pub struct ResolvedName {
     pub name: String,
-    /// 命中的规则下标，0 起。
-    pub rule: Option<usize>,
+    /// 命中的规则。
+    pub rule: Option<RuleRef>,
     /// 规则结果为空并回退原名。
     pub empty: bool,
 }
@@ -243,6 +267,7 @@ enum RuleKind {
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
+    index: usize,
     kind: RuleKind,
     regex: Regex,
     replacement: String,
@@ -251,17 +276,23 @@ struct CompiledRule {
 /// 编译后的规则集。非法规则按不命中处理；保存校验会拒绝非法规则。
 #[derive(Debug, Clone, Default)]
 pub struct CompiledRules {
+    scope: RuleScope,
     rules: Vec<CompiledRule>,
     pub warnings: Vec<String>,
 }
 
 impl CompiledRules {
     pub fn new(rules: &[NameRule]) -> Self {
+        Self::with_scope(rules, RuleScope::Source)
+    }
+
+    pub fn with_scope(rules: &[NameRule], scope: RuleScope) -> Self {
         let mut compiled = Vec::new();
         let mut warnings = Vec::new();
         for (index, rule) in rules.iter().enumerate() {
             match compile_rule(&rule.kind, &rule.pattern) {
                 Ok((kind, regex)) => compiled.push(CompiledRule {
+                    index,
                     kind,
                     regex,
                     replacement: rule.replacement.clone(),
@@ -270,6 +301,7 @@ impl CompiledRules {
             }
         }
         Self {
+            scope,
             rules: compiled,
             warnings,
         }
@@ -288,7 +320,7 @@ impl CompiledRules {
                 empty: false,
             };
         }
-        for (index, rule) in self.rules.iter().enumerate() {
+        for rule in &self.rules {
             let Some(captures) = rule.regex.captures(upstream) else {
                 continue;
             };
@@ -306,7 +338,10 @@ impl CompiledRules {
             let (name, empty) = sanitize_name(&raw, upstream);
             return ResolvedName {
                 name,
-                rule: Some(index),
+                rule: Some(RuleRef {
+                    scope: self.scope,
+                    index: rule.index,
+                }),
                 empty,
             };
         }
@@ -397,6 +432,17 @@ fn sanitize_name(value: &str, fallback: &str) -> (String, bool) {
         return (clean(fallback), true);
     }
     (name, false)
+}
+
+/// 校验一组名称规则。错误信息带调用方给的标签。
+pub fn validate_rules(rules: &[NameRule], label: &str) -> Result<()> {
+    if rules.len() > MAX_NAME_RULES {
+        bail!("{label}超过 {} 条", MAX_NAME_RULES);
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        validate_rule(rule).with_context(|| format!("{label}的第 {} 条", index + 1))?;
+    }
+    Ok(())
 }
 
 /// 校验一个源。错误信息带源 id 与规则序号。
@@ -620,7 +666,7 @@ fn tvg_compatible(item: &ChannelOverride, parts: &RefParts) -> bool {
 pub struct Resolution {
     pub key: String,
     pub name: String,
-    pub rule: Option<usize>,
+    pub rule: Option<RuleRef>,
     pub from_override: bool,
     pub empty: bool,
     pub action: Action,
@@ -632,29 +678,33 @@ pub struct Resolution {
 /// 一个源的解析器。
 pub struct Resolver<'a> {
     rules: CompiledRules,
+    global_rules: CompiledRules,
     overrides: OverrideIndex<'a>,
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(source: &'a PlaylistSource) -> Self {
+    pub fn new(source: &'a PlaylistSource, global_rules: &[NameRule]) -> Self {
         Self {
             rules: CompiledRules::new(&source.name_rules),
+            global_rules: CompiledRules::with_scope(global_rules, RuleScope::Global),
             overrides: OverrideIndex::new(&source.channel_overrides),
         }
     }
 
     pub fn from_parts(
         rules: &[NameRule],
+        global_rules: &[NameRule],
         overrides: &'a BTreeMap<String, ChannelOverride>,
     ) -> Self {
         Self {
             rules: CompiledRules::new(rules),
+            global_rules: CompiledRules::with_scope(global_rules, RuleScope::Global),
             overrides: OverrideIndex::new(overrides),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.overrides.is_empty()
+        self.rules.is_empty() && self.global_rules.is_empty() && self.overrides.is_empty()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -694,6 +744,16 @@ impl<'a> Resolver<'a> {
             };
         }
         let resolved = self.rules.resolve(upstream);
+        let resolved = if resolved.rule.is_some() {
+            resolved
+        } else {
+            let global = self.global_rules.resolve(upstream);
+            if global.rule.is_some() {
+                global
+            } else {
+                resolved
+            }
+        };
         Resolution {
             key: parts.key.clone(),
             name: resolved.name,
@@ -792,12 +852,15 @@ pub fn remove_override_for_channel(source: &mut PlaylistSource, channel: &Channe
 pub fn reapply_sync_names(config: &mut Config) -> usize {
     let mut updates: Vec<(String, String, String, String)> = Vec::new();
     {
+        let global_rules = &config.playlist.name_rules;
         for source in &config.playlist.sources {
             if source.mode != "sync" {
                 continue;
             }
-            let has_rules = !source.name_rules.is_empty() || !source.channel_overrides.is_empty();
-            let resolver = Resolver::new(source);
+            let has_rules = !source.name_rules.is_empty()
+                || !source.channel_overrides.is_empty()
+                || !global_rules.is_empty();
+            let resolver = Resolver::new(source, global_rules);
             for group in &config.groups {
                 for channel in &group.channels {
                     if channel.source_id != source.id || !channel.sync_follow {
@@ -892,7 +955,8 @@ mod tests {
         let rules = CompiledRules::new(&[rule("literal", "CCTV-1", "央视一套")]);
         let got = rules.resolve("cctv-1");
         assert_eq!(got.name, "央视一套");
-        assert_eq!(got.rule, Some(0));
+        assert_eq!(got.rule.map(|rule| rule.index), Some(0));
+        assert_eq!(got.rule.map(|rule| rule.scope), Some(RuleScope::Source));
         assert!(!got.empty);
         assert_eq!(rules.resolve("CCTV-1 HD").name, "CCTV-1 HD");
     }
@@ -923,7 +987,15 @@ mod tests {
             rule("literal", "CCTV-1", "二"),
         ]);
         assert_eq!(rules.resolve("CCTV-1").name, "一");
-        assert_eq!(rules.resolve("CCTV-1").rule, Some(0));
+        assert_eq!(rules.resolve("CCTV-1").rule.map(|rule| rule.index), Some(0));
+    }
+
+    #[test]
+    fn invalid_rule_keeps_original_index() {
+        let rules =
+            CompiledRules::new(&[rule("regex", "(", "坏"), rule("literal", "CCTV-1", "好")]);
+        assert_eq!(rules.resolve("CCTV-1").name, "好");
+        assert_eq!(rules.resolve("CCTV-1").rule.map(|rule| rule.index), Some(1));
     }
 
     #[test]
@@ -932,6 +1004,49 @@ mod tests {
         let got = rules.resolve("CCTV-1");
         assert_eq!(got.name, "CCTV-1");
         assert!(got.empty);
+    }
+
+    #[test]
+    fn global_rule_applies_after_source_miss() {
+        let ent = entry("CCTV-1", "a", "央视", "http://up/1.m3u8");
+        let src = source(Vec::new());
+        let resolver = Resolver::new(&src, &[rule("literal", "CCTV-1", "央视一套")]);
+        let got = resolver.resolve_entry(&ent, "央视");
+        assert_eq!(got.name, "央视一套");
+        assert_eq!(
+            got.rule,
+            Some(RuleRef {
+                scope: RuleScope::Global,
+                index: 0
+            })
+        );
+    }
+
+    #[test]
+    fn source_rule_stops_global_fallback() {
+        let ent = entry("CCTV-1", "a", "央视", "http://up/1.m3u8");
+        let src = source(vec![rule("literal", "CCTV-1", "源名")]);
+        let resolver = Resolver::new(&src, &[rule("literal", "CCTV-1", "全局名")]);
+        let got = resolver.resolve_entry(&ent, "央视");
+        assert_eq!(got.name, "源名");
+        assert_eq!(
+            got.rule,
+            Some(RuleRef {
+                scope: RuleScope::Source,
+                index: 0
+            })
+        );
+    }
+
+    #[test]
+    fn empty_source_rule_does_not_fall_through_to_global() {
+        let ent = entry("CCTV-1", "a", "央视", "http://up/1.m3u8");
+        let src = source(vec![rule("regex", r"^CCTV-1$", "")]);
+        let resolver = Resolver::new(&src, &[rule("literal", "CCTV-1", "全局名")]);
+        let got = resolver.resolve_entry(&ent, "央视");
+        assert_eq!(got.name, "CCTV-1");
+        assert!(got.empty);
+        assert_eq!(got.rule.map(|rule| rule.scope), Some(RuleScope::Source));
     }
 
     #[test]
@@ -967,7 +1082,7 @@ mod tests {
                 action: "keep".into(),
             },
         );
-        let resolver = Resolver::new(&src);
+        let resolver = Resolver::new(&src, &[]);
         let got = resolver.resolve_entry(&ent, "央视");
         assert_eq!(got.name, "央视一套");
         assert_eq!(got.action, Action::Keep);
@@ -990,7 +1105,7 @@ mod tests {
                 action: String::new(),
             },
         );
-        let resolver = Resolver::new(&src);
+        let resolver = Resolver::new(&src, &[]);
         let got = resolver.resolve_entry(&new, "央视");
         assert_eq!(got.name, "固定名");
         assert!(got.matched_override);
@@ -1012,7 +1127,7 @@ mod tests {
                 action: "exclude".into(),
             },
         );
-        let resolver = Resolver::new(&src);
+        let resolver = Resolver::new(&src, &[]);
         let got = resolver.resolve_entry(&survivor, "央视");
         assert_eq!(got.action, Action::Default);
         assert!(!got.matched_override);
@@ -1064,6 +1179,36 @@ mod tests {
         let changed = reapply_sync_names(&mut config);
         assert!(changed > 0);
         assert_eq!(config.groups[0].channels[0].name, "上游名");
+    }
+
+    #[test]
+    fn reapply_applies_global_rule() {
+        let mut config = Config::default();
+        config
+            .playlist
+            .name_rules
+            .push(rule("literal", "上游名", "全局名"));
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        let mut group = crate::config::model::Group {
+            id: "g1".into(),
+            ..Default::default()
+        };
+        group.channels.push(Channel {
+            id: "c1".into(),
+            name: "旧名".into(),
+            source_name: "上游名".into(),
+            source_id: "s1".into(),
+            source_key: "id:c1".into(),
+            ..Channel::default()
+        });
+        config.groups.push(group);
+        let changed = reapply_sync_names(&mut config);
+        assert!(changed > 0);
+        assert_eq!(config.groups[0].channels[0].name, "全局名");
     }
 
     #[test]

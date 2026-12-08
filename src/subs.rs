@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::model::{ChannelOverride, NameRule};
 use crate::m3u::Entry;
-use crate::naming::{Action, RefParts, Resolver};
+use crate::naming::{Action, CompiledRules, RefParts, Resolver, RuleScope};
 
 /// 预检请求里的源参数。
 #[derive(Debug, Clone, Default)]
@@ -28,8 +28,12 @@ pub struct PreviewSource {
     /// 频道名白名单；支持 `group:` / `id:` / `url:` 前缀与 `*`、`?` 通配符。
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// 上游原分组名 → 组内白名单。
+    pub group_include: BTreeMap<String, Vec<String>>,
     /// 源级名称规则。
     pub name_rules: Vec<NameRule>,
+    /// 全局名称规则。服务端填充，客户端不能覆盖。
+    pub global_name_rules: Vec<NameRule>,
     /// 频道级名称与输出动作。
     pub channel_overrides: BTreeMap<String, ChannelOverride>,
 }
@@ -244,6 +248,7 @@ pub struct Trace {
     pub after_global_exclude: usize,
     pub after_include: usize,
     pub after_exclude: usize,
+    pub after_group_include: usize,
 }
 
 /// 抽样条目。
@@ -259,8 +264,10 @@ pub struct Sample {
 pub struct NameSample {
     pub name: String,
     pub final_name: String,
-    /// 命中的源级规则下标，0 起。
+    /// 命中的规则下标，0 起。
     pub rule: Option<usize>,
+    /// `source` 或 `global`。
+    pub rule_scope: Option<String>,
     pub group: String,
     pub tvg_id: String,
     pub from_override: bool,
@@ -282,6 +289,8 @@ pub struct PreviewRow {
     pub state: String,
     pub action: String,
     pub rule: Option<usize>,
+    /// `source` 或 `global`。
+    pub rule_scope: Option<String>,
     pub name_from_channel: bool,
     pub empty_name: bool,
     pub fixed: bool,
@@ -304,6 +313,9 @@ pub struct GroupSummary {
     pub global_excluded: usize,
     pub not_in_include: usize,
     pub source_excluded: usize,
+    pub group_not_in_include: usize,
+    /// 通过源级与组白名单、进入频道动作前的数量。
+    pub after_group_include: usize,
     /// 未进入管理集的总数（`!member`）。
     pub filtered: usize,
     pub ambiguous: usize,
@@ -350,11 +362,15 @@ pub struct PreviewResult {
     pub name_changed: usize,
     /// 源级规则实际改名数。
     pub rule_name_changed: usize,
+    /// 全局规则实际改名数。
+    pub global_rule_name_changed: usize,
     /// 频道级覆盖实际改名数。
     pub channel_name_changed: usize,
     pub empty_name: usize,
     pub rule_hits: Vec<usize>,
     pub rule_stats: Vec<RuleStat>,
+    pub global_rule_hits: Vec<usize>,
+    pub global_rule_stats: Vec<RuleStat>,
     pub groups: Vec<GroupSummary>,
     pub channel_total: usize,
     /// 全源是否超过行上限（旧字段语义）。
@@ -425,8 +441,13 @@ pub fn preview_with_scope(
         merge_new: &source.merge_new,
         unlisted_groups: &source.unlisted_groups,
     };
-    let resolver = Resolver::from_parts(&source.name_rules, &source.channel_overrides);
-    let rules_only = crate::naming::CompiledRules::new(&source.name_rules);
+    let resolver = Resolver::from_parts(
+        &source.name_rules,
+        &source.global_name_rules,
+        &source.channel_overrides,
+    );
+    let source_rules = CompiledRules::new(&source.name_rules);
+    let global_rules = CompiledRules::with_scope(&source.global_name_rules, RuleScope::Global);
     let matched_keys: HashSet<&str> = detailed
         .rows
         .iter()
@@ -467,10 +488,21 @@ pub fn preview_with_scope(
     let mut rows = Vec::new();
     let mut name_sample = Vec::new();
     let mut rule_name_changed = 0usize;
+    let mut global_rule_name_changed = 0usize;
     let mut channel_name_changed = 0usize;
     let mut empty_name = 0usize;
     let mut rule_hits = vec![0usize; source.name_rules.len()];
     let mut rule_stats: Vec<RuleStat> = (0..source.name_rules.len())
+        .map(|index| RuleStat {
+            index,
+            hits: 0,
+            changed: 0,
+            empty: 0,
+            samples: Vec::new(),
+        })
+        .collect();
+    let mut global_rule_hits = vec![0usize; source.global_name_rules.len()];
+    let mut global_rule_stats: Vec<RuleStat> = (0..source.global_name_rules.len())
         .map(|index| RuleStat {
             index,
             hits: 0,
@@ -487,7 +519,17 @@ pub fn preview_with_scope(
         let parts = RefParts::from_entry(row.entry, &row.original);
         let resolution = resolver.resolve_parts(&parts, &raw_name);
         let base_name = {
-            let base = rules_only.resolve(&raw_name);
+            let base = source_rules.resolve(&raw_name);
+            let base = if base.rule.is_some() {
+                base
+            } else {
+                let global = global_rules.resolve(&raw_name);
+                if global.rule.is_some() {
+                    global
+                } else {
+                    base
+                }
+            };
             if base.name.trim().is_empty() {
                 raw_name.clone()
             } else {
@@ -511,16 +553,19 @@ pub fn preview_with_scope(
 
         if visible {
             if final_name != raw_name {
-                if resolution.from_override {
-                    channel_name_changed += 1;
-                } else {
-                    rule_name_changed += 1;
+                match resolution.rule {
+                    Some(rule) if rule.scope == RuleScope::Source => rule_name_changed += 1,
+                    Some(rule) if rule.scope == RuleScope::Global => global_rule_name_changed += 1,
+                    Some(_) => {}
+                    None if resolution.from_override => channel_name_changed += 1,
+                    None => {}
                 }
                 if name_sample.len() < sample_limit {
                     name_sample.push(NameSample {
                         name: raw_name.clone(),
                         final_name: final_name.clone(),
-                        rule: resolution.rule,
+                        rule: resolution.rule.map(|rule| rule.index),
+                        rule_scope: resolution.rule.map(|rule| rule.scope.as_str().to_string()),
                         group: group.clone(),
                         tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
                         from_override: resolution.from_override,
@@ -530,11 +575,15 @@ pub fn preview_with_scope(
             if resolution.empty {
                 empty_name += 1;
             }
-            if let Some(index) = resolution.rule {
-                if let Some(hit) = rule_hits.get_mut(index) {
+            if let Some(rule) = resolution.rule {
+                let (hits, stats) = match rule.scope {
+                    RuleScope::Source => (&mut rule_hits, &mut rule_stats),
+                    RuleScope::Global => (&mut global_rule_hits, &mut global_rule_stats),
+                };
+                if let Some(hit) = hits.get_mut(rule.index) {
                     *hit += 1;
                 }
-                if let Some(stat) = rule_stats.get_mut(index) {
+                if let Some(stat) = stats.get_mut(rule.index) {
                     stat.hits += 1;
                     if resolution.empty {
                         stat.empty += 1;
@@ -569,6 +618,8 @@ pub fn preview_with_scope(
                 global_excluded: 0,
                 not_in_include: 0,
                 source_excluded: 0,
+                group_not_in_include: 0,
+                after_group_include: 0,
                 filtered: 0,
                 ambiguous: 0,
             }
@@ -578,6 +629,9 @@ pub fn preview_with_scope(
             summary.members += 1;
         } else {
             summary.filtered += 1;
+        }
+        if row.base_state == BaseState::Kept {
+            summary.after_group_include += 1;
         }
         if visible {
             summary.visible += 1;
@@ -589,7 +643,7 @@ pub fn preview_with_scope(
             && row.action == Action::Keep
             && matches!(
                 row.base_state,
-                BaseState::NotInInclude | BaseState::SourceExcluded
+                BaseState::NotInInclude | BaseState::SourceExcluded | BaseState::GroupNotInInclude
             )
         {
             summary.kept_rescued += 1;
@@ -599,6 +653,7 @@ pub fn preview_with_scope(
             BaseState::GlobalExcluded => summary.global_excluded += 1,
             BaseState::NotInInclude => summary.not_in_include += 1,
             BaseState::SourceExcluded => summary.source_excluded += 1,
+            BaseState::GroupNotInInclude => summary.group_not_in_include += 1,
             BaseState::Kept => {}
         }
         if row.ambiguous {
@@ -622,7 +677,8 @@ pub fn preview_with_scope(
                 base_state: row.base_state.as_str().to_string(),
                 state: row.state().to_string(),
                 action: row.action.as_str().to_string(),
-                rule: resolution.rule,
+                rule: resolution.rule.map(|rule| rule.index),
+                rule_scope: resolution.rule.map(|rule| rule.scope.as_str().to_string()),
                 name_from_channel: resolution.from_override,
                 empty_name: resolution.empty,
                 fixed: false,
@@ -646,12 +702,15 @@ pub fn preview_with_scope(
         orphan,
         rows,
         name_sample,
-        name_changed: rule_name_changed + channel_name_changed,
+        name_changed: rule_name_changed + global_rule_name_changed + channel_name_changed,
         rule_name_changed,
+        global_rule_name_changed,
         channel_name_changed,
         empty_name,
         rule_hits,
         rule_stats,
+        global_rule_hits,
+        global_rule_stats,
         groups: groups.into_values().collect(),
         channel_total: detailed.rows.len(),
         truncated: row_limit > 0 && detailed.rows.len() > row_limit,
@@ -670,6 +729,7 @@ pub enum BaseState {
     GlobalExcluded,
     NotInInclude,
     SourceExcluded,
+    GroupNotInInclude,
     Kept,
 }
 
@@ -680,6 +740,7 @@ impl BaseState {
             Self::GlobalExcluded => "global_excluded",
             Self::NotInInclude => "not_in_include",
             Self::SourceExcluded => "source_excluded",
+            Self::GroupNotInInclude => "group_not_in_include",
             Self::Kept => "kept",
         }
     }
@@ -785,7 +846,11 @@ pub fn select_detailed<'a>(
         merge_new: &source.merge_new,
         unlisted_groups: &source.unlisted_groups,
     };
-    let resolver = Resolver::from_parts(&source.name_rules, &source.channel_overrides);
+    let resolver = Resolver::from_parts(
+        &source.name_rules,
+        &source.global_name_rules,
+        &source.channel_overrides,
+    );
     let rule_active = !source.name_rules.is_empty() || !source.channel_overrides.is_empty();
 
     let mut rows = Vec::with_capacity(entries.len());
@@ -795,6 +860,7 @@ pub fn select_detailed<'a>(
     let mut after_global_exclude = 0usize;
     let mut after_include = 0usize;
     let mut after_exclude = 0usize;
+    let mut after_group_include = 0usize;
     let mut channel_kept = 0usize;
     let mut output_excluded = 0usize;
     let mut ambiguous = 0usize;
@@ -803,24 +869,19 @@ pub fn select_detailed<'a>(
     for entry in entries {
         let original = group_of(entry);
         let group = rules.target(&original);
-        let (action, matched_key, is_ambiguous, rule_key, row_ambiguous_keys) = if rule_active {
-            let parts = RefParts::from_entry(entry, &original);
+        let parts = RefParts::from_entry(entry, &original);
+        let (action, matched_key, is_ambiguous, row_ambiguous_keys) = if rule_active {
             let (action, matched_key, ambiguous) = resolver.action_parts(&parts);
             let keys = if ambiguous {
                 resolver.ambiguous_keys(&parts)
             } else {
                 Vec::new()
             };
-            (
-                action,
-                matched_key.map(str::to_string),
-                ambiguous,
-                parts.key,
-                keys,
-            )
+            (action, matched_key.map(str::to_string), ambiguous, keys)
         } else {
-            (Action::Default, None, false, String::new(), Vec::new())
+            (Action::Default, None, false, Vec::new())
         };
+        let rule_key = parts.key.clone();
         if is_ambiguous {
             ambiguous += 1;
             ambiguous_keys.extend(row_ambiguous_keys.into_iter().map(str::to_string));
@@ -848,17 +909,22 @@ pub fn select_detailed<'a>(
         after_group += 1;
 
         let item = FilterItem {
-            name: &entry.name,
+            name: &parts.name,
             original: &original,
             group: &group,
             tvg_id: entry.tvg_id.as_deref().unwrap_or_default(),
             url: &entry.url,
+            key: &parts.key,
         };
-        let global = matches_filter(global_exclude, &item);
-        let included = source.include.is_empty() || matches_filter(&source.include, &item);
-        let excluded = matches_filter(&source.exclude, &item);
+        let decision = filter_decision(
+            &source.include,
+            &source.exclude,
+            &source.group_include,
+            global_exclude,
+            &item,
+        );
 
-        if global {
+        if decision.global {
             rows.push(Row {
                 entry,
                 original,
@@ -875,22 +941,29 @@ pub fn select_detailed<'a>(
             continue;
         }
         after_global_exclude += 1;
-        if included {
+        if decision.included {
             after_include += 1;
         }
-        let base_kept = included && !excluded;
-        if base_kept {
+        let group_ok = !decision.group_configured || decision.group_included;
+        let source_kept = decision.included && !decision.excluded;
+        if source_kept {
             after_exclude += 1;
         }
-        let base_state = if !included {
+        let base_kept = source_kept && group_ok;
+        if base_kept {
+            after_group_include += 1;
+        }
+        let base_state = if !decision.included {
             BaseState::NotInInclude
-        } else if excluded {
+        } else if decision.excluded {
             BaseState::SourceExcluded
+        } else if !group_ok {
+            BaseState::GroupNotInInclude
         } else {
             BaseState::Kept
         };
 
-        // 分组与全局排除已在上面处理。`keep` 可救回其余两种源级过滤。
+        // 分组与全局排除已在上面处理。`keep` 可救回软过滤。
         let member = match action {
             Action::Keep => true,
             Action::Exclude | Action::Default => base_kept,
@@ -935,6 +1008,7 @@ pub fn select_detailed<'a>(
             after_global_exclude,
             after_include,
             after_exclude,
+            after_group_include,
         },
         rows,
         kept,
@@ -965,6 +1039,8 @@ pub(crate) struct FilterItem<'a> {
     pub group: &'a str,
     pub tvg_id: &'a str,
     pub url: &'a str,
+    /// 稳定键，用于 `key:` 精确匹配。
+    pub key: &'a str,
 }
 
 fn group_of(entry: &Entry) -> String {
@@ -974,10 +1050,45 @@ fn group_of(entry: &Entry) -> String {
     }
 }
 
+/// 源级与组级过滤的判定结果。预检与聚合共用。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilterDecision {
+    pub global: bool,
+    pub included: bool,
+    pub excluded: bool,
+    pub group_configured: bool,
+    pub group_included: bool,
+}
+
+pub(crate) fn filter_decision(
+    include: &[String],
+    exclude: &[String],
+    group_include: &BTreeMap<String, Vec<String>>,
+    global_exclude: &[String],
+    item: &FilterItem<'_>,
+) -> FilterDecision {
+    let global = matches_filter(global_exclude, item);
+    let included = include.is_empty() || matches_filter(include, item);
+    let excluded = matches_filter(exclude, item);
+    let group_patterns = group_include.get(item.original);
+    let group_configured = group_patterns.is_some_and(|patterns| !patterns.is_empty());
+    let group_included = match group_patterns {
+        Some(patterns) if !patterns.is_empty() => matches_filter(patterns, item),
+        _ => true,
+    };
+    FilterDecision {
+        global,
+        included,
+        excluded,
+        group_configured,
+        group_included,
+    }
+}
+
 /// 过滤词命中规则。
 ///
 /// 不含 `*` 或 `?` 时保持原语义：裸词与 `group:` 是子串，`id:` 是精确匹配。
-/// 含通配符时按整串匹配。`idname:` 与 `url:` 始终精确匹配。
+/// 含通配符时按整串匹配。`idname:`、`url:`、`name:` 与 `key:` 始终精确匹配。
 pub(crate) fn matches_filter(patterns: &[String], item: &FilterItem<'_>) -> bool {
     patterns
         .iter()
@@ -998,6 +1109,10 @@ pub(crate) fn matches_filter(patterns: &[String], item: &FilterItem<'_>) -> bool
                     })
             } else if let Some(want) = pattern.strip_prefix("url:") {
                 item.url.trim() == want.trim()
+            } else if let Some(want) = pattern.strip_prefix("name:") {
+                item.name.trim().to_lowercase() == want.trim().to_lowercase()
+            } else if let Some(want) = pattern.strip_prefix("key:") {
+                item.key == want.trim()
             } else {
                 glob_or_contains(pattern, item.name)
             }
@@ -1529,6 +1644,173 @@ mod tests {
             .expect("行存在");
         assert_eq!(row.base_state, "source_excluded");
         assert_eq!(row.state, "kept");
+    }
+
+    #[test]
+    fn name_and_key_filters_are_exact() {
+        let item = FilterItem {
+            name: "CCTV-1",
+            original: "组",
+            group: "组",
+            tvg_id: "a",
+            url: "http://up/a",
+            key: "id:a#hash",
+        };
+        assert!(matches_filter(&["name:CCTV-1".into()], &item));
+        assert!(!matches_filter(&["name:CCTV".into()], &item));
+        assert!(matches_filter(&["key:id:a#hash".into()], &item));
+        assert!(!matches_filter(&["key:id:a".into()], &item));
+        assert!(!matches_filter(&["key:id:*".into()], &item));
+    }
+
+    #[test]
+    fn group_include_narrows_source_filters() {
+        let entries = sample_entries();
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            include: vec!["CCTV".into()],
+            group_include: BTreeMap::from([("远端组".to_string(), vec!["id:a".to_string()])]),
+            ..PreviewSource::default()
+        };
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        // 源级 include 命中 CCTV-1/CCTV-5，组白名单再收窄到 CCTV-1；别的组不受影响。
+        assert_eq!(result.trace.after_exclude, 2);
+        assert_eq!(result.trace.after_group_include, 1);
+        assert_eq!(result.kept, 1);
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-5")
+            .expect("行存在");
+        assert_eq!(row.base_state, "group_not_in_include");
+        let summary = result
+            .groups
+            .iter()
+            .find(|group| group.original == "远端组")
+            .expect("分组");
+        assert_eq!(summary.after_group_include, 1);
+        assert_eq!(summary.group_not_in_include, 1);
+    }
+
+    #[test]
+    fn group_include_does_not_bypass_source_exclude() {
+        let entries = sample_entries();
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            exclude: vec!["id:a".into()],
+            group_include: BTreeMap::from([(
+                "远端组".to_string(),
+                vec!["id:a".to_string(), "id:b".to_string()],
+            )]),
+            ..PreviewSource::default()
+        };
+        set_override(&mut source, &entries[0], "远端组", "keep", None);
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-1")
+            .expect("行存在");
+        assert_eq!(row.base_state, "source_excluded");
+        assert_eq!(row.state, "kept");
+        assert_eq!(result.channel_kept, 1);
+    }
+
+    #[test]
+    fn keep_rescues_group_whitelist() {
+        let entries = sample_entries();
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            group_include: BTreeMap::from([("远端组".to_string(), vec!["id:a".to_string()])]),
+            ..PreviewSource::default()
+        };
+        set_override(&mut source, &entries[1], "远端组", "keep", None);
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-5")
+            .expect("行存在");
+        assert_eq!(row.base_state, "group_not_in_include");
+        assert_eq!(row.state, "kept");
+        assert_eq!(result.channel_kept, 1);
+    }
+
+    #[test]
+    fn group_include_uses_original_group_after_mapping() {
+        let entries = sample_entries();
+        let source = PreviewSource {
+            group_mode: "map".into(),
+            group_map: BTreeMap::from([("远端组".to_string(), "映射组".to_string())]),
+            unlisted_groups: "keep".into(),
+            group_include: BTreeMap::from([("远端组".to_string(), vec!["id:a".to_string()])]),
+            ..PreviewSource::default()
+        };
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        assert_eq!(result.kept, 2, "映射组只保留 id:a，其他组不受影响");
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-5")
+            .expect("行存在");
+        assert_eq!(row.group, "映射组");
+        assert_eq!(row.base_state, "group_not_in_include");
+    }
+
+    #[test]
+    fn global_rule_changes_preview_name_and_stats() {
+        let entries = sample_entries();
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            global_name_rules: vec![NameRule {
+                kind: "literal".into(),
+                pattern: "CCTV-1".into(),
+                replacement: "央视一套".into(),
+            }],
+            ..PreviewSource::default()
+        };
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-1")
+            .expect("行存在");
+        assert_eq!(row.final_name, "央视一套");
+        assert_eq!(row.base_name, "央视一套");
+        assert_eq!(row.rule_scope.as_deref(), Some("global"));
+        assert_eq!(result.global_rule_name_changed, 1);
+        assert_eq!(result.rule_name_changed, 0);
+        assert_eq!(result.global_rule_hits, vec![1]);
+        assert_eq!(result.rule_hits, vec![0; 0]);
+    }
+
+    #[test]
+    fn source_rule_blocks_global_rule_in_preview() {
+        let entries = sample_entries();
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            name_rules: vec![NameRule {
+                kind: "literal".into(),
+                pattern: "CCTV-1".into(),
+                replacement: "源名".into(),
+            }],
+            global_name_rules: vec![NameRule {
+                kind: "literal".into(),
+                pattern: "CCTV-1".into(),
+                replacement: "全局名".into(),
+            }],
+            ..PreviewSource::default()
+        };
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        let row = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-1")
+            .expect("行存在");
+        assert_eq!(row.final_name, "源名");
+        assert_eq!(row.rule_scope.as_deref(), Some("source"));
+        assert_eq!(result.global_rule_name_changed, 0);
+        assert_eq!(result.global_rule_hits, vec![0]);
     }
 
     #[test]

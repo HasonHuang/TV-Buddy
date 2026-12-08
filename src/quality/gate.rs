@@ -982,6 +982,7 @@ mod tests {
                 after_global_exclude: keys.len(),
                 after_include: keys.len(),
                 after_exclude: keys.len(),
+                after_group_include: keys.len(),
             },
         }
     }

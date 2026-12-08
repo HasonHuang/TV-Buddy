@@ -56,8 +56,8 @@
 | `epg_rules` | `name`、`gid`、`cid`、`condition`、`action`、`lead_secs`、`tail_secs`、`output_dir`、`name_template`、`enabled` | 关键字规则 |
 | `[epg.translate]` | `enabled`、`url`/`mtran_url`、`token`/`mtran_token`、`source`、`target(s)`、`mtran_batch` | EPG 机翻 |
 | `[subtitle.translate]` | `enabled`、`url`、`token`、`source`、`target(s)`、`batch` | 字幕机翻 |
-| `[playlist]` | `merge_ttl_secs`、`merge_position`、`global_exclude`、`sync_*` | 聚合缓存参数、插入位置、全局排除与同步默认值。见 §1.2 |
-| `[[playlist.sources]]` | `id`、`name`、`url`、`enabled`、`ttl_secs`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`name_rules`、`channel_overrides`、`mode`、`merge_into`、`merge_new`、同步与抓取字段 | 源缓存、分组选择/改名、过滤、名称规则、频道覆盖、托管同步。见 §1.2；`ttl_secs=0` 按 3600 秒 |
+| `[playlist]` | `merge_ttl_secs`、`merge_position`、`global_exclude`、`name_rules`、`sync_*` | 聚合缓存参数、插入位置、全局排除、全局名称规则与同步默认值。见 §1.2 |
+| `[[playlist.sources]]` | `id`、`name`、`url`、`enabled`、`ttl_secs`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`group_include`、`name_rules`、`channel_overrides`、`mode`、`merge_into`、`merge_new`、同步与抓取字段 | 源缓存、分组选择/改名、过滤、组内白名单、名称规则、频道覆盖、托管同步。见 §1.2；`ttl_secs=0` 按 3600 秒 |
 | `[[groups]]`/`[[groups.channels]]` | 见 `02-architecture.md` §4.1；新增 `origin`、`source_id`、`source_group`、`source_key`、`sync_follow` | 数据面。见 §1.3 |
 
 ### 1.2 订阅同步配置
@@ -71,7 +71,7 @@
 | `sync_enabled` | true | 自动同步总开关 |
 | `sync_schedule` | `interval` | 全局默认调度：`interval` / `daily` |
 | `sync_interval_secs` | 21600 | 默认间隔。非零范围 300–2592000 |
-| `sync_daily_at` | `03:30` | 每天固定时间，`HH:MM` |
+| `sync_daily_times` | `["03:30"]` | 每天时间点数组，`HH:MM`；排序去重，最多 24 个 |
 | `sync_allow_empty` | false | 允许空清单清空内容 |
 | `sync_warn_removal_ratio` | 0.2 | 缩水标红阈值。只影响显示 |
 | `sync_max_channels` | 20000 | 单源频道上限 |
@@ -86,7 +86,7 @@
 | `mode` | `aggregate` | `aggregate` 渲染时拼接；`sync` 物化 |
 | `schedule` | `inherit` | `inherit` / `interval` / `daily` |
 | `sync_interval_secs` | 0 | 0 继承全局 |
-| `sync_daily_at` | 空 | `HH:MM`。空继承全局 |
+| `sync_daily_times` | 空 | `HH:MM` 数组。空继承全局；最多 24 个 |
 | `group_prefix` | 空 | 新分组前缀。空值 = 保留原名 |
 | `playback_mode` | `auto` | 托管源禁止 `passthrough` |
 | `format` | `auto` | `auto` / `hls` / `mpd` |
@@ -96,12 +96,13 @@
 | `max_channels` | 0 | 0 继承全局 |
 | `merge_into` | 空 | 上游分组名 → 已有分组 id |
 | `merge_new` | 空 | 上游分组名 → 新组名。同名合并为一组 |
+| `group_include` | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
 | `name_rules` | 空 | 源级名称规则。按序首条命中。最多 64 条 |
 | `channel_overrides` | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
 
 `merge_into` 优先于 `merge_new`。两者只在托管源（`mode=sync`）生效，聚合源忽略。`unlisted_groups` 默认 `keep`。见 `07` `D-007`。
 
-名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 不序列化，旧配置可直接读取。
+名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 不序列化，旧配置可直接读取。全局名称规则在源级未命中时生效。旧 `sync_daily_at` 不读取、不迁移，加载与保存时从 `extra` 移除；缺省全局时间为 `["03:30"]`。
 
 ### 1.3 分组与频道的来源字段
 
