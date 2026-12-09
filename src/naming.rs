@@ -189,11 +189,24 @@ pub fn channel_quality_keys(channel: &Channel) -> (String, String, String) {
         format!("url:{hash}")
     };
     let primary = if base.starts_with("url:") {
-        base
+        base.clone()
     } else {
         format!("{base}#{}", hash.chars().take(8).collect::<String>())
     };
-    let fallback = RefParts::from_channel(channel).key;
+    // 兜底键与 `RefParts::from_channel` 同形。用已算好的基键，避免二次哈希。
+    let fallback_base = if channel.source_key.trim().is_empty() {
+        base
+    } else {
+        key_base(&channel.source_key).to_string()
+    };
+    let fallback = if fallback_base.starts_with("url:") {
+        fallback_base
+    } else {
+        format!(
+            "{fallback_base}#{}",
+            hash.chars().take(8).collect::<String>()
+        )
+    };
     (primary, fallback, format!("url:{hash}"))
 }
 
@@ -1269,5 +1282,28 @@ mod tests {
             .insert("group_title".into(), Value::String("央视".into()));
         let index = OutputIndex::new(&config);
         assert!(index.hidden(&channel));
+    }
+
+    #[test]
+    fn channel_quality_keys_fallback_matches_rule_key() {
+        let mut channel = Channel {
+            id: "c1".into(),
+            name: "CCTV-1".into(),
+            source_name: "CCTV-1".into(),
+            url: "https://example.test/c1.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "id:cctv1".into(),
+            ..Channel::default()
+        };
+        channel
+            .extra
+            .insert("tvg_id".into(), Value::String("cctv1".into()));
+        channel
+            .extra
+            .insert("group_title".into(), Value::String("央视".into()));
+        let (primary, fallback, url_key) = channel_quality_keys(&channel);
+        assert_eq!(fallback, channel_rule_key(&channel));
+        assert_eq!(primary, format!("id:cctv1#{}", url_suffix(&channel.url)));
+        assert_eq!(url_key, format!("url:{}", url_hash(&channel.url)));
     }
 }

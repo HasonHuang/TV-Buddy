@@ -415,7 +415,6 @@ export function GroupsChannels({
             const primary = mapped ? targetLabel : label;
             const whitelist = draft.group_include[group.original]?.length ?? 0;
             const quality = qualityOfGroup(group.original);
-            const emptyName = group.original.trim() === '';
             const title = mapped
               ? `${label} → ${targetLabel}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`
               : target === null
@@ -431,8 +430,7 @@ export function GroupsChannels({
                   className="group-check"
                   aria-label={`批量选择分组 ${label}（${group.total} 个频道）`}
                   checked={groupSelected.has(group.original)}
-                  disabled={disabled || qualityReadOnly || emptyName}
-                  title={emptyName ? '无分组频道请用频道级设置' : undefined}
+                  disabled={disabled || qualityReadOnly}
                   onChange={() => toggleGroupSelected(group.original)}
                 />
                 <button
