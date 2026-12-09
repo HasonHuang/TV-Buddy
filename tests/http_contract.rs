@@ -10168,6 +10168,134 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
     assert_eq!(effective["source_layer"], "global");
 }
 
+/// 五级免检：effective 三态、exemptions 人群与空范围拦截。
+#[tokio::test]
+async fn quality_exemptions_contract() {
+    async fn json_body(response: HttpResponse) -> serde_json::Value {
+        let text = response.text().await.expect("读取响应");
+        serde_json::from_str(&text).expect("解析 JSON")
+    }
+
+    let fixture = fixture_with_extra("{}").await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let mut config = panel_config(&fixture, &auth).await;
+    config["quality"]["enabled"] = json!(true);
+    config["playlist"]["sources"] = json!([{
+        "id": "s1", "name": "免检源", "mode": "sync", "enabled": true,
+        "url": "https://example.invalid/list.m3u8",
+        "quality": { "enabled": true }
+    }]);
+    config["groups"] = json!([{
+        "id": "g1", "name": "免检组", "mode": "proxy", "access": "public", "format": "hls",
+        "offline_on_fail": false,
+        "channels": [
+            {
+                "id": "c1", "name": "频道免检", "url": "http://up/c1.m3u8",
+                "source_id": "s1", "source_key": "k1",
+                "quality": { "enabled": false }
+            },
+            {
+                "id": "c2", "name": "频道参与", "url": "http://up/c2.m3u8",
+                "source_id": "s1", "source_key": "k2"
+            }
+        ]
+    }]);
+    save_panel_config(&fixture, &auth, &config).await;
+
+    let effective = json_body(
+        fixture
+            .client
+            .get(format!(
+                "{}/api/panel/quality/effective?gid=g1&cid=c1",
+                fixture.base
+            ))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("频道免检 effective"),
+    )
+    .await;
+    assert_eq!(effective["rules"]["enabled"], false);
+    assert_eq!(effective["exempt"], true);
+    assert_eq!(effective["exempt_layer"], "channel");
+
+    let effective = json_body(
+        fixture
+            .client
+            .get(format!(
+                "{}/api/panel/quality/effective?gid=g1&cid=c2",
+                fixture.base
+            ))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("参与频道 effective"),
+    )
+    .await;
+    assert_eq!(effective["rules"]["enabled"], true);
+    assert_eq!(effective["exempt"], serde_json::Value::Null);
+
+    // 只有 gid：不声称代表组内每个频道，exempt 必须为空。
+    let group_only = json_body(
+        fixture
+            .client
+            .get(format!(
+                "{}/api/panel/quality/effective?gid=g1",
+                fixture.base
+            ))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("分组 effective"),
+    )
+    .await;
+    assert_eq!(group_only["exempt"], serde_json::Value::Null);
+    assert_eq!(group_only["exempt_layer"], serde_json::Value::Null);
+    assert_eq!(group_only["rules"]["enabled"], true);
+    assert_eq!(group_only["source_layer"], "global");
+
+    let exemptions = json_body(
+        fixture
+            .client
+            .get(format!("{}/api/panel/quality/exemptions", fixture.base))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("免检列表"),
+    )
+    .await;
+    assert_eq!(
+        exemptions["items"],
+        json!([{ "gid": "g1", "cid": "c1", "layer": "channel" }])
+    );
+
+    let status = json_body(
+        fixture
+            .client
+            .get(format!("{}/api/panel/quality/status", fixture.base))
+            .header("authorization", auth)
+            .send()
+            .await
+            .expect("状态"),
+    )
+    .await;
+    assert_eq!(status["counts"]["exempt"], 1);
+
+    let run = fixture
+        .client
+        .post(format!("{}/api/panel/quality/run", fixture.base))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {session}"))
+        .body(json!({ "scope": "channel", "id": "g1/c1" }).to_string())
+        .send()
+        .await
+        .expect("运行拦截");
+    assert_eq!(run.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(run).await;
+    assert_eq!(body["error"], "范围内频道已全部免检");
+}
+
 /// 关闭安全阀或调整阈值后，旧的触发记录必须清除。
 #[tokio::test]
 async fn quality_guard_warning_clears_after_guard_setting_change() {

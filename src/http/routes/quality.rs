@@ -387,7 +387,25 @@ pub async fn effective(
             None,
         ),
     };
-    let rules = effective_rules(&config, group, &channel);
+    let mut rules = effective_rules(&config, group, &channel);
+    let mut layer = source_layer(&config, group, &channel);
+    // 只有 gid 时只报告分组层结论。合成频道不能套用源级免检，
+    // 否则会把「组继承源免检」说成组本身的结论。
+    if gid.is_some() && cid.is_none() {
+        if let Some(real_group) = gid.and_then(|gid| config.group(gid)) {
+            rules.enabled = config.quality.enabled
+                && real_group
+                    .quality
+                    .as_ref()
+                    .and_then(|quality| quality.enabled)
+                    .unwrap_or(true);
+            layer = if real_group.quality.is_some() {
+                "group"
+            } else {
+                "global"
+            };
+        }
+    }
     Ok(Json(json!({
         "rules": {
             "enabled": rules.enabled,
@@ -398,7 +416,7 @@ pub async fn effective(
             "max_resolution_px": rules.max_resolution_px,
             "host_cache": rules.host_cache,
         },
-        "source_layer": source_layer(&config, group, &channel),
+        "source_layer": layer,
         "exempt": exempt.map(|_| true),
         "exempt_layer": exempt,
     })))

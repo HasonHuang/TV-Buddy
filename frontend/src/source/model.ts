@@ -226,42 +226,6 @@ export function isDirty(draft: EditableSource, baseline: Source): boolean {
   return stableStringify(toSource(draft)) !== stableStringify(cleanSource(baseline));
 }
 
-export function fetchSignature(source: Source): string {
-  const clean = cleanSource(source);
-  return stableStringify({
-    url: clean.url.trim(),
-    headers: clean.headers,
-    proxy: clean.proxy?.addr.trim() ? clean.proxy : null,
-    mode: clean.mode,
-  });
-}
-
-/** 预检签名不包含质量字段。质量勾选不触发重算。 */
-function withoutQuality(source: Source): Source {
-  const {
-    quality: _quality,
-    quality_groups: _groups,
-    quality_channels: _channels,
-    ...rest
-  } = source;
-  return rest;
-}
-
-export function dataSignature(source: Source): string {
-  return stableStringify(withoutQuality(cleanSource(source)));
-}
-
-export function rowsSignature(source: Source): string {
-  const {
-    channel_overrides: _overrides,
-    quality: _quality,
-    quality_groups: _groups,
-    quality_channels: _channels,
-    ...rest
-  } = cleanSource(source);
-  return stableStringify(rest);
-}
-
 /** 只读自有键。分组名可能撞上 `constructor` 等原型属性。 */
 export function ownValue(map: Record<string, string>, key: string): string {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] ?? '' : '';

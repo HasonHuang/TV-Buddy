@@ -321,7 +321,11 @@ function groupQualitySummary(
   mode: QualityMode,
   effective: EffectiveState | null,
 ): string {
-  if (isNew) return '新建分组：保存后按继承计算。';
+  if (isNew) {
+    if (mode === 'off') return '新建分组：保存后设为免检。';
+    if (mode === 'on') return '新建分组：保存后参与检测。';
+    return '新建分组：保存后按继承计算。';
+  }
   if (mode === 'off') return '当前：免检（来源：分组）。';
   if (mode === 'on') return '当前：参与检测（来源：分组）。';
   if (effective?.loading) return '正在读取生效设置…';
@@ -339,7 +343,12 @@ function channelQualitySummary(
   effective: EffectiveState | null,
   manualOffline: '' | 'on' | 'off',
 ): string {
-  if (isNew) return '新建频道：保存后按继承计算。';
+  if (isNew) {
+    if (manualOffline === 'off') return '新建频道：保存后免检，不参与质量检测。';
+    if (mode === 'off') return '新建频道：保存后设为免检。';
+    if (mode === 'on') return '新建频道：保存后参与检测。';
+    return '新建频道：保存后按继承计算。';
+  }
   if (manualOffline === 'off') {
     return '失败隐藏已关闭：本频道按硬免检处理，不探测，也不因质量失败隐藏。';
   }
@@ -1899,10 +1908,6 @@ export function GroupsPage() {
                         >
                           <Badge tone="muted">免检</Badge>
                         </HoverTip>
-                      ) : !channel.source_id && offlineOnFail ? (
-                        <HoverTip text="质量失败后从订阅隐藏。仅在本频道参与质量检测时生效。">
-                          <Badge tone="warn">失败隐藏</Badge>
-                        </HoverTip>
                       ) : null}
                       {tvgId !== '' && <Badge tone="muted">tvg-id</Badge>}
                       {logo !== '' && <Badge tone="muted">台标</Badge>}
@@ -1963,8 +1968,12 @@ export function GroupsPage() {
                       </button>
                       <button
                         className="chip"
-                        title="立即校验这个频道。使用已保存的质量规则。"
-                        disabled={checkingQuality === menuKey}
+                        title={
+                          exemptLayer
+                            ? '已免检，不参与质量检测'
+                            : '立即校验这个频道。使用已保存的质量规则。'
+                        }
+                        disabled={checkingQuality === menuKey || Boolean(exemptLayer)}
                         onClick={() => {
                           setQualityConfirm({
                             gid: group.id,
@@ -1973,7 +1982,11 @@ export function GroupsPage() {
                           });
                         }}
                       >
-                        {checkingQuality === menuKey ? '已排入…' : '校验'}
+                        {exemptLayer
+                          ? '已免检'
+                          : checkingQuality === menuKey
+                            ? '已排入…'
+                            : '校验'}
                       </button>
                       <button
                         className="chip"

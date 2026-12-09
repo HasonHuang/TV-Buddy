@@ -13,7 +13,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    config::model::{Channel, Group},
+    config::model::{Channel, Config, Group},
     http::{error::ApiError, ext::PanelAuth},
     m3u,
     state::AppState,
@@ -165,13 +165,16 @@ pub async fn update_group(
             Ok(())
         })
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || group_playback_changed || quality_changed {
+    if offline_changed || group_playback_changed {
         state.health.forget_group(&gid);
-        state.quality.forget_group(&gid);
     }
     if offline_changed || quality_changed {
+        let next = state.snapshot();
         for old_channel in &old_channels {
-            forget_quality_results(&state, &gid, old_channel);
+            if became_exempt(&current, group, old_channel, &next, &gid, &old_channel.id) {
+                state.quality.forget(&gid, &old_channel.id);
+                forget_quality_results(&state, &gid, old_channel);
+            }
         }
     }
     // 整组替换可能删除或改写频道。旧探测结果不再代表新配置。
@@ -233,6 +236,29 @@ fn forget_quality_results(state: &AppState, gid: &str, channel: &Channel) {
             channel.source_id, channel.source_key
         ));
     }
+}
+
+/// 频道是否由「参与检测」变为「免检」。
+///
+/// 按完整分层结论比较。更具体层仍参与时不清理。
+fn became_exempt(
+    previous: &Config,
+    old_group: &Group,
+    old_channel: &Channel,
+    current: &Config,
+    gid: &str,
+    cid: &str,
+) -> bool {
+    if crate::quality::exempt::channel(previous, old_group, old_channel).is_some() {
+        return false;
+    }
+    let Some(new_group) = current.group(gid) else {
+        return false;
+    };
+    let Some(new_channel) = new_group.channels.iter().find(|channel| channel.id == cid) else {
+        return false;
+    };
+    crate::quality::exempt::channel(current, new_group, new_channel).is_some()
 }
 
 /// `GET /api/panel/groups/export`——顶层数组（F-013 §1）。
@@ -348,12 +374,16 @@ pub async fn update_channel(
             Ok(())
         })
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || quality_changed || upstream_changed || resolver_changed {
+    if offline_changed || upstream_changed || resolver_changed {
         state.health.forget(&gid, &cid);
-        state.quality.forget(&gid, &cid);
     }
-    if offline_changed || quality_changed {
+    let transitioned = (offline_changed || quality_changed)
+        && became_exempt(&current, group, channel, &state.snapshot(), &gid, &cid);
+    if transitioned {
+        state.quality.forget(&gid, &cid);
         forget_quality_results(&state, &gid, channel);
+    } else if upstream_changed || resolver_changed {
+        state.quality.forget(&gid, &cid);
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -788,4 +818,105 @@ pub async fn import_m3u(
         "skipped_groups": skipped_groups,
         "group_mode": group_mode,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::QualityOverride;
+
+    fn channel(id: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            name: id.into(),
+            url: "http://up/live.m3u8".into(),
+            ..Channel::default()
+        }
+    }
+
+    fn participating_config(group: Group) -> Config {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups = vec![group];
+        config
+    }
+
+    #[test]
+    fn participation_to_exemption_is_cleaned() {
+        // 同步频道不受手工频道默认免检影响。
+        let mut old_channel = channel("c1");
+        old_channel.source_id = "s1".into();
+        let old_group = Group {
+            id: "g".into(),
+            channels: vec![old_channel],
+            ..Group::default()
+        };
+        let previous = participating_config(old_group.clone());
+        let mut new_group = old_group.clone();
+        new_group.quality = Some(QualityOverride {
+            enabled: Some(false),
+            ..QualityOverride::default()
+        });
+        let current = participating_config(new_group);
+        assert!(became_exempt(
+            &previous,
+            &old_group,
+            &old_group.channels[0],
+            &current,
+            "g",
+            "c1"
+        ));
+    }
+
+    #[test]
+    fn more_specific_participation_keeps_results() {
+        let mut old_channel = channel("c1");
+        old_channel.quality = Some(QualityOverride {
+            enabled: Some(true),
+            ..QualityOverride::default()
+        });
+        let old_group = Group {
+            id: "g".into(),
+            channels: vec![old_channel],
+            ..Group::default()
+        };
+        let previous = participating_config(old_group.clone());
+        let mut new_group = old_group.clone();
+        new_group.quality = Some(QualityOverride {
+            enabled: Some(false),
+            ..QualityOverride::default()
+        });
+        let current = participating_config(new_group);
+        assert!(!became_exempt(
+            &previous,
+            &old_group,
+            &old_group.channels[0],
+            &current,
+            "g",
+            "c1"
+        ));
+    }
+
+    #[test]
+    fn manual_offline_turn_off_is_cleaned() {
+        let mut old_channel = channel("c1");
+        old_channel.offline_on_fail = Some(true);
+        let old_group = Group {
+            id: "g".into(),
+            channels: vec![old_channel],
+            ..Group::default()
+        };
+        let previous = participating_config(old_group.clone());
+        let mut new_group = old_group.clone();
+        new_group.channels[0].offline_on_fail = Some(false);
+        let current = participating_config(new_group);
+        assert!(became_exempt(
+            &previous,
+            &old_group,
+            &old_group.channels[0],
+            &current,
+            "g",
+            "c1"
+        ));
+    }
 }

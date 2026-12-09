@@ -172,11 +172,11 @@ pub fn channel_rule_key(channel: &Channel) -> String {
     RefParts::from_channel(channel).key
 }
 
-/// 频道的两个质量查找键：预检 RefParts 形主键与物化兜底键。
+/// 频道的三个质量查找键：预检 RefParts 形主键、物化兜底键与 URL 键。
 ///
 /// 主键与 [`rule_key`] 同形。兜底键与 [`channel_rule_key`] 同形。
-/// 两键共用一次 URL 哈希。
-pub fn channel_quality_keys(channel: &Channel) -> (String, String) {
+/// URL 键覆盖无名称且无 `tvg_id` 的上游条目。三键共用一次 URL 哈希。
+pub fn channel_quality_keys(channel: &Channel) -> (String, String, String) {
     let hash = url_hash(&channel.url);
     let tvg_id = extra_str(channel, "tvg_id").trim().to_lowercase();
     let name = channel_upstream_name(channel).trim();
@@ -194,7 +194,7 @@ pub fn channel_quality_keys(channel: &Channel) -> (String, String) {
         format!("{base}#{}", hash.chars().take(8).collect::<String>())
     };
     let fallback = RefParts::from_channel(channel).key;
-    (primary, fallback)
+    (primary, fallback, format!("url:{hash}"))
 }
 
 fn base_key_from(tvg_id: &str, name: &str, group: &str, url: &str) -> String {

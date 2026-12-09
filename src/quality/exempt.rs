@@ -84,11 +84,12 @@ pub fn channel_with_source(
 
     if let Some(source) = source {
         if !source.quality_channels.is_empty() {
-            let (primary, fallback) = naming::channel_quality_keys(channel);
+            let (primary, fallback, url_key) = naming::channel_quality_keys(channel);
             let value = source
                 .quality_channels
                 .get(&primary)
-                .or_else(|| source.quality_channels.get(&fallback));
+                .or_else(|| source.quality_channels.get(&fallback))
+                .or_else(|| source.quality_channels.get(&url_key));
             match decision(value.copied()) {
                 Decision::Exempt => return Some(Layer::SourceChannel),
                 Decision::Participate => return None,
@@ -230,8 +231,35 @@ mod tests {
         config.quality.enabled = true;
         let mut source = source(None);
         let item = build_channel("s1");
-        let (key, _) = naming::channel_quality_keys(&item);
+        let (key, _, _) = naming::channel_quality_keys(&item);
         source.quality_channels.insert(key, false);
+        config.playlist.sources.push(source);
+        let mut group = Group::default();
+        group.channels.push(item);
+        config.groups.push(group);
+        let group = &config.groups[0];
+        assert_eq!(
+            channel(&config, group, &group.channels[0]),
+            Some(Layer::SourceChannel)
+        );
+    }
+
+    #[test]
+    fn url_only_key_exempts_materialized_channel() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let mut source = source(None);
+        // 上游没有名称与 tvg_id。计划键是 `url:<哈希>`；物化后 name 是合成值。
+        let item = Channel {
+            id: "c1".into(),
+            source_id: "s1".into(),
+            name: "频道-abc".into(),
+            url: "https://example.test/only-url.m3u8".into(),
+            ..Default::default()
+        };
+        source
+            .quality_channels
+            .insert(format!("url:{}", naming::url_hash(&item.url)), false);
         config.playlist.sources.push(source);
         let mut group = Group::default();
         group.channels.push(item);

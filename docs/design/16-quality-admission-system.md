@@ -712,12 +712,13 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 - 计划键：`PlannedChannel.rule_key`。
 - 物化键：`naming::channel_quality_keys`。
 
-物化查找使用双键。共用一次 URL SHA-256。
+物化查找使用三键。共用一次 URL SHA-256。
 
 1. 主键：RefParts 形。`tvg_id` + 源名 + 上游组 + URL。
 2. 兜底键：`naming::channel_rule_key`。覆盖旧 `source_key` 与摘要形态。
+3. URL 键：`url:<哈希>`。覆盖无名称且无 `tvg_id` 的上游条目。
 
-主键优先。只有 `quality_channels` 非空时才计算。
+按顺序优先。只有 `quality_channels` 非空时才计算。
 
 `subscription::plan()` 在无名称规则时也必须填 `rule_key`。否则新候选永远查不中源频道免检。
 

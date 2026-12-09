@@ -23,12 +23,12 @@ const cache = new Map<string, CacheEntry>();
 function signatures(source: EditableSource) {
   const plain = cleanSource(toSource(source));
   const {
-    channel_overrides: _overrides,
     quality: _quality,
     quality_groups: _groups,
     quality_channels: _channels,
     ...withoutQuality
   } = plain;
+  const { channel_overrides: _overrides, ...withoutOverrides } = withoutQuality;
   return {
     fetch: stableStringify({
       url: plain.url,
@@ -36,8 +36,9 @@ function signatures(source: EditableSource) {
       proxy: plain.proxy?.addr.trim() ? plain.proxy : null,
       mode: plain.mode,
     }),
+    // 数据签名保留频道覆盖：改名、保留与排除都要触发预检重算。
     data: stableStringify(withoutQuality),
-    rows: stableStringify(withoutQuality),
+    rows: stableStringify(withoutOverrides),
   };
 }
 

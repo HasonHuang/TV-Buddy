@@ -13,6 +13,7 @@ import {
   disableQualitySource,
   enableQualitySource,
   fetchPlaylistSources,
+  fetchQualityExemptions,
   fetchQualityResults,
   fetchQualitySources,
   fetchQualityStatus,
@@ -1887,7 +1888,33 @@ function ResultsTab({
   const [sources, setSources] = useState<{ id: string; name: string }[]>([]);
   const [detail, setDetail] = useState<QualityResult | null>(null);
   const [rerun, setRerun] = useState<QualityResult | null>(null);
+  /** 免检频道键 `gid/cid`。免检频道不能手动重新校验。 */
+  const [exemptKeys, setExemptKeys] = useState<Set<string>>(new Set());
   const requestSeq = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    const loadExemptions = () => {
+      fetchQualityExemptions()
+        .then((body) => {
+          if (!active) return;
+          setExemptKeys(
+            new Set((body.items ?? []).map((item) => `${item.gid}/${item.cid}`)),
+          );
+        })
+        .catch(() => {
+          // 读取失败时保留上次结果。
+        });
+    };
+    loadExemptions();
+    window.addEventListener('tv-buddy:quality-changed', loadExemptions);
+    return () => {
+      active = false;
+      window.removeEventListener('tv-buddy:quality-changed', loadExemptions);
+    };
+  }, []);
+
+  const isExempt = (item: QualityResult) => exemptKeys.has(`${item.gid}/${item.cid}`);
 
   useEffect(() => {
     setFilters({
@@ -2215,7 +2242,12 @@ function ResultsTab({
                             详情
                           </button>
                           {item.action === 'admitted' ? (
-                            <button className="chip" onClick={() => setRerun(item)}>
+                            <button
+                              className="chip"
+                              disabled={isExempt(item)}
+                              title={isExempt(item) ? '已免检，不参与质量检测' : undefined}
+                              onClick={() => setRerun(item)}
+                            >
                               重新校验
                             </button>
                           ) : null}
@@ -2276,6 +2308,8 @@ function ResultsTab({
               {detail.action === 'admitted' ? (
                 <button
                   className="ghost"
+                  disabled={isExempt(detail)}
+                  title={isExempt(detail) ? '已免检，不参与质量检测' : undefined}
                   onClick={() => {
                     setRerun(detail);
                     setDetail(null);

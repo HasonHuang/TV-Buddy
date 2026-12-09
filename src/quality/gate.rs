@@ -128,16 +128,17 @@ pub fn select_targets(
                 .map(|index| &config.groups[index])
         });
         let mut rules = candidate_rules(config, source, existing, target);
-        if existing.is_none()
-            && crate::quality::exempt::candidate(
-                source,
-                target,
-                &planned.source_group,
-                &planned.rule_key,
-            )
-            .is_some()
-        {
-            rules.enabled = false;
+        // 新候选没有物化频道。用计划键做完整分层判定，避免合成频道漏掉
+        // 源频道 / 源分组的显式「参与检测」。
+        if existing.is_none() {
+            rules.enabled = config.quality.enabled
+                && crate::quality::exempt::candidate(
+                    source,
+                    target,
+                    &planned.source_group,
+                    &planned.rule_key,
+                )
+                .is_none();
         }
         let gid = existing
             .map(|(group, _)| group.id.clone())
@@ -930,7 +931,7 @@ fn sync_key(candidate: &Candidate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::model::Group;
+    use crate::config::model::{Group, QualityOverride};
     use crate::quality::rules::EffectiveRules;
     use crate::subs::Trace;
     use crate::subscription::{PlannedChannel, PlannedGroup};
@@ -1164,6 +1165,38 @@ mod tests {
         assert_eq!(targets.url_changed.len(), 0);
         assert_eq!(targets.kept.len(), 1);
         assert_eq!(targets.kept[0].key, "c1");
+    }
+
+    #[test]
+    fn gate_source_channel_participate_overrides_source_exempt() {
+        let mut config = config_with_existing(&[]);
+        config.playlist.sources[0].quality = Some(QualityOverride {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        config.playlist.sources[0]
+            .quality_channels
+            .insert("c1".into(), true);
+        let plan = plan_with(&["c1"]);
+        let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
+        assert_eq!(targets.new.len(), 1, "源频道显式参与应探测");
+        assert!(targets.kept.is_empty());
+    }
+
+    #[test]
+    fn gate_source_group_participate_overrides_source_exempt() {
+        let mut config = config_with_existing(&[]);
+        config.playlist.sources[0].quality = Some(QualityOverride {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        config.playlist.sources[0]
+            .quality_groups
+            .insert("体育".into(), true);
+        let plan = plan_with(&["c1"]);
+        let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
+        assert_eq!(targets.new.len(), 1, "源分组显式参与应探测");
+        assert!(targets.kept.is_empty());
     }
 
     #[test]
