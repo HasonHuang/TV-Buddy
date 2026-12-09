@@ -193,8 +193,33 @@ impl Config {
                 group.origin = "manual".to_string();
             }
         }
+        for group in &mut self.groups {
+            if group
+                .quality
+                .as_ref()
+                .is_some_and(QualityOverride::is_empty)
+            {
+                group.quality = None;
+            }
+            for channel in &mut group.channels {
+                if channel
+                    .quality
+                    .as_ref()
+                    .is_some_and(QualityOverride::is_empty)
+                {
+                    channel.quality = None;
+                }
+            }
+        }
         for source in &mut self.playlist.sources {
             source.normalize();
+            if source
+                .quality
+                .as_ref()
+                .is_some_and(QualityOverride::is_empty)
+            {
+                source.quality = None;
+            }
         }
         for rule in &mut self.playlist.name_rules {
             rule.normalize();
@@ -1572,6 +1597,35 @@ pub fn normalize_daily_times(times: Vec<String>) -> Vec<String> {
     times
 }
 
+/// 清理质量三态映射：trim、删除空键与控制字符键、按键序确定性去重。
+fn normalize_toggle_map(map: BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    map.into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.trim();
+            if key.is_empty() || key.chars().any(char::is_control) {
+                return None;
+            }
+            Some((key.to_string(), value))
+        })
+        .collect()
+}
+
+impl QualityOverride {
+    /// 已知字段与 `extra` 都为空。用于归一清理空覆盖。
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.min_speed_mib.is_none()
+            && self.fallback_speed_mib.is_none()
+            && self.max_delay_ms.is_none()
+            && self.min_resolution.is_none()
+            && self.max_resolution.is_none()
+            && self.resolution_speed_map.is_none()
+            && self.host_cache.is_none()
+            && self.stale_keep_secs.is_none()
+            && self.extra.is_empty()
+    }
+}
+
 /// 源级名称规则。按序首条命中。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1698,6 +1752,12 @@ pub struct PlaylistSource {
     /// 规则键 → 频道级名称与输出动作。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub channel_overrides: BTreeMap<String, ChannelOverride>,
+    /// 上游原分组名 → 质量检测三态。true 参与，false 免检，缺键继承。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quality_groups: BTreeMap<String, bool>,
+    /// 频道规则键 → 质量检测三态。true 参与，false 免检，缺键继承。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quality_channels: BTreeMap<String, bool>,
     /// 源级质量规则覆盖。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityOverride>,
@@ -1785,6 +1845,8 @@ impl PlaylistSource {
             }
         }
         self.channel_overrides = normalized;
+        self.quality_groups = normalize_toggle_map(std::mem::take(&mut self.quality_groups));
+        self.quality_channels = normalize_toggle_map(std::mem::take(&mut self.quality_channels));
     }
 }
 
@@ -1818,6 +1880,8 @@ impl Default for PlaylistSource {
             merge_new: BTreeMap::new(),
             name_rules: Vec::new(),
             channel_overrides: BTreeMap::new(),
+            quality_groups: BTreeMap::new(),
+            quality_channels: BTreeMap::new(),
             quality: None,
             extra: Extra::new(),
         }
@@ -2809,5 +2873,74 @@ mod tests {
                 .and_then(|q| q.min_speed_mib),
             Some(3.0)
         );
+    }
+
+    #[test]
+    fn quality_toggle_maps_normalize_and_clear_empty_overrides() {
+        let mut config = Config::default();
+        let mut source = PlaylistSource {
+            id: "s".into(),
+            ..PlaylistSource::default()
+        };
+        source.quality_groups.insert("  央视  ".into(), false);
+        source.quality_groups.insert("bad\u{7}".into(), false);
+        source.quality_groups.insert("".into(), false);
+        source
+            .quality_channels
+            .insert("id:cctv1#abcd1234".into(), false);
+        source.quality = Some(QualityOverride::default());
+        source
+            .extra
+            .insert("note".into(), serde_json::Value::from("keep"));
+        config.playlist.sources.push(source);
+        config.groups.push(Group {
+            id: "g".into(),
+            quality: Some(QualityOverride::default()),
+            channels: vec![Channel {
+                id: "c".into(),
+                quality: Some(QualityOverride::default()),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        config.normalize();
+        let source = &config.playlist.sources[0];
+        assert_eq!(source.quality_groups.get("央视"), Some(&false));
+        assert_eq!(source.quality_groups.len(), 1);
+        assert_eq!(
+            source.quality_channels.get("id:cctv1#abcd1234"),
+            Some(&false)
+        );
+        assert!(source.quality.is_none());
+        assert_eq!(
+            source.extra.get("note").and_then(|v| v.as_str()),
+            Some("keep")
+        );
+        assert!(config.groups[0].quality.is_none());
+        assert!(config.groups[0].channels[0].quality.is_none());
+    }
+
+    #[test]
+    fn quality_overrides_round_trip_with_thresholds() {
+        let mut source = PlaylistSource {
+            id: "s".into(),
+            ..PlaylistSource::default()
+        };
+        source.quality = Some(QualityOverride {
+            enabled: Some(false),
+            min_speed_mib: Some(1.5),
+            ..QualityOverride::default()
+        });
+        source.quality_groups.insert("央视".into(), true);
+        source
+            .quality_channels
+            .insert("id:cctv1#abcd1234".into(), false);
+        let json = serde_json::to_value(&source).expect("序列化");
+        assert_eq!(json["quality"]["min_speed_mib"], 1.5);
+        assert_eq!(json["quality_groups"]["央视"], true);
+        assert_eq!(json["quality_channels"]["id:cctv1#abcd1234"], false);
+        let decoded: PlaylistSource = serde_json::from_value(json).expect("解析");
+        assert_eq!(decoded.quality_groups.len(), 1);
+        assert_eq!(decoded.quality_channels.len(), 1);
     }
 }

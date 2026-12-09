@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { ApiError } from '../api';
+import { ApiError, fetchQualityStatus } from '../api';
 import type { Source } from '../playlist';
 import { syncModeOptions } from '../modes';
 import { DailyTimesInput } from '../daily-times';
@@ -15,10 +15,17 @@ import {
   Field,
   Modal,
   NumberBox,
+  QualityChoice,
   Select,
   Switch,
   useToast,
 } from '../ui';
+import {
+  inheritQualityLabel,
+  qualityModeOf,
+  qualityWithEnabled,
+  type GlobalQuality,
+} from '../quality-override';
 import { GroupsChannels } from './groups-channels';
 import {
   cleanSource,
@@ -169,6 +176,7 @@ export function SourceWorkspace({
   );
   const [contentBusy, setContentBusy] = useState(false);
   const { node, ok, err } = useToast();
+  const [globalQuality, setGlobalQuality] = useState<GlobalQuality>('loading');
   const draftKey = useRef(isNew ? `new:${newUid()}` : '');
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -239,6 +247,28 @@ export function SourceWorkspace({
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
+
+  // 源级「继承」要显示全局开关状态。质量页改动后刷新。
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      fetchQualityStatus()
+        .then((status) => {
+          if (cancelled) return;
+          const enabled = status.enabled ?? status.quality_enabled;
+          setGlobalQuality(enabled ? 'on' : 'off');
+        })
+        .catch(() => {
+          if (!cancelled) setGlobalQuality('unknown');
+        });
+    };
+    load();
+    window.addEventListener('tv-buddy:quality-changed', load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('tv-buddy:quality-changed', load);
+    };
+  }, []);
 
   // 保存并同步成功后回到列表。用户若在保存期间继续编辑，就留在这里。
   useEffect(() => {
@@ -328,6 +358,12 @@ export function SourceWorkspace({
           return `分组「${group}」的组内白名单规则超过 512 字节`;
         }
       }
+    }
+    if (Object.keys(draft.quality_groups ?? {}).length > 2000) {
+      return '源分组质量设置超过 2000 条';
+    }
+    if (Object.keys(draft.quality_channels ?? {}).length > 5000) {
+      return '源频道质量设置超过 5000 条';
     }
     const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
     const ownTimes = draft.sync_daily_times ?? [];
@@ -454,6 +490,39 @@ export function SourceWorkspace({
     [counts, snapshot],
   );
 
+  // 失效质量设置：只做可靠判断。快照未就绪或行不完整时不给清除入口。
+  const allRowsComplete = Boolean(
+    allScope && !allScope.truncated && allScope.rows.length === allScope.total,
+  );
+  const channelKeysTotal = Object.keys(draft.quality_channels ?? {}).length;
+  const orphanGroups = useMemo(() => {
+    if (hook.status !== 'ready' || !hook.dataCurrent) return [] as string[];
+    const known = new Set(groups.map((group) => group.original));
+    return Object.keys(draft.quality_groups ?? {}).filter(
+      (key) => key.trim() !== '' && !known.has(key),
+    );
+  }, [hook.status, hook.dataCurrent, groups, draft.quality_groups]);
+  const channelsReliable =
+    hook.status === 'ready' && hook.dataCurrent && allRowsComplete;
+  const orphanChannels = useMemo(() => {
+    if (!channelsReliable) return [] as string[];
+    const known = new Set((allScope?.rows ?? []).map((row) => row.key));
+    return Object.keys(draft.quality_channels ?? {}).filter(
+      (key) => key.trim() !== '' && !known.has(key),
+    );
+  }, [channelsReliable, allScope, draft.quality_channels]);
+  const [confirmOrphans, setConfirmOrphans] = useState(false);
+  const clearOrphans = () => {
+    const nextGroups = { ...(draft.quality_groups ?? {}) };
+    for (const key of orphanGroups) delete nextGroups[key];
+    const nextChannels = { ...(draft.quality_channels ?? {}) };
+    for (const key of orphanChannels) delete nextChannels[key];
+    const count = orphanGroups.length + orphanChannels.length;
+    patch({ quality_groups: nextGroups, quality_channels: nextChannels });
+    setConfirmOrphans(false);
+    ok(`已清除 ${count} 项失效质量设置，保存后生效`);
+  };
+
   const tabItems = TABS.map((item) => ({
     ...item,
     badge:
@@ -548,7 +617,19 @@ export function SourceWorkspace({
         ) : null}
 
         {tab === 'channels' ? (
-          <GroupsChannels
+          <>
+            {orphanGroups.length > 0 ||
+            orphanChannels.length > 0 ||
+            (channelKeysTotal > 0 && !channelsReliable) ? (
+              <OrphanQualityNotice
+                groups={orphanGroups}
+                channels={orphanChannels}
+                channelKeys={channelKeysTotal}
+                channelsReliable={channelsReliable}
+                onClear={() => setConfirmOrphans(true)}
+              />
+            ) : null}
+            <GroupsChannels
             draft={draft}
             groups={groups}
             rows={rows}
@@ -562,8 +643,15 @@ export function SourceWorkspace({
             onSelect={setSelectedGroup}
             onDraft={patch}
             onOverrides={(next) => patch({ channel_overrides: next })}
+            qualityGroups={draft.quality_groups ?? {}}
+            qualityChannels={draft.quality_channels ?? {}}
+            onQualityGroups={(next) => patch({ quality_groups: next })}
+            onQualityChannels={(next) => patch({ quality_channels: next })}
+            qualityReadOnly={draft.mode !== 'sync'}
             onNotice={ok}
-          />
+            onError={setSaveError}
+            />
+          </>
         ) : null}
 
         {tab === 'names' ? (
@@ -598,6 +686,7 @@ export function SourceWorkspace({
             patch={patch}
             snapshot={snapshot}
             saving={saving}
+            globalQuality={globalQuality}
             backfillCount={backfillCount}
             globalDailyTimes={globalDailyTimes}
             onBackfill={() =>
@@ -675,7 +764,72 @@ export function SourceWorkspace({
         </Modal>
       ) : null}
 
+      {confirmOrphans ? (
+        <Confirm
+          title="清除失效质量设置？"
+          text="这些键未命中当前源的频道或分组。只删除质量设置，不影响频道本身。保存后生效。"
+          confirmText="清除失效项"
+          tone="danger"
+          onCancel={() => setConfirmOrphans(false)}
+          onConfirm={clearOrphans}
+        />
+      ) : null}
+
       {node}
+    </div>
+  );
+}
+
+/** 失效质量设置提示。只在快照足够可靠时允许清除。 */
+function OrphanQualityNotice({
+  groups,
+  channels,
+  channelKeys,
+  channelsReliable,
+  onClear,
+}: {
+  groups: string[];
+  channels: string[];
+  channelKeys: number;
+  channelsReliable: boolean;
+  onClear: () => void;
+}) {
+  const total = groups.length + channels.length;
+  const pendingHint = channelKeys > 0 && !channelsReliable;
+  return (
+    <div className="card orphan-quality">
+      <div className="card-head">
+        <div className="card-head-text">
+          <h2>
+            {total > 0 ? `有 ${total} 项质量设置未命中当前源` : '尚不能检查失效频道'}
+          </h2>
+        </div>
+        {total > 0 && channelsReliable ? (
+          <div className="card-actions">
+            <button className="ghost" onClick={onClear}>
+              清除失效项
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {groups.slice(0, 5).map((key) => (
+        <p className="hint" key={`group:${key}`} dir="auto">
+          分组「{key}」不在当前清单中。
+        </p>
+      ))}
+      {groups.length > 5 ? (
+        <p className="hint">还有 {groups.length - 5} 个失效分组。</p>
+      ) : null}
+      {channels.slice(0, 5).map((key) => (
+        <p className="hint mono" key={`channel:${key}`} dir="auto">
+          频道键 {key} 未命中。
+        </p>
+      ))}
+      {channels.length > 5 ? (
+        <p className="hint">还有 {channels.length - 5} 个失效频道。</p>
+      ) : null}
+      {pendingHint ? <p className="hint">重新读取预检后可检查失效频道。</p> : null}
+      <p className="hint">清除只删除质量设置，不影响频道本身；保存后生效。</p>
     </div>
   );
 }
@@ -742,6 +896,7 @@ function SyncSection({
   patch,
   snapshot,
   saving,
+  globalQuality,
   backfillCount,
   globalDailyTimes,
   onBackfill,
@@ -751,15 +906,27 @@ function SyncSection({
   patch: (value: Partial<EditableSource>) => void;
   snapshot: import('./model').StoredSnapshot | null;
   saving: boolean;
+  globalQuality: GlobalQuality;
   backfillCount: number;
   globalDailyTimes: string[];
   onBackfill: () => void;
   onSaveSync: () => void;
 }) {
   if (draft.mode !== 'sync') {
-    return <Empty text="聚合源不支持同步。切换到托管后可配置同步。" />;
+    return (
+      <>
+        <Empty text="聚合源不支持同步。切换到托管后可配置同步。" />
+        <QualityCard
+          draft={draft}
+          patch={patch}
+          globalQuality={globalQuality}
+          readOnly
+        />
+      </>
+    );
   }
   return (
+    <>
     <Card title="同步" note="调度、播放模式与同步差异。">
       <div className="form-grid">
         <Field label="调度" hint={draft.schedule === 'inherit' ? '使用全局设置' : undefined}>
@@ -886,6 +1053,61 @@ function SyncSection({
           </button>
         </div>
       </div>
+    </Card>
+    <QualityCard draft={draft} patch={patch} globalQuality={globalQuality} />
+    </>
+  );
+}
+
+/**
+ * 源级质量三态。
+ *
+ * 免检只在质量路径生效：不探测、不移出、不下线。
+ * 更具体的分组或频道可以覆盖本值。
+ */
+function QualityCard({
+  draft,
+  patch,
+  globalQuality,
+  readOnly = false,
+}: {
+  draft: EditableSource;
+  patch: (value: Partial<EditableSource>) => void;
+  globalQuality: GlobalQuality;
+  readOnly?: boolean;
+}) {
+  const mode = qualityModeOf(draft.quality);
+  const current =
+    mode === ''
+      ? inheritQualityLabel(globalQuality)
+      : mode === 'on'
+        ? '参与检测（来源：源）'
+        : '免检（来源：源）';
+  return (
+    <Card
+      title="质量检测"
+      note="源级默认。分组与频道可以单独覆盖。"
+      actions={
+        <a className="chip" href="#/quality/rules">
+          打开质量校验规则
+        </a>
+      }
+    >
+      <Field
+        label="质量检测"
+        hint={
+          readOnly
+            ? '聚合源不使用质量检测；切换到托管后生效。'
+            : '免检的频道不探测、不移出、不下线。更具体的分组或频道可强制参与；分组与频道上的设置会覆盖这里。'
+        }
+      >
+        <QualityChoice
+          value={mode}
+          disabled={readOnly}
+          onChange={(next) => patch({ quality: qualityWithEnabled(draft.quality, next) })}
+        />
+      </Field>
+      <p className="hint">当前：{current}</p>
     </Card>
   );
 }

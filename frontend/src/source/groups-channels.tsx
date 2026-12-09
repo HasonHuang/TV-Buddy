@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 
 import type { ChannelOverride, PreviewChannel, PreviewGroup } from '../api';
+import { Icon } from '../icons';
 import { Badge, Confirm, Field, Loading, Select } from '../ui';
 import {
   displayGroupOf,
@@ -10,6 +11,7 @@ import {
   mapText,
   ownValue,
   parseMap,
+  setQualityToggle,
   targetModeOf,
   unlistedModeOf,
   type EditableSource,
@@ -64,7 +66,13 @@ export function GroupsChannels({
   onSelect,
   onDraft,
   onOverrides,
+  qualityGroups,
+  qualityChannels,
+  onQualityGroups,
+  onQualityChannels,
+  qualityReadOnly,
   onNotice,
+  onError,
 }: {
   draft: EditableSource;
   groups: PreviewGroup[];
@@ -79,10 +87,20 @@ export function GroupsChannels({
   onSelect: (group: string | null) => void;
   onDraft: (patch: Partial<EditableSource>) => void;
   onOverrides: (next: Record<string, ChannelOverride>) => void;
+  /** 源分组 → 参与 / 免检。缺键 = 继承。 */
+  qualityGroups: Record<string, boolean>;
+  /** 源频道规则键 → 参与 / 免检。缺键 = 继承。 */
+  qualityChannels: Record<string, boolean>;
+  onQualityGroups: (next: Record<string, boolean>) => void;
+  onQualityChannels: (next: Record<string, boolean>) => void;
+  /** 聚合源只读。 */
+  qualityReadOnly?: boolean;
   onNotice: (message: string) => void;
+  onError: (message: string) => void;
 }) {
   const [groupQuery, setGroupQuery] = useState('');
   const [pendingMap, setPendingMap] = useState<string | null>(null);
+  const [groupSelected, setGroupSelected] = useState<Set<string>>(new Set());
 
   const displayGroups = useMemo(
     () => buildDisplayGroups(draft, groups, existingGroups),
@@ -113,6 +131,48 @@ export function GroupsChannels({
   const dropAll =
     groups.length > 0 &&
     groups.every((group) => displayGroups.get(group.original) === null);
+
+  // 分组集合变化时，丢弃已不存在的选择。
+  useEffect(() => {
+    setGroupSelected((current) => {
+      if (current.size === 0) return current;
+      const valid = new Set(groups.map((group) => group.original));
+      const next = new Set<string>();
+      for (const key of current) if (valid.has(key)) next.add(key);
+      return next.size === current.size ? current : next;
+    });
+  }, [groups]);
+
+  const qualityOfGroup = (key: string): boolean | undefined =>
+    Object.prototype.hasOwnProperty.call(qualityGroups, key) ? qualityGroups[key] : undefined;
+
+  const toggleGroupSelected = (key: string) => {
+    setGroupSelected((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const applyGroupQuality = (value: boolean | null) => {
+    if (qualityReadOnly) {
+      onError('聚合源不使用质量检测；切换到托管后生效。');
+      return;
+    }
+    if (groupSelected.size === 0) return;
+    const count = groupSelected.size;
+    let next = { ...qualityGroups };
+    for (const key of groupSelected) next = setQualityToggle(next, key, value);
+    if (value !== null && Object.keys(next).length > 2000) {
+      onError('源分组质量设置将超过 2000 条，已取消。请减少选择。');
+      return;
+    }
+    onQualityGroups(next);
+    setGroupSelected(new Set());
+    const label = value === false ? '免检' : value === true ? '强制参与检测' : '恢复继承';
+    onNotice(`分组质量检测已设为${label}：${count} 组`);
+  };
 
   const deleteGroupKeys = (name: string, source: EditableSource): EditableSource => {
     const groupMap = { ...source.group_map };
@@ -310,6 +370,43 @@ export function GroupsChannels({
             <span>全部频道</span>
             <span className="group-count">{groups.reduce((sum, group) => sum + group.total, 0)}</span>
           </button>
+          {groupSelected.size > 0 ? (
+            <div className="batch-bar group-batch" role="region" aria-label="分组批量操作">
+              <div className="batch-info">
+                <Icon name="check" size={14} />
+                <span aria-live="polite">已选 {groupSelected.size} 组</span>
+              </div>
+              <div className="batch-row">
+                <button
+                  className="chip"
+                  disabled={disabled || qualityReadOnly}
+                  onClick={() => applyGroupQuality(false)}
+                >
+                  免检所选
+                </button>
+                <button
+                  className="chip"
+                  disabled={disabled || qualityReadOnly}
+                  onClick={() => applyGroupQuality(true)}
+                >
+                  强制参与所选
+                </button>
+                <button
+                  className="chip"
+                  disabled={disabled || qualityReadOnly}
+                  onClick={() => applyGroupQuality(null)}
+                >
+                  恢复继承
+                </button>
+                <button className="chip" onClick={() => setGroupSelected(new Set())}>
+                  清除选择
+                </button>
+              </div>
+              {qualityReadOnly ? (
+                <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
+              ) : null}
+            </div>
+          ) : null}
           {filteredGroups.map((group) => {
             const target = displayGroups.get(group.original);
             const label = group.original.trim() || '（无分组）';
@@ -317,34 +414,54 @@ export function GroupsChannels({
             const mapped = target !== null && target !== group.original;
             const primary = mapped ? targetLabel : label;
             const whitelist = draft.group_include[group.original]?.length ?? 0;
+            const quality = qualityOfGroup(group.original);
+            const emptyName = group.original.trim() === '';
             const title = mapped
               ? `${label} → ${targetLabel}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`
               : target === null
                 ? `${label}（丢弃）`
                 : `${label}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`;
             return (
-              <button
+              <div
+                className={`group-row${selected === group.original ? ' active' : ''}`}
                 key={group.original}
-                className={`group-item${selected === group.original ? ' active' : ''}`}
-                aria-pressed={selected === group.original}
-                aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条${
-                  whitelist > 0 ? `，组内白名单 ${whitelist} 条` : ''
-                }`}
-                onClick={() => onSelect(group.original)}
               >
-                <span className="group-name" title={title} dir="auto">
-                  {primary}
-                </span>
-                <span className="group-tail">
-                  {whitelist > 0 ? (
-                    <span className="group-flag" title={`组内白名单 ${whitelist} 条规则`}>
-                      白
-                    </span>
-                  ) : null}
-                  {target === null ? <Badge tone="warn">丢弃</Badge> : null}
-                  <span className="group-count">{group.total}</span>
-                </span>
-              </button>
+                <input
+                  type="checkbox"
+                  className="group-check"
+                  aria-label={`批量选择分组 ${label}（${group.total} 个频道）`}
+                  checked={groupSelected.has(group.original)}
+                  disabled={disabled || qualityReadOnly || emptyName}
+                  title={emptyName ? '无分组频道请用频道级设置' : undefined}
+                  onChange={() => toggleGroupSelected(group.original)}
+                />
+                <button
+                  className={`group-item${selected === group.original ? ' active' : ''}`}
+                  aria-pressed={selected === group.original}
+                  aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条${
+                    whitelist > 0 ? `，组内白名单 ${whitelist} 条` : ''
+                  }`}
+                  onClick={() => onSelect(group.original)}
+                >
+                  <span className="group-name" title={title} dir="auto">
+                    {primary}
+                  </span>
+                  <span className="group-tail">
+                    {whitelist > 0 ? (
+                      <span className="group-flag" title={`组内白名单 ${whitelist} 条规则`}>
+                        白
+                      </span>
+                    ) : null}
+                    {target === null ? <Badge tone="warn">丢弃</Badge> : null}
+                    <span className="group-count">{group.total}</span>
+                  </span>
+                </button>
+                {quality === false ? (
+                  <Badge tone="muted">免检</Badge>
+                ) : quality === true ? (
+                  <Badge tone="info">参与检测</Badge>
+                ) : null}
+              </div>
             );
           })}
           {groups.length === 0 ? <p className="muted">读取频道后显示分组。</p> : null}
@@ -499,6 +616,10 @@ export function GroupsChannels({
                 }
               }}
               onNotice={onNotice}
+              qualityChannels={qualityChannels}
+              onQualityChannels={onQualityChannels}
+              qualityReadOnly={qualityReadOnly}
+              onError={onError}
             />
           )}
         </section>

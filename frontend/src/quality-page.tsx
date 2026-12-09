@@ -58,7 +58,7 @@ const ACTION_LABEL: Record<string, string> = {
   rejected: '拒绝',
   removed: '移出',
   kept: '保留',
-  hidden: '下线',
+  hidden: '失败隐藏',
   source_removed: '源移除',
   held: '暂停准入',
   removal_paused: '暂停移出',
@@ -475,13 +475,67 @@ function speedRowsToMap(rows: SpeedRow[]): Record<string, number> {
   return map;
 }
 
-function overrideFields(value: unknown): string {
-  if (!value || typeof value !== 'object') return '';
-  return Object.entries(value as Cfg)
-    .filter(([, item]) => item !== null && item !== undefined)
-    .map(([key]) => OVERRIDE_LABEL[key] ?? key)
-    .join('、');
+/** 覆盖值 → 可读文本。输出值，不只输出字段名。 */
+function overrideValueText(key: string, value: unknown): string {
+  switch (key) {
+    case 'min_speed_mib':
+      return `最低速率 ${String(value)} MiB/s`;
+    case 'fallback_speed_mib':
+      return `兜底速率 ${String(value)} MiB/s`;
+    case 'max_delay_ms':
+      return `最大延迟 ${String(value)} ms`;
+    case 'min_resolution':
+      return `最低分辨率 ${String(value)}`;
+    case 'max_resolution':
+      return `最高分辨率 ${String(value)}`;
+    case 'resolution_speed_map': {
+      const map =
+        value && typeof value === 'object' ? Object.entries(value as Record<string, number>) : [];
+      return `分辨率速率表 ${map.map(([label, speed]) => `${label}=${speed}`).join(' ')}`;
+    }
+    case 'host_cache':
+      return `Host 缓存 ${value === false ? '关' : '开'}`;
+    case 'stale_keep_secs':
+      return `失败宽限 ${String(value)} 秒`;
+    default:
+      return `${OVERRIDE_LABEL[key] ?? key} ${String(value)}`;
+  }
 }
+
+/** 质量三态值 → 列文本。 */
+function qualityModeText(value: unknown): string {
+  if (value === true) return '参与检测';
+  if (value === false) return '免检';
+  return '继承';
+}
+
+/** 覆盖对象 → 质量检测列与阈值摘要列。 */
+function overrideSummary(value: unknown): { mode: string; thresholds: string } {
+  if (!value || typeof value !== 'object') {
+    return { mode: '继承', thresholds: '继承' };
+  }
+  const entries = Object.entries(value as Cfg).filter(
+    ([, item]) => item !== null && item !== undefined,
+  );
+  const enabled = entries.find(([key]) => key === 'enabled')?.[1];
+  const thresholds = entries
+    .filter(([key]) => key !== 'enabled')
+    .map(([key, item]) => overrideValueText(key, item))
+    .join('、');
+  return {
+    mode: qualityModeText(enabled),
+    thresholds: thresholds || '继承',
+  };
+}
+
+type OverrideRow = {
+  key: string;
+  scope: string;
+  target: string;
+  mode: string;
+  thresholds: string;
+  layer: string;
+};
 
 /** 顶部状态条：所有标签共用，显示开关、调度、进度与告警。 */
 function QualityStatusBar({
@@ -725,6 +779,13 @@ function OverviewTab({
           <div className="v">{status.counts.sources}</div>
           <div className="hint">已配置的同步源</div>
         </div>
+        {typeof status.counts.exempt === 'number' ? (
+          <div className="stat">
+            <div className="k">免检频道</div>
+            <div className="v">{status.counts.exempt}</div>
+            <div className="hint">不探测、不移出；含手工频道保留</div>
+          </div>
+        ) : null}
       </div>
       <div className="quality-overview-grid">
         <div className="quality-overview-main">
@@ -1010,42 +1071,75 @@ function RulesTab({
     }
   };
 
-  const overrideRows = useMemo(() => {
+  const overrideRows = useMemo<OverrideRow[]>(() => {
     if (!draft) return [];
-    const rows: { layer: string; scope: string; fields: string }[] = [];
+    const rows: OverrideRow[] = [];
+    const toggleMap = (value: unknown): [string, unknown][] =>
+      value && typeof value === 'object' ? Object.entries(value as Cfg) : [];
     const sources = Array.isArray(getPath(draft, 'playlist.sources'))
       ? (getPath(draft, 'playlist.sources') as Cfg[])
       : [];
     for (const source of sources) {
-      const fields = overrideFields(source.quality);
-      if (fields) {
+      const sourceId = String(source.id ?? '');
+      const name = String(source.name || source.id || '未命名');
+      const summary = overrideSummary(source.quality);
+      if (summary.mode !== '继承' || summary.thresholds !== '继承') {
         rows.push({
+          key: `source:${sourceId}`,
+          scope: '源',
+          target: name,
+          mode: summary.mode,
+          thresholds: summary.thresholds,
           layer: '源',
-          scope: String(source.name || source.id || '未命名'),
-          fields,
+        });
+      }
+      for (const [group, value] of toggleMap(source.quality_groups)) {
+        rows.push({
+          key: `source-group:${sourceId}:${group}`,
+          scope: '源分组',
+          target: `${name} / ${group}`,
+          mode: qualityModeText(value),
+          thresholds: '继承',
+          layer: '源分组',
+        });
+      }
+      for (const [channel, value] of toggleMap(source.quality_channels)) {
+        rows.push({
+          key: `source-channel:${sourceId}:${channel}`,
+          scope: '源频道',
+          target: `${name} / ${channel}`,
+          mode: qualityModeText(value),
+          thresholds: '继承',
+          layer: '源频道',
         });
       }
     }
     const groups = Array.isArray(draft.groups) ? (draft.groups as Cfg[]) : [];
     for (const group of groups) {
-      const fields = overrideFields(group.quality);
-      if (fields) {
+      const groupName = String(group.name || group.id || '未命名');
+      const summary = overrideSummary(group.quality);
+      if (summary.mode !== '继承' || summary.thresholds !== '继承') {
         rows.push({
+          key: `group:${String(group.id ?? groupName)}`,
+          scope: '分组',
+          target: groupName,
+          mode: summary.mode,
+          thresholds: summary.thresholds,
           layer: '分组',
-          scope: String(group.name || group.id || '未命名'),
-          fields,
         });
       }
       const channels = Array.isArray(group.channels) ? (group.channels as Cfg[]) : [];
       for (const channel of channels) {
-        const channelFields = overrideFields(channel.quality);
-        if (channelFields) {
-          rows.push({
-            layer: '频道',
-            scope: `${String(group.name || group.id)} / ${String(channel.name || channel.id)}`,
-            fields: channelFields,
-          });
-        }
+        const channelSummary = overrideSummary(channel.quality);
+        if (channelSummary.mode === '继承' && channelSummary.thresholds === '继承') continue;
+        rows.push({
+          key: `channel:${String(group.id ?? groupName)}:${String(channel.id ?? '')}`,
+          scope: '频道',
+          target: `${groupName} / ${String(channel.name || channel.id)}`,
+          mode: channelSummary.mode,
+          thresholds: channelSummary.thresholds,
+          layer: '频道',
+        });
       }
     }
     return rows;
@@ -1527,9 +1621,9 @@ function RulesTab({
           </Field>
           <h3 className="quality-section-title">其他</h3>
           <Field
-            label="手工下线宽限"
-            tip="只对开启「探测失败下线」的手工频道生效。失败后超过该时长才从订阅隐藏。同步源频道立即移出。"
-            hint="秒，0 = 立即下线，最多 86400"
+            label="手工频道隐藏宽限"
+            tip="只对参与质量检测且开启失败隐藏的手工频道生效。失败后超过该时长才从订阅隐藏。同步源频道立即移出。"
+            hint="秒，0 = 立即隐藏，最多 86400"
           >
             <NumberInput
               min={0}
@@ -1682,24 +1776,31 @@ function RulesTab({
           </Field>
         </div>
       </div>
-      <Card title="覆盖表" note="只列出配置了覆盖的层级；字段顺序为 频道 > 分组 > 源 > 全局">
+      <Card
+        title="覆盖与免检"
+        note="免检按就近覆盖：频道 > 源频道 > 分组 > 源分组 > 源。更具体层级优先。"
+      >
         {overrideRows.length === 0 ? (
-          <Empty text="没有来源、分组或频道覆盖" icon="settings" />
+          <Empty text="还没有覆盖或免检设置。到订阅源或分组页勾选频道。" icon="settings" />
         ) : (
           <table className="table">
             <thead>
               <tr>
-                <th>层级</th>
                 <th>范围</th>
-                <th>覆盖字段</th>
+                <th>对象</th>
+                <th>质量检测</th>
+                <th>阈值摘要</th>
+                <th>来源</th>
               </tr>
             </thead>
             <tbody>
               {overrideRows.map((row) => (
-                <tr key={`${row.layer}-${row.scope}`}>
-                  <td>{row.layer}</td>
+                <tr key={row.key}>
                   <td>{row.scope}</td>
-                  <td>{row.fields}</td>
+                  <td dir="auto">{row.target}</td>
+                  <td>{row.mode}</td>
+                  <td>{row.thresholds}</td>
+                  <td>{row.layer}</td>
                 </tr>
               ))}
             </tbody>
@@ -1987,7 +2088,7 @@ function ResultsTab({
               { value: 'admitted', label: '已准入' },
               { value: 'rejected', label: '未准入' },
               { value: 'removed', label: '已移出' },
-              { value: 'hidden', label: '已下线' },
+              { value: 'hidden', label: '失败隐藏' },
               { value: 'kept', label: '已保留' },
               { value: 'source_removed', label: '源已移除' },
               { value: 'held', label: '暂停准入' },
@@ -2307,7 +2408,7 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
     try {
       const quality = { ...(config.quality ?? {}), enabled: next };
       await updatePlaylistSource(item.id, { ...config, quality });
-      await change(next ? '门控已开启' : '门控已关闭');
+      await change(next ? '源级门控已开启（本源默认）' : '源级门控已关闭（本源默认）');
       setGateOff(null);
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
@@ -2442,7 +2543,7 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
                 <tr>
                   <th>来源</th>
                   <th>状态</th>
-                  <th>门控</th>
+                  <th title="只表示源级默认；更具体的分组或频道可覆盖">源级门控</th>
                   <th>最近阶段</th>
                   <th className="right">准入</th>
                   <th className="right">移出</th>
@@ -3045,7 +3146,7 @@ export function QualityPage({
           text={
             status?.enabled
               ? '启用状态下，校验失败的频道会立即移出分组。已移出的频道需要重新同步源才能恢复。'
-              : '质量校验已停用。本次只测量，不改变分组与订阅。'
+              : '质量校验已停用。本次只测量，不改变分组与订阅。免检频道不会被测量。'
           }
           confirmText="开始校验"
           onCancel={() => setConfirmRun(false)}

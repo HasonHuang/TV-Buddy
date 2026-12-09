@@ -124,10 +124,9 @@ pub fn due_targets(
                 if !source.enabled {
                     continue;
                 }
-                // 源门控关闭时，该源不参与周期移出，即使分组或频道覆盖开启规则。
-                if source.quality.as_ref().and_then(|quality| quality.enabled) == Some(false) {
-                    continue;
-                }
+            }
+            if crate::quality::exempt::channel_with_source(source, group, channel).is_some() {
+                continue;
             }
             let rules = effective_rules(config, group, channel);
             if !measure_only && !rules.enabled {
@@ -243,9 +242,6 @@ pub fn removal_allowed(config: &Config, removal: &Removal) -> bool {
     let Some(source) = source_of(config, channel) else {
         return false;
     };
-    if source.quality.as_ref().and_then(|quality| quality.enabled) == Some(false) {
-        return false;
-    }
     source.enabled && effective_rules(config, group, channel).enabled
 }
 
@@ -714,11 +710,8 @@ fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
                 .filter(move |channel| scope_matches(scope, group, channel))
                 .filter(|channel| !channel.source_id.is_empty() && channel.sync_follow)
                 .filter(|channel| {
-                    source_of(config, channel).is_some_and(|source| {
-                        source.enabled
-                            && source.quality.as_ref().and_then(|quality| quality.enabled)
-                                != Some(false)
-                    }) && effective_rules(config, group, channel).enabled
+                    source_of(config, channel).is_some_and(|source| source.enabled)
+                        && effective_rules(config, group, channel).enabled
                 })
         })
         .count()
@@ -1032,7 +1025,7 @@ mod tests {
             enabled: Some(true),
             ..Default::default()
         });
-        assert!(!removal_allowed(&config, &removal), "源门控关闭后不得移出");
+        assert!(removal_allowed(&config, &removal), "分组强制参与时允许移出");
     }
 
     #[test]
@@ -1066,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_source_gate_skips_periodic_checks() {
+    fn group_participate_overrides_source_exempt() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
         let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
         let mut config = config_with_sync_channel();
@@ -1090,11 +1083,11 @@ mod tests {
         )
         .expect("到期目标")
         .items;
-        assert!(due.is_empty(), "源门控关闭后不得周期移出");
+        assert_eq!(due.len(), 1, "分组强制参与时仍应校验");
         assert_eq!(
             guard_base_channels(&config, &RunScope::All),
-            0,
-            "源门控关闭的频道不计入安全阀基数"
+            1,
+            "强制参与的频道计入安全阀基数"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

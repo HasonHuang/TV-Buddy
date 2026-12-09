@@ -149,7 +149,7 @@ pub fn effective_rules(config: &Config, group: &Group, channel: &Channel) -> Eff
     let rules = &config.quality.rules;
 
     let enabled = config.quality.enabled
-        && pick(channel_q, group_q, source_q, |quality| quality.enabled).unwrap_or(true);
+        && crate::quality::exempt::channel_with_source(source, group, channel).is_none();
 
     EffectiveRules {
         enabled,

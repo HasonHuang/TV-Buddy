@@ -634,3 +634,53 @@
 | `frontend/src/groups.tsx` | 来源徽章、固定、detach |
 | `frontend/src/api.ts` | `putConfig`、`revision`、`409` |
 | `scripts/smoke-subsync.sh` | 冒烟脚本 |
+
+## 10 源分组与源频道免检
+
+### 10.1 配置
+
+`[[playlist.sources]]` 的两个映射控制同步门控。
+
+| 字段 | 键 | 作用 |
+| --- | --- | --- |
+| `quality_groups` | 上游原分组名 | 该组新候选是否探测。 |
+| `quality_channels` | 频道规则键 | 该频道新候选是否探测。 |
+
+值为 `true` / `false`。缺键继承。
+
+### 10.2 计划阶段
+
+`plan()` 必须为每个频道填 `rule_key`。
+
+- 有名称规则时，现有的规则键不变。
+- 无名称规则时，改为 `naming::rule_key(item.entry, &item.original)`。
+- 不填时，默认源的新候选无法命中 `quality_channels`。
+
+### 10.3 门控阶段
+
+`select_targets` 只对新候选调用 `exempt::candidate`。
+
+- 免检候选进入 `kept`。
+- 不探测。
+- 不移出。
+- 不计入安全阀基数。
+
+已有频道与 URL 变化使用 `effective_rules`。这样可以读到频道级强制参与。
+
+### 10.4 源级开关
+
+源级 `quality.enabled` 仍是默认值。
+
+- 关闭时，该源默认免检。
+- 更具体的层级可以强制参与。
+- 门控因此不再整源早退。
+
+### 10.5 门控暂停
+
+`sync_guard_paused` 只检查源启用与 sync 模式。它不检查源级质量开关。
+否则下层强制参与触发的安全阀会被错误抑制。
+
+### 10.6 清理
+
+源保存后，若本源仍有参与频道，不清除门控游标与暂停态。
+只有旧有参与、新无参与时才清除。

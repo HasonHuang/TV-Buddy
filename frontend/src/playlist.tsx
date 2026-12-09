@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { api, ApiError } from './api';
-import type { ChannelOverride, NameRule } from './api';
+import type { ChannelOverride, NameRule, QualityOverrideLike } from './api';
 import { modeText } from './modes';
 import { DailyTimesInput } from './daily-times';
 import { NameRuleEditor } from './name-rules';
@@ -59,6 +59,9 @@ export type Source = {
   merge_new: Record<string, string>;
   name_rules: NameRule[];
   channel_overrides: Record<string, ChannelOverride>;
+  quality?: QualityOverrideLike | null;
+  quality_groups?: Record<string, boolean>;
+  quality_channels?: Record<string, boolean>;
 };
 
 type GlobalCfg = {
@@ -216,6 +219,9 @@ function blankSource(): Source {
     merge_new: {},
     name_rules: [],
     channel_overrides: {},
+    quality: null,
+    quality_groups: {},
+    quality_channels: {},
   };
 }
 

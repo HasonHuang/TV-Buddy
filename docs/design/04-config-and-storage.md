@@ -411,3 +411,59 @@ tv-buddy-<version>-linux-<arch>/
 
 旧键**直接移除，不迁移**。服务不读取旧键；保存时从各层 `extra` 删除，避免回写数据库。
 不提供旧路径兼容；文档和界面只使用新键。
+
+## 12. 质量免检配置
+
+### 12.1 新增字段
+
+`[[playlist.sources]]` 增加两个映射。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `quality_groups` | `BTreeMap<String, bool>` | 上游分组名 → 参与或免检。 |
+| `quality_channels` | `BTreeMap<String, bool>` | 频道规则键 → 参与或免检。 |
+
+取值规则：
+
+- `true` = 参与检测。
+- `false` = 免检。
+- 缺键 = 继承上一层。
+
+`PlaylistSource.quality`、`Group.quality`、`Channel.quality` 已有 `QualityOverride`。
+本次只把 `enabled` 用作三态。阈值字段不改。
+
+### 12.2 序列化
+
+两个映射使用 `serde(default)`。空映射不输出。
+旧配置缺字段时按空映射读取。不需要迁移。
+
+### 12.3 归一
+
+`PlaylistSource::normalize` 处理两个映射。
+
+1. 删除空键。
+2. 删除含控制字符的整键。
+3. trim 键。
+4. 按 `BTreeMap` 键序确定性去重。
+
+`QualityOverride` 全空时置为 `null`。已知字段全为 `None` 且 `extra` 为空才算全空。
+源、分组、频道三处都做这一步。
+
+### 12.4 校验
+
+`config::validate_playlist` 检查两个映射。
+
+| 项 | 限制 |
+| --- | --- |
+| `quality_groups` 条数 | ≤ 2000 |
+| `quality_channels` 条数 | ≤ 5000 |
+| 键长度 | ≤ 512 字节 |
+| 键内容 | 非空；无控制字符 |
+| 频道键格式 | 通过 `naming::validate_rule_key` |
+
+保存路径不同，处理不同：
+
+- 源 PUT：先归一后校验。含控制字符的键被静默丢弃。
+- 全量 PUT：先校验后归一。含控制字符的键返回 400。
+
+前端保存前先删除控制字符。正常操作不会触发 400。

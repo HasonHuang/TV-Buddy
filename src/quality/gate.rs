@@ -127,7 +127,18 @@ pub fn select_targets(
             crate::subscription::find_target_group(&config.groups, source, group)
                 .map(|index| &config.groups[index])
         });
-        let rules = candidate_rules(config, source, existing, target);
+        let mut rules = candidate_rules(config, source, existing, target);
+        if existing.is_none()
+            && crate::quality::exempt::candidate(
+                source,
+                target,
+                &planned.source_group,
+                &planned.rule_key,
+            )
+            .is_some()
+        {
+            rules.enabled = false;
+        }
         let gid = existing
             .map(|(group, _)| group.id.clone())
             .unwrap_or_default();
@@ -511,12 +522,7 @@ pub async fn filter_plan(
             stats: GateStats::default(),
         };
     }
-    let source_enabled = source
-        .quality
-        .as_ref()
-        .and_then(|quality| quality.enabled)
-        .unwrap_or(true);
-    if !config.quality.enabled || !source_enabled {
+    if !config.quality.enabled {
         return GateOutcome::Apply {
             plan,
             results: Vec::new(),
@@ -1144,6 +1150,20 @@ mod tests {
             host_cache_probe_mode(&EffectiveRules::default()),
             ProbeMode::Reachability
         );
+    }
+
+    #[test]
+    fn gate_new_candidate_exempt_by_source_channel_stays_kept() {
+        let mut config = config_with_existing(&[]);
+        config.playlist.sources[0]
+            .quality_channels
+            .insert("c1".into(), false);
+        let plan = plan_with(&["c1"]);
+        let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
+        assert_eq!(targets.new.len(), 0, "免检新候选不得探测");
+        assert_eq!(targets.url_changed.len(), 0);
+        assert_eq!(targets.kept.len(), 1);
+        assert_eq!(targets.kept[0].key, "c1");
     }
 
     #[test]

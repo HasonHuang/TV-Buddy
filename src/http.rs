@@ -134,6 +134,7 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
         .route("/quality/results", get(routes::quality::results))
         .route("/quality/sources", get(routes::quality::sources))
         .route("/quality/effective", get(routes::quality::effective))
+        .route("/quality/exemptions", get(routes::quality::exemptions))
         .route(
             "/quality/schedule/preview",
             post(routes::quality::schedule_preview),

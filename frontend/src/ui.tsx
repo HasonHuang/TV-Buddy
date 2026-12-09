@@ -1109,6 +1109,49 @@ export function Switch({
   );
 }
 
+/** 质量三态：继承 / 参与检测 / 免检。 */
+export function QualityChoice({
+  value,
+  onChange,
+  disabled,
+  describedBy,
+}: {
+  value: '' | 'on' | 'off';
+  onChange: (next: '' | 'on' | 'off') => void;
+  disabled?: boolean;
+  describedBy?: string;
+}) {
+  const name = useId();
+  const options: { value: '' | 'on' | 'off'; label: string }[] = [
+    { value: '', label: '继承' },
+    { value: 'on', label: '参与检测' },
+    { value: 'off', label: '免检' },
+  ];
+  return (
+    <fieldset
+      className="quality-choice"
+      disabled={disabled}
+      aria-describedby={describedBy}
+    >
+      <legend className="sr-only">质量检测</legend>
+      {options.map((option) => (
+        <label
+          key={option.value}
+          className={`quality-choice-item${value === option.value ? ' active' : ''}`}
+        >
+          <input
+            type="radio"
+            name={name}
+            checked={value === option.value}
+            onChange={() => onChange(option.value)}
+          />
+          <span>{option.label}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
 /** 提示条。`kind` 为 `ok` 或 `err`。返回的 `ok`/`err` 回调身份稳定。 */
 export function useToast() {
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);

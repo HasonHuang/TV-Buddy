@@ -226,6 +226,8 @@ export type QualityStatus = {
     admitted: number;
     removed_7d: number;
     probe_errors_7d: number;
+    /** 免检频道数，含手工频道保留。 */
+    exempt?: number;
     sources: number;
   };
   source_errors: Array<{ id: string; name: string; error: string }>;
@@ -266,6 +268,20 @@ export type QualitySource = {
   last_at: number;
 };
 
+/** 质量覆盖的宽类型。保留阈值字段与未知键。 */
+export type QualityOverrideLike = {
+  enabled?: boolean | null;
+  min_speed_mib?: number | null;
+  fallback_speed_mib?: number | null;
+  max_delay_ms?: number | null;
+  min_resolution?: string | null;
+  max_resolution?: string | null;
+  resolution_speed_map?: Record<string, number> | null;
+  host_cache?: boolean | null;
+  stale_keep_secs?: number | null;
+  [key: string]: unknown;
+};
+
 /** 某个频道或全局的有效规则。 */
 export type QualityEffective = {
   rules: {
@@ -278,7 +294,13 @@ export type QualityEffective = {
     host_cache: boolean;
   };
   source_layer: 'channel' | 'group' | 'source' | 'global' | string;
+  /** 只有 gid+cid 都命中时才有值。 */
+  exempt: boolean | null;
+  exempt_layer: string | null;
 };
+
+/** 当前免检频道。 */
+export type QualityExemption = { gid: string; cid: string; layer: string };
 
 export type QualityScope = 'all' | 'source' | 'group' | 'channel';
 
@@ -331,6 +353,11 @@ export function fetchQualityEffective(params: {
   if (params.cid) search.set('cid', params.cid);
   const query = search.toString();
   return api<QualityEffective>('GET', `/quality/effective${query ? `?${query}` : ''}`);
+}
+
+/** 读取当前免检频道。 */
+export function fetchQualityExemptions(): Promise<{ items: QualityExemption[] }> {
+  return api<{ items: QualityExemption[] }>('GET', '/quality/exemptions');
 }
 
 /** 发起一次质量校验。`id` 在非 `all` 范围必填；频道用 `gid/cid`。 */

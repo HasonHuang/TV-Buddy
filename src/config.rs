@@ -414,7 +414,38 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
             }
         }
         validate_group_include(source)?;
+        validate_quality_maps(source)?;
         crate::naming::validate_source(source)?;
+    }
+    Ok(())
+}
+
+/// 质量三态映射的键检查。
+pub(crate) fn validate_quality_maps(
+    source: &crate::config::model::PlaylistSource,
+) -> anyhow::Result<()> {
+    if source.quality_groups.len() > 2000 {
+        bail!("订阅源 {} 的免检分组超过 2000 条", source.id);
+    }
+    for key in source.quality_groups.keys() {
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            bail!("订阅源 {} 的免检分组不能有空键或控制字符", source.id);
+        }
+        if key.len() > 512 {
+            bail!("订阅源 {} 的免检分组名超过 512 字节", source.id);
+        }
+    }
+    if source.quality_channels.len() > 5000 {
+        bail!("订阅源 {} 的免检频道超过 5000 条", source.id);
+    }
+    for key in source.quality_channels.keys() {
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            bail!("订阅源 {} 的免检频道不能有空键或控制字符", source.id);
+        }
+        if key.len() > 512 {
+            bail!("订阅源 {} 的免检频道键超过 512 字节", source.id);
+        }
+        crate::naming::validate_rule_key(key)?;
     }
     Ok(())
 }

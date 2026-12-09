@@ -672,3 +672,114 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 | 源停用/删除与运行中任务竞争 | 提交前复核：频道仍存在、`source_id` 未变、URL 哈希未变、源仍启用、源门控仍开启。不满足则跳过移出，记录 `skipped` / `source_changed`。 |
 | 结果表增长 | 每个稳定键只保留一行。已准入行持续更新；非准入行超过保留期删除。启动时与每天各清理一次。 |
 | 低配环境探测耗时 | 保留预算、并发与进度；`gate_time_budget_secs` 同时限制门控与周期/手动校验，默认 0（不限制）。超时后未处理频道留到下一轮；门控未判定候选不进入计划，源状态标记截断。周期/手动校验写 `truncated` 与 `remaining`。 |
+
+## 13 多层免检实现
+
+### 13.1 模块
+
+新模块 `src/quality/exempt.rs` 是运行期唯一判定入口。
+
+- `Layer` 枚举：`Channel`、`SourceChannel`、`Group`、`SourceGroup`、`Source`、`ManualOffline`。
+- `channel(config, group, channel) -> Option<Layer>`：物化频道。
+- `channel_with_source(source, group, channel)`：已定位源。用于 `effective_rules`。
+- `candidate(source, target, source_group, rule_key)`：同步门控的新候选。
+
+返回值：
+
+- `Some(layer)` = 免检。`layer` 是来源层。
+- `None` = 参与。
+
+### 13.2 判定顺序
+
+`channel` 与 `candidate` 使用同一顺序。
+
+1. 手工频道且 `!offline_on_fail` → `ManualOffline`。
+2. 频道 `quality.enabled`。
+3. 源 `quality_channels[规则键]`。
+4. 分组 `quality.enabled`。
+5. 源 `quality_groups[上游分组]`。
+6. 源 `quality.enabled`。
+7. 全继承 → `None`。
+
+每个显式值非 `Inherit` 即返回。必须停止继续向上看。
+`candidate` 只用于新候选。已有频道与 URL 变化一律用 `effective_rules`。
+
+### 13.3 规则键
+
+三处使用同一形键。
+
+- 预检行键：`PreviewChannel.key`。
+- 计划键：`PlannedChannel.rule_key`。
+- 物化键：`naming::channel_quality_keys`。
+
+物化查找使用双键。共用一次 URL SHA-256。
+
+1. 主键：RefParts 形。`tvg_id` + 源名 + 上游组 + URL。
+2. 兜底键：`naming::channel_rule_key`。覆盖旧 `source_key` 与摘要形态。
+
+主键优先。只有 `quality_channels` 非空时才计算。
+
+`subscription::plan()` 在无名称规则时也必须填 `rule_key`。否则新候选永远查不中源频道免检。
+
+### 13.4 集成点
+
+| 位置 | 行为 |
+| --- | --- |
+| `quality/rules.rs` | `enabled = quality.enabled && exempt.is_none()`。 |
+| `quality/engine.rs::due_targets` | 免检频道直接跳过。`measure_only` 同样跳过。 |
+| `quality/engine.rs::removal_allowed` | 只看 `effective_rules.enabled`。 |
+| `quality/engine.rs::guard_base_channels` | 基数不含免检频道。 |
+| `quality/gate.rs::filter_plan` | 只保留全局开关早退。 |
+| `quality/gate.rs::select_targets` | 新候选调用 `exempt::candidate`。免检候选进 `kept`。 |
+| `playlist.rs::manual_hidden` | 继续用 `effective_rules.enabled`。 |
+| `quality/schedule.rs::scope_has_active` | 范围全部免检时不运行。 |
+
+### 13.5 HTTP
+
+`GET /api/panel/quality/effective`：
+
+- `gid + cid`：返回 `exempt` 与 `exempt_layer`。`rules.enabled` 是实际结论。
+- 只有 `gid`：`exempt = null`。`rules.enabled` 按分组层校正。
+- 缺参或未命中：`exempt = null`。`rules` 为全局值。
+
+`GET /api/panel/quality/exemptions`：
+
+- 只返回免检频道。`items[] = { gid, cid, layer }`。
+- 跳过归档分组。包含 `manual_offline`。
+- 全局关闭时仍返回。
+
+`GET /api/panel/quality/status`：
+
+- `counts.exempt` 是免检频道数。人群与 exemptions 一致。
+
+`POST /api/panel/quality/run`：
+
+- 范围全部免检时返回 400「范围内频道已全部免检」。
+- 不启动 `total = 0` 的空运行。
+
+### 13.6 状态清理
+
+「参与 → 免检」的频道要清理内存与数据库。
+
+| 路径 | 处理 |
+| --- | --- |
+| 源 PUT | 比较旧新免检结论。删除差异频道的 `quality_results`。 |
+| 全量 PUT `/config` | 保存后全量比较。统一清理。 |
+| 分组 PUT | 按新配置比较。清理受影响频道。 |
+| 频道 PUT | 同上。 |
+| `hydrate_manual_quality` | 只有 `enabled && offline_on_fail` 时恢复 `hidden`。 |
+
+更具体层为参与时不清理。键命中不等于结论变化。
+
+### 13.7 性能
+
+- 映射查找是 `BTreeMap` 精确键，O(log n)。
+- 只有映射非空时才计算频道键或读取 `group_title`。
+- 手工频道不计算规则键。
+- 不建立额外索引。
+
+### 13.8 已知边界
+
+- 门控与保存之间有 TOCTOU 窗口。周期路径在锁内复核。门控保留计划在落库前生成，可能仍移除该频道。
+- 健康探测路径不受质量免检影响。
+- `merge_into` 使多源共组。物化分组级比源分组级更具体，因此分组级优先。

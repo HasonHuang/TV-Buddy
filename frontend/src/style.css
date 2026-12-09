@@ -7232,3 +7232,125 @@ textarea.multiline {
     bottom: 4px;
   }
 }
+
+/* 质量三态。原生 radio，允许窄容器换行。 */
+.quality-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.quality-choice-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text2);
+  cursor: pointer;
+  font-size: 13px;
+}
+.quality-choice-item input {
+  accent-color: var(--accent);
+}
+.quality-choice-item.active {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--accent-weak);
+}
+.quality-choice[disabled] .quality-choice-item {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.quality-choice-item:hover {
+  border-color: var(--accent);
+}
+.quality-choice-item:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 分组行：复选框、选择按钮、徽章三者并列。容器不响应点击。 */
+.group-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.group-row > .group-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0 2px;
+  accent-color: var(--accent);
+}
+.group-row > .group-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.group-row > .badge {
+  flex: none;
+}
+/* 分组批量条在左栏滚动容器内贴顶。 */
+.group-list .group-batch {
+  position: sticky;
+  top: 0;
+  bottom: auto;
+  z-index: 21;
+  margin-top: 0;
+}
+
+/* 频道批量条：质量行与输出行各自整行。 */
+.channel-batch {
+  flex-direction: column;
+  align-items: stretch;
+}
+.batch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-label {
+  color: var(--text2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 窄屏：分组项改两行，复选框与徽章同行。 */
+@media (max-width: 900px) {
+  .groups-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .group-list {
+    position: static;
+    max-height: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+  .group-list > input[type='search'],
+  .group-list .group-batch {
+    flex: 1 1 100%;
+  }
+  .group-row {
+    flex: 0 0 220px;
+  }
+  .group-item.all {
+    flex: 0 0 220px;
+  }
+}
+@media (max-width: 640px) {
+  .group-list {
+    flex-direction: column;
+  }
+  .group-row,
+  .group-item.all {
+    flex: 1 1 auto;
+  }
+}

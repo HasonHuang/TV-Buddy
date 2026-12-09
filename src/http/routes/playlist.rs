@@ -206,13 +206,36 @@ pub async fn update_source(
         .unwrap_or(source);
 
     let mut detached = 0;
+    let mut forget_channels: Vec<(String, String)> = Vec::new();
     state
         .mutate_admission_full(&[], |config| {
-            let delete_keys = if leaves_sync {
+            let mut delete_keys = if leaves_sync {
                 subscription::source_result_keys(config, &id)
             } else {
                 Vec::new()
             };
+            // 替换前记录该源仍参与检测的频道。替换后按新配置重算，
+            // 只清理结论从参与变为免检的频道。
+            let active: Vec<(String, String, String)> = config
+                .groups
+                .iter()
+                .flat_map(|group| {
+                    group
+                        .channels
+                        .iter()
+                        .filter(|channel| channel.source_id == id)
+                        .filter(|channel| {
+                            crate::quality::exempt::channel(config, group, channel).is_none()
+                        })
+                        .map(|channel| {
+                            (
+                                group.id.clone(),
+                                channel.id.clone(),
+                                channel.source_key.clone(),
+                            )
+                        })
+                })
+                .collect();
             let Some(slot) = config
                 .playlist
                 .sources
@@ -222,6 +245,18 @@ pub async fn update_source(
                 anyhow::bail!("订阅源不存在");
             };
             *slot = source.clone();
+            for (gid, cid, source_key) in active {
+                let Some(group) = config.group(&gid) else {
+                    continue;
+                };
+                let Some(channel) = group.channels.iter().find(|channel| channel.id == cid) else {
+                    continue;
+                };
+                if crate::quality::exempt::channel(config, group, channel).is_some() {
+                    delete_keys.push(format!("sync:{id}:{source_key}"));
+                    forget_channels.push((gid, cid));
+                }
+            }
             if leaves_sync && content > 0 {
                 detached = if keep == Some(false) {
                     subscription::remove_source_content(config, &id)
@@ -232,6 +267,9 @@ pub async fn update_source(
             Ok((Vec::new(), delete_keys))
         })
         .map_err(map_internal)?;
+    for (gid, cid) in forget_channels {
+        state.quality.forget(&gid, &cid);
+    }
     // 切换模式后，旧状态只属于旧模式。清空计数与提醒，避免聚合行显示托管状态。
     if existing.mode != source.mode {
         let mode = source.mode.clone();
@@ -248,18 +286,16 @@ pub async fn update_source(
                 .update_status(&id, |status| status.last_try = 0);
         }
     }
-    // 关闭源级门控后，旧的暂停状态不再成立。
-    let gate_was_on = existing
-        .quality
-        .as_ref()
-        .and_then(|quality| quality.enabled)
-        .unwrap_or(true);
-    let gate_is_on = source
-        .quality
-        .as_ref()
-        .and_then(|quality| quality.enabled)
-        .unwrap_or(true);
-    if gate_was_on && !gate_is_on {
+    // 源没有任何参与质量检测的频道时，旧的暂停状态不再成立。
+    // 更具体的分组或频道可以强制参与，所以不能只看源级三态。
+    let current = state.snapshot();
+    let still_active = current.groups.iter().any(|group| {
+        group.channels.iter().any(|channel| {
+            channel.source_id == id
+                && crate::quality::rules::effective_rules(&current, group, channel).enabled
+        })
+    });
+    if !still_active {
         state.sources.update_status(&id, clear_gate);
     }
     if existing.url.trim() != source.url.trim()

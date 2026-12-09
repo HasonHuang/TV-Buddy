@@ -150,6 +150,7 @@ pub async fn update_group(
     validate_group_channels(&updated)?;
     mark_group_channels_manual(group, &mut updated);
     let offline_changed = group.offline_on_fail != updated.offline_on_fail;
+    let quality_changed = group.quality != updated.quality;
     let group_playback_changed = group.mode != updated.mode || group.format != updated.format;
     let old_channels = group.channels.clone();
     let new_channels = updated.channels.clone();
@@ -164,9 +165,14 @@ pub async fn update_group(
             Ok(())
         })
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || group_playback_changed {
+    if offline_changed || group_playback_changed || quality_changed {
         state.health.forget_group(&gid);
         state.quality.forget_group(&gid);
+    }
+    if offline_changed || quality_changed {
+        for old_channel in &old_channels {
+            forget_quality_results(&state, &gid, old_channel);
+        }
     }
     // 整组替换可能删除或改写频道。旧探测结果不再代表新配置。
     for old_channel in &old_channels {
@@ -323,6 +329,7 @@ pub async fn update_channel(
         updated.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
     }
     let offline_changed = channel.offline_on_fail != updated.offline_on_fail;
+    let quality_changed = channel.quality != updated.quality;
     // 解析脚本或上游地址变化后，旧探测结果不再代表这个频道。
     let resolver_changed = crate::resolver::Setting::from_channel(channel)
         != crate::resolver::Setting::from_channel(&updated);
@@ -341,9 +348,12 @@ pub async fn update_channel(
             Ok(())
         })
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || upstream_changed || resolver_changed {
+    if offline_changed || quality_changed || upstream_changed || resolver_changed {
         state.health.forget(&gid, &cid);
         state.quality.forget(&gid, &cid);
+    }
+    if offline_changed || quality_changed {
+        forget_quality_results(&state, &gid, channel);
     }
     Ok(Json(json!({ "ok": true })))
 }

@@ -172,6 +172,31 @@ pub fn channel_rule_key(channel: &Channel) -> String {
     RefParts::from_channel(channel).key
 }
 
+/// 频道的两个质量查找键：预检 RefParts 形主键与物化兜底键。
+///
+/// 主键与 [`rule_key`] 同形。兜底键与 [`channel_rule_key`] 同形。
+/// 两键共用一次 URL 哈希。
+pub fn channel_quality_keys(channel: &Channel) -> (String, String) {
+    let hash = url_hash(&channel.url);
+    let tvg_id = extra_str(channel, "tvg_id").trim().to_lowercase();
+    let name = channel_upstream_name(channel).trim();
+    let group = normalize_group(extra_str(channel, "group_title"));
+    let base = if !tvg_id.is_empty() {
+        format!("id:{tvg_id}")
+    } else if !name.is_empty() {
+        format!("name:{}\u{1f}{}", group.to_lowercase(), name.to_lowercase())
+    } else {
+        format!("url:{hash}")
+    };
+    let primary = if base.starts_with("url:") {
+        base
+    } else {
+        format!("{base}#{}", hash.chars().take(8).collect::<String>())
+    };
+    let fallback = RefParts::from_channel(channel).key;
+    (primary, fallback)
+}
+
 fn base_key_from(tvg_id: &str, name: &str, group: &str, url: &str) -> String {
     let tvg_id = tvg_id.trim().to_lowercase();
     if !tvg_id.is_empty() {
@@ -527,7 +552,7 @@ fn validate_override(key: &str, item: &ChannelOverride) -> Result<()> {
     Ok(())
 }
 
-fn validate_rule_key(key: &str) -> Result<()> {
+pub(crate) fn validate_rule_key(key: &str) -> Result<()> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         bail!("规则键长度无效");
     }

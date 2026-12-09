@@ -29,7 +29,7 @@ const ACTION_LABEL: Record<string, string> = {
   rejected: '拒绝',
   removed: '移出',
   kept: '保留',
-  hidden: '下线',
+  hidden: '失败隐藏',
   source_removed: '源移除',
   held: '暂停准入',
   removal_paused: '暂停移出',

@@ -112,6 +112,46 @@ export function cleanGroupInclude(
   return out;
 }
 
+/** 质量三态映射：去控制字符、trim、去空、按键序确定性去重。 */
+export function cleanQualityMap(
+  map: Record<string, boolean> | undefined,
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  const entries = Object.entries(map ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  for (const [rawKey, value] of entries) {
+    const key = rawKey.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (!key) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** 质量覆盖：浅拷贝后删除空值，保留阈值与未知键。全空返回 null。 */
+export function cleanQuality(
+  value: Source['quality'] | undefined,
+): Source['quality'] {
+  if (!value) return null;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === 'string' && item.trim() === '') continue;
+    out[key] = item;
+  }
+  return Object.keys(out).length > 0 ? (out as Source['quality']) : null;
+}
+
+/** 质量三态写入。`null` 表示继承，删除键。 */
+export function setQualityToggle(
+  map: Record<string, boolean> | undefined,
+  key: string,
+  value: boolean | null,
+): Record<string, boolean> {
+  const next = { ...(map ?? {}) };
+  if (value === null) delete next[key];
+  else next[key] = value;
+  return next;
+}
+
 /** 每天时间：trim、去空、排序、去重；格式由保存前校验。 */
 export function cleanDailyTimes(times: string[] | undefined): string[] {
   return [...new Set((times ?? []).map((value) => value.trim()).filter(Boolean))].sort();
@@ -161,6 +201,9 @@ export function cleanSource(source: Source): Source {
       replacement: stripControls(rule.replacement),
     })),
     channel_overrides: Object.fromEntries(overrides),
+    quality: cleanQuality(source.quality),
+    quality_groups: cleanQualityMap(source.quality_groups),
+    quality_channels: cleanQualityMap(source.quality_channels),
   };
 }
 
@@ -193,13 +236,29 @@ export function fetchSignature(source: Source): string {
   });
 }
 
+/** 预检签名不包含质量字段。质量勾选不触发重算。 */
+function withoutQuality(source: Source): Source {
+  const {
+    quality: _quality,
+    quality_groups: _groups,
+    quality_channels: _channels,
+    ...rest
+  } = source;
+  return rest;
+}
+
 export function dataSignature(source: Source): string {
-  return stableStringify(cleanSource(source));
+  return stableStringify(withoutQuality(cleanSource(source)));
 }
 
 export function rowsSignature(source: Source): string {
-  const clean = cleanSource(source);
-  const { channel_overrides: _overrides, ...rest } = clean;
+  const {
+    channel_overrides: _overrides,
+    quality: _quality,
+    quality_groups: _groups,
+    quality_channels: _channels,
+    ...rest
+  } = cleanSource(source);
   return stableStringify(rest);
 }
 

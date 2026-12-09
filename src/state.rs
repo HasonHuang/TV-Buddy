@@ -242,6 +242,12 @@ impl AppState {
             if result.url_hash != crate::quality::admission::url_hash_hex(&channel.url) {
                 continue;
             }
+            // 免检或关闭失败下线的频道不应恢复隐藏状态。
+            let offline = channel.offline_on_fail.unwrap_or(group.offline_on_fail);
+            if !offline || !crate::quality::rules::effective_rules(&config, group, channel).enabled
+            {
+                continue;
+            }
             let entry = crate::quality::state::Entry::from_result(
                 &result,
                 crate::quality::state::url_hash(&channel.url),
@@ -774,8 +780,10 @@ mod tests {
     fn manual_entries_hydrate_after_restart() {
         let dir = std::env::temp_dir().join(format!("tvb-hydrate-{}", uuid::Uuid::new_v4()));
         let mut config = Config::default();
+        config.quality.enabled = true;
         config.groups.push(Group {
             id: "g1".into(),
+            offline_on_fail: true,
             channels: vec![Channel {
                 id: "c1".into(),
                 url: "http://up/live.m3u8".into(),

@@ -343,7 +343,10 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
             };
             (name, resolution.key)
         } else {
-            (source_name.clone(), String::new())
+            (
+                source_name.clone(),
+                crate::naming::rule_key(item.entry, &item.original),
+            )
         };
         channels.push(PlannedChannel {
             id_base: channel_id_base(item.entry, &base_key),
@@ -2501,6 +2504,19 @@ mod tests {
 
         let (again, _) = backfill_modes(&mut config, "s1");
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn plan_fills_rule_key_without_name_rules() {
+        let config = config_with_source();
+        let source = source();
+        let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        assert_eq!(
+            plan.channels[0].rule_key,
+            crate::naming::rule_key(&entries[0], "央视"),
+            "默认源也必须填实规则键"
+        );
     }
 
     #[test]

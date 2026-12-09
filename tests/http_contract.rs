@@ -10037,6 +10037,16 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
     let fixture = fixture_with_extra(extra).await;
     let session = login(&fixture).await;
     let auth = format!("Bearer {session}");
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/groups/pg", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(r#"{"offline_on_fail":true}"#)
+        .send()
+        .await
+        .expect("启用失败下线");
+    assert_eq!(response.status(), StatusCode::OK);
     fixture
         .state
         .quality_store
@@ -10369,6 +10379,16 @@ async fn quality_run_api_reports_measure_only_and_rejects_bad_input() {
     let fixture = fixture_with_extra(extra).await;
     let session = login(&fixture).await;
     let auth = format!("Bearer {session}");
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/groups/pg", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(r#"{"offline_on_fail":true}"#)
+        .send()
+        .await
+        .expect("启用失败下线");
+    assert_eq!(response.status(), StatusCode::OK);
 
     let preview: serde_json::Value = fixture
         .client

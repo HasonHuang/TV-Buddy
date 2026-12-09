@@ -23,10 +23,12 @@ import {
   type RowAction,
   type RowState,
 } from './channel-view';
+import { setQualityToggle } from './model';
 
 const PAGE_SIZE = 200;
 const PREVIEW_LIMIT = 5000;
 const MAX_OVERRIDES = 5000;
+const MAX_QUALITY_CHANNELS = 5000;
 
 type StateFilter = 'all' | RowState;
 
@@ -51,6 +53,10 @@ export function ChannelTable({
   onChange,
   onWhitelist,
   onNotice,
+  qualityChannels,
+  onQualityChannels,
+  qualityReadOnly,
+  onError,
 }: {
   rows: PreviewChannel[];
   total: number;
@@ -66,6 +72,13 @@ export function ChannelTable({
   onChange: (next: Record<string, ChannelOverride>) => void;
   onWhitelist: (patterns: string[], keepKeys: string[]) => void;
   onNotice: (message: string) => void;
+  /** 源频道规则键 → 参与 / 免检。缺键 = 继承。 */
+  qualityChannels: Record<string, boolean>;
+  onQualityChannels: (next: Record<string, boolean>) => void;
+  /** 聚合源只读。 */
+  qualityReadOnly?: boolean;
+  /** 质量批量失败走错误条，不用成功 toast。 */
+  onError: (message: string) => void;
 }) {
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<StateFilter>('all');
@@ -114,7 +127,8 @@ export function ChannelTable({
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
   const pageRows = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
-  const selectable = filtered.filter((view) => canKeep(view) || canExclude(view));
+  // 质量设置按规则键写入，不依赖行状态。所有已加载行都可选。
+  const selectable = filtered;
   const allSelected =
     selectable.length > 0 && selectable.every((view) => selected.has(view.row.key));
   const someSelected = selectable.some((view) => selected.has(view.row.key));
@@ -203,6 +217,34 @@ export function ChannelTable({
     onChange(result.next);
     setSelected(new Set());
     announce(`已清除 ${result.done} 条频道改名`);
+  };
+
+  const qualityOf = (key: string): boolean | undefined =>
+    Object.prototype.hasOwnProperty.call(qualityChannels, key)
+      ? qualityChannels[key]
+      : undefined;
+
+  const applyQuality = (value: boolean | null) => {
+    if (qualityReadOnly) {
+      onError('聚合源不使用质量检测；切换到托管后生效。');
+      return;
+    }
+    if (selected.size === 0) return;
+    if (value !== null) {
+      const projected = new Set(Object.keys(qualityChannels));
+      for (const key of selected) projected.add(key);
+      if (projected.size > MAX_QUALITY_CHANNELS) {
+        onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。请减少选择。`);
+        return;
+      }
+    }
+    let next = { ...qualityChannels };
+    for (const key of selected) next = setQualityToggle(next, key, value);
+    onQualityChannels(next);
+    const count = selected.size;
+    setSelected(new Set());
+    const label = value === false ? '免检' : value === true ? '强制参与检测' : '恢复继承';
+    announce(`频道质量检测已设为${label}：${count} 条`);
   };
 
   const buildWhitelist = () => {
@@ -401,9 +443,9 @@ export function ChannelTable({
             <tbody>
               {pageRows.map((view) => {
                 const { row } = view;
-                const selectableRow = canKeep(view) || canExclude(view);
                 const editing = editingKey === row.key;
                 const finalGroup = displayGroups.get(row.original_group);
+                const quality = qualityOf(row.key);
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -411,7 +453,7 @@ export function ChannelTable({
                         type="checkbox"
                         aria-label={`选择频道 ${row.raw_name || row.tvg_id || row.key}`}
                         checked={selected.has(row.key)}
-                        disabled={disabled || !selectableRow}
+                        disabled={disabled}
                         onChange={() => toggleSelected(row.key)}
                       />
                     </td>
@@ -476,9 +518,16 @@ export function ChannelTable({
                       {row.tvg_id || '—'}
                     </td>
                     <td>
-                      <Badge tone={stateTone(view.state, row.base_state)}>
-                        {stateLabel(view.state, row.base_state)}
-                      </Badge>
+                      <div className="row">
+                        <Badge tone={stateTone(view.state, row.base_state)}>
+                          {stateLabel(view.state, row.base_state)}
+                        </Badge>
+                        {quality === false ? (
+                          <Badge tone="muted">免检</Badge>
+                        ) : quality === true ? (
+                          <Badge tone="info">参与检测</Badge>
+                        ) : null}
+                      </div>
                     </td>
                     <td>
                       <div className="channel-row-actions">
@@ -557,14 +606,41 @@ export function ChannelTable({
       ) : null}
 
       {selected.size > 0 ? (
-        <div className="batch-bar" role="region" aria-label="频道批量操作">
+        <div className="batch-bar channel-batch" role="region" aria-label="频道批量操作">
           <div className="batch-info">
             <Icon name="check" size={14} />
             <span aria-live="polite">
               已选 {selected.size} 条{truncated ? '（仅已加载行）' : ''}
             </span>
           </div>
-          <div className="row">
+          <div className="batch-row quality-row">
+            <span className="batch-label">质量检测：</span>
+            <button
+              className="chip"
+              disabled={disabled || qualityReadOnly}
+              onClick={() => applyQuality(false)}
+            >
+              免检所选
+            </button>
+            <button
+              className="chip"
+              disabled={disabled || qualityReadOnly}
+              onClick={() => applyQuality(true)}
+            >
+              强制参与所选
+            </button>
+            <button
+              className="chip"
+              disabled={disabled || qualityReadOnly}
+              onClick={() => applyQuality(null)}
+            >
+              恢复继承
+            </button>
+          </div>
+          {qualityReadOnly ? (
+            <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
+          ) : null}
+          <div className="batch-row">
             <button className="chip" disabled={disabled || !canBulkKeep} onClick={() => applyBulk('keep')}>
               保留所选
             </button>
@@ -658,7 +734,7 @@ export function ChannelTable({
       </span>
 
       <p className="hint">
-        排除只影响播放列表与 EPG；被排除频道仍参与质量检测。保留可越过源级只保留/排除与组内白名单，
+        排除只影响播放列表与 EPG；被排除频道仍参与质量检测，除非已免检。保留可越过源级只保留/排除与组内白名单，
         不能越过全局排除与分组丢弃。「恢复默认动作」只清动作，频道改名单独清除。
       </p>
     </div>

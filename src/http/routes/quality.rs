@@ -160,15 +160,7 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
         .playlist
         .sources
         .iter()
-        .filter(|source| {
-            source.mode == "sync"
-                && source.enabled
-                && source
-                    .quality
-                    .as_ref()
-                    .and_then(|quality| quality.enabled)
-                    .unwrap_or(true)
-        })
+        .filter(|source| source.mode == "sync" && source.enabled)
         .any(|source| {
             statuses
                 .get(&source.id)
@@ -194,6 +186,7 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
             "admitted": counts.admitted,
             "removed_7d": counts.removed_7d,
             "probe_errors_7d": counts.probe_errors_7d,
+            "exempt": exempt_count(&config),
             "sources": config.playlist.sources.iter().filter(|source| source.mode == "sync").count(),
         },
         "source_errors": source_errors,
@@ -363,11 +356,38 @@ pub async fn effective(
     let channel = group.and_then(|group| {
         cid.and_then(|cid| group.channels.iter().find(|channel| channel.id == cid))
     });
-    let empty_group = Group::default();
-    let empty_channel = Channel::default();
-    let group = group.unwrap_or(&empty_group);
-    let channel = channel.unwrap_or(&empty_channel);
-    let rules = effective_rules(&config, group, channel);
+
+    let (group, channel, exempt) = match (group, channel) {
+        (Some(group), Some(channel)) => (
+            group,
+            channel.clone(),
+            crate::quality::exempt::channel(&config, group, channel).map(|layer| layer.as_str()),
+        ),
+        (Some(group), None) => {
+            let source_id = if group.source_id.is_empty() {
+                "\u{0}group".to_string()
+            } else {
+                group.source_id.clone()
+            };
+            (
+                group,
+                Channel {
+                    source_id,
+                    ..Channel::default()
+                },
+                None,
+            )
+        }
+        (None, _) => (
+            &Group::default(),
+            Channel {
+                source_id: "\u{0}global".into(),
+                ..Channel::default()
+            },
+            None,
+        ),
+    };
+    let rules = effective_rules(&config, group, &channel);
     Ok(Json(json!({
         "rules": {
             "enabled": rules.enabled,
@@ -378,8 +398,51 @@ pub async fn effective(
             "max_resolution_px": rules.max_resolution_px,
             "host_cache": rules.host_cache,
         },
-        "source_layer": source_layer(&config, group, channel),
+        "source_layer": source_layer(&config, group, &channel),
+        "exempt": exempt.map(|_| true),
+        "exempt_layer": exempt,
     })))
+}
+
+/// 免检频道的统计口径与 `exemptions` 一致：跳过归档组。
+fn exempt_count(config: &crate::config::Config) -> usize {
+    config
+        .groups
+        .iter()
+        .filter(|group| group.access != "archived")
+        .flat_map(|group| {
+            group
+                .channels
+                .iter()
+                .filter(|channel| crate::quality::exempt::channel(config, group, channel).is_some())
+        })
+        .count()
+}
+
+/// `GET /api/panel/quality/exemptions`——当前免检频道。
+pub async fn exemptions(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.snapshot();
+    let cfg: &crate::config::Config = &config;
+    let items: Vec<Value> = config
+        .groups
+        .iter()
+        .filter(|group| group.access != "archived")
+        .flat_map(|group| {
+            group.channels.iter().filter_map(move |channel| {
+                crate::quality::exempt::channel(cfg, group, channel).map(|layer| {
+                    json!({
+                        "gid": group.id,
+                        "cid": channel.id,
+                        "layer": layer.as_str(),
+                    })
+                })
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }
 
 /// `POST /api/panel/quality/run`。
@@ -392,6 +455,9 @@ pub async fn run(
     let config = state.snapshot();
     if !scope_exists(&config, &request.scope) {
         return Err(ApiError::bad_request("范围内没有可校验的频道"));
+    }
+    if !crate::quality::schedule::scope_has_active(&config, &request.scope) {
+        return Err(ApiError::bad_request("范围内频道已全部免检"));
     }
     let measure_only = measure_only_for(&config);
     match run_now(state.clone(), request.scope, request.mode).await {

@@ -41,6 +41,26 @@ pub fn scope_exists(config: &Config, scope: &RunScope) -> bool {
     }
 }
 
+/// 范围内是否还有参与质量检测的频道。全免检时不启动空运行。
+pub fn scope_has_active(config: &Config, scope: &RunScope) -> bool {
+    let in_scope = |group: &crate::config::model::Group,
+                    channel: &crate::config::model::Channel| {
+        match scope {
+            RunScope::All => true,
+            RunScope::Source(id) => &channel.source_id == id,
+            RunScope::Group(id) => &group.id == id,
+            RunScope::Channel(gid, cid) => &group.id == gid && &channel.id == cid,
+        }
+    };
+    config
+        .groups
+        .iter()
+        .filter(|group| group.access != "archived")
+        .flat_map(|group| group.channels.iter().map(move |channel| (group, channel)))
+        .filter(|(group, channel)| in_scope(group, channel))
+        .any(|(group, channel)| crate::quality::exempt::channel(config, group, channel).is_none())
+}
+
 pub(crate) fn probe_mode(value: &str) -> ProbeMode {
     match value {
         "playlist" => ProbeMode::Playlist,

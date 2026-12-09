@@ -7,12 +7,16 @@
  * 未知字段里（`Channel.extra`），后端已经消费它们，所以这里直接读写同名键。
  */
 
-import { type DragEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
+  type QualityEffective,
+  type QualityOverrideLike,
   type QualityResult,
   api,
   copyText,
+  fetchQualityEffective,
+  fetchQualityExemptions,
   fetchQualityResults,
   putConfig,
   runQuality,
@@ -21,6 +25,7 @@ import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
 import { QualityBadges, qualityCounts } from './quality';
+import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
 import { ScriptManagerModal } from './scripts';
 import {
   Badge,
@@ -33,6 +38,7 @@ import {
   Modal,
   NumberBox,
   PageHead,
+  QualityChoice,
   Select,
   Switch,
   useToast,
@@ -53,8 +59,10 @@ export type Channel = {
   sync_follow?: boolean;
   /** 本地回看（`常驻` 徽章的来源）。 */
   livestream?: boolean;
-  /** 探测失败下线；缺省继承分组。 */
+  /** 手工频道失败隐藏；缺省继承分组。关闭即免检。 */
   offline_on_fail?: boolean;
+  /** 质量检测覆盖。`enabled` 为 `false` 时免检。 */
+  quality?: QualityOverrideLike | null;
   /** DASH 轨道选择；空数组 = 全轨道（`全轨道` 徽章的来源）。 */
   selected_tracks?: string[];
   [key: string]: unknown;
@@ -70,8 +78,10 @@ export type Group = {
   origin?: string;
   source_id?: string;
   source_group?: string;
-  /** 分组级「探测失败下线」。频道可单独覆盖。 */
+  /** 分组级「手工频道失败隐藏」。频道可单独覆盖。关闭即免检。 */
   offline_on_fail?: boolean;
+  /** 质量检测覆盖。`enabled` 为 `false` 时免检。 */
+  quality?: QualityOverrideLike | null;
   channels?: Channel[];
   [key: string]: unknown;
 };
@@ -195,6 +205,10 @@ type GroupForm = {
   headers: string;
   proxy: ProxyForm;
   offlineOnFail: boolean;
+  /** 质量三态；`''` = 继承。 */
+  qualityMode: QualityMode;
+  /** 保留阈值与未知键；保存时只改 `enabled`。 */
+  quality: QualityOverrideLike | null;
 };
 type ChannelForm = {
   id: string;
@@ -219,6 +233,10 @@ type ChannelForm = {
   timeshiftMaxGb: string;
   /** `''` = 跟随分组；`on` / `off` = 显式覆盖。 */
   offlineOnFail: '' | 'on' | 'off';
+  /** 质量三态；`''` = 继承。 */
+  qualityMode: QualityMode;
+  /** 保留阈值与未知键；保存时只改 `enabled`。 */
+  quality: QualityOverrideLike | null;
   headers: string;
   proxy: ProxyForm;
   /** 来源源 id；空表示本地频道。 */
@@ -250,9 +268,94 @@ const PREFETCH_OPTIONS: { value: PrefetchForm['state']; label: string; desc: str
 
 const OFFLINE_OPTIONS: { value: ChannelForm['offlineOnFail']; label: string; desc: string }[] = [
   { value: '', label: '跟随分组', desc: '使用分组里的手工频道失败处理。' },
-  { value: 'off', label: '失败保留', desc: '质量失败也留在分组与订阅里。' },
-  { value: 'on', label: '失败下线', desc: '质量失败时只从订阅隐藏，不删除频道。' },
+  { value: 'off', label: '保留（不检测）', desc: '本频道不参与质量检测，也不会因质量失败隐藏。' },
+  { value: 'on', label: '隐藏', desc: '质量失败时只从订阅隐藏，不删除频道。' },
 ];
+
+/** 免检来源层的展示名。未知值原样显示。 */
+function exemptLayerLabel(layer: string): string {
+  switch (layer) {
+    case 'channel':
+      return '频道';
+    case 'source_channel':
+      return '源频道';
+    case 'group':
+      return '分组';
+    case 'source_group':
+      return '源分组';
+    case 'source':
+      return '源';
+    case 'manual_offline':
+      return '手工频道失败隐藏已关闭';
+    default:
+      return layer;
+  }
+}
+
+/** 阈值来源层。 */
+function sourceLayerLabel(layer: string): string {
+  switch (layer) {
+    case 'channel':
+      return '频道';
+    case 'group':
+      return '分组';
+    case 'source':
+      return '源';
+    case 'global':
+      return '全局';
+    default:
+      return layer;
+  }
+}
+
+type EffectiveState = {
+  key: string;
+  loading: boolean;
+  error: boolean;
+  data: QualityEffective | null;
+};
+
+/** 分组弹窗的当前生效文案。只按分组层判断，不代表组内每个频道。 */
+function groupQualitySummary(
+  isNew: boolean,
+  mode: QualityMode,
+  effective: EffectiveState | null,
+): string {
+  if (isNew) return '新建分组：保存后按继承计算。';
+  if (mode === 'off') return '当前：免检（来源：分组）。';
+  if (mode === 'on') return '当前：参与检测（来源：分组）。';
+  if (effective?.loading) return '正在读取生效设置…';
+  if (effective?.error) return '生效设置读取失败，显示本层设置。';
+  if (effective?.data && !effective.data.rules.enabled) {
+    return '当前：继承为免检（全局关闭或上层免检）。组内频道按更具体的设置解析。';
+  }
+  return '当前：继承源级或全局；组内频道按更具体的设置解析。';
+}
+
+/** 频道弹窗的当前生效文案。 */
+function channelQualitySummary(
+  isNew: boolean,
+  mode: QualityMode,
+  effective: EffectiveState | null,
+  manualOffline: '' | 'on' | 'off',
+): string {
+  if (isNew) return '新建频道：保存后按继承计算。';
+  if (manualOffline === 'off') {
+    return '失败隐藏已关闭：本频道按硬免检处理，不探测，也不因质量失败隐藏。';
+  }
+  if (mode === 'off') return '当前：免检（来源：频道）。';
+  if (mode === 'on') return '当前：参与检测（来源：频道）。';
+  if (effective?.loading) return '正在读取生效设置…';
+  if (effective?.error) return '生效设置读取失败，显示本层设置。';
+  const data = effective?.data;
+  if (data) {
+    if (data.exempt) {
+      return `当前：免检（来源：${exemptLayerLabel(data.exempt_layer ?? '')}）。`;
+    }
+    return `当前：参与检测（来源：${sourceLayerLabel(data.source_layer)}）。`;
+  }
+  return '当前：继承上层设置。';
+}
 
 function emptyProxy(): ProxyForm {
   return { kind: 'http', addr: '', user: '', pass: '' };
@@ -487,6 +590,16 @@ export function GroupsPage() {
     cid: string;
     label: string;
   } | null>(null);
+  /** 免检频道：`gid/cid` → 免检来源层。读取失败时保留上次成功数据。 */
+  const [exemptions, setExemptions] = useState<Record<string, string>>({});
+  /** 弹窗里的生效设置。`key` 用于丢弃过期响应。 */
+  const [effective, setEffective] = useState<{
+    key: string;
+    loading: boolean;
+    error: boolean;
+    data: QualityEffective | null;
+  } | null>(null);
+  const effectiveSeq = useRef(0);
   const [tracks, setTracks] = useState<{ gid: string; cid: string; body: string } | null>(null);
   /** 多选：批量删除与批量导出。 */
   const [multi, setMulti] = useState(false);
@@ -607,6 +720,62 @@ export function GroupsPage() {
     };
   }, []);
 
+  // 免检频道列表。失败时保留最后一次成功数据；下次广播或刷新重试。
+  useEffect(() => {
+    let active = true;
+    const loadExemptions = () => {
+      fetchQualityExemptions()
+        .then((body) => {
+          if (!active) return;
+          setExemptions(
+            Object.fromEntries(
+              (body.items ?? []).map((item) => [`${item.gid}/${item.cid}`, item.layer]),
+            ),
+          );
+        })
+        .catch(() => {
+          // 不更新，避免闪回错误徽章。
+        });
+    };
+    loadExemptions();
+    window.addEventListener('tv-buddy:quality-changed', loadExemptions);
+    return () => {
+      active = false;
+      window.removeEventListener('tv-buddy:quality-changed', loadExemptions);
+    };
+  }, []);
+
+  /** 每个分组的免检频道数。从 `gid/cid` 键聚合。 */
+  const exemptByGroup = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const key of Object.keys(exemptions)) {
+      const index = key.indexOf('/');
+      if (index <= 0) continue;
+      const gid = key.slice(0, index);
+      map.set(gid, (map.get(gid) ?? 0) + 1);
+    }
+    return map;
+  }, [exemptions]);
+
+  /** 读取弹窗对象的生效设置。用请求序号丢弃过期响应。 */
+  const loadEffective = (params: { gid?: string; cid?: string }, key: string) => {
+    if (!params.gid) {
+      setEffective(null);
+      return;
+    }
+    const seq = ++effectiveSeq.current;
+    setEffective({ key, loading: true, error: false, data: null });
+    fetchQualityEffective(params)
+      .then((data) => {
+        if (effectiveSeq.current !== seq) return;
+        setEffective({ key, loading: false, error: false, data });
+      })
+      .catch(() => {
+        if (effectiveSeq.current !== seq) return;
+        setEffective({ key, loading: false, error: true, data: null });
+      });
+  };
+
   const checkQuality = async (gid: string, cid: string) => {
     const key = `${gid}/${cid}`;
     setCheckingQuality(key);
@@ -665,6 +834,7 @@ export function GroupsPage() {
       proxy: proxyPayload(form.proxy),
       prefetch: prefetchPayload(prefetch),
       offline_on_fail: form.offlineOnFail,
+      quality: qualityWithEnabled(form.quality, form.qualityMode),
     };
     try {
       if (isNew) {
@@ -675,6 +845,7 @@ export function GroupsPage() {
       setGroupForm(null);
       ok(isNew ? '分组已创建' : '分组已保存');
       await load();
+      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -698,6 +869,7 @@ export function GroupsPage() {
       timeshift_max_gb: form.livestream ? Number(form.timeshiftMaxGb) || 0 : 0,
       // `null` 清空覆盖，回到跟随分组。
       offline_on_fail: form.offlineOnFail === '' ? null : form.offlineOnFail === 'on',
+      quality: qualityWithEnabled(form.quality, form.qualityMode),
       headers: parseHeaders(form.headers),
       proxy: proxyPayload(form.proxy),
       prefetch: prefetchPayload(prefetch),
@@ -718,6 +890,7 @@ export function GroupsPage() {
       setChannelForm(null);
       ok(isNew ? '频道已创建' : '频道已保存');
       await load();
+      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1021,6 +1194,8 @@ export function GroupsPage() {
             headers: headersToText(group.headers),
             proxy: proxyForm(group.proxy),
             offlineOnFail: group.offline_on_fail === true,
+            qualityMode: qualityModeOf(group.quality),
+            quality: group.quality ?? null,
           }
         : {
             id: '',
@@ -1031,10 +1206,13 @@ export function GroupsPage() {
             headers: '',
             proxy: emptyProxy(),
             offlineOnFail: false,
+            qualityMode: '',
+            quality: null,
           },
       prefetch: prefetchForm(group?.prefetch),
       isNew: !group,
     });
+    loadEffective(group ? { gid: group.id } : {}, group?.id ?? '');
   };
 
   const openChannel = (gid: string, channel?: Channel) => {
@@ -1067,6 +1245,8 @@ export function GroupsPage() {
                 : channel.offline_on_fail === false
                   ? 'off'
                   : '',
+            qualityMode: qualityModeOf(channel.quality),
+            quality: channel.quality ?? null,
             headers: headersToText(channel.headers),
             proxy: proxyForm(channel.proxy),
             sourceId: channel.source_id ?? '',
@@ -1091,6 +1271,8 @@ export function GroupsPage() {
             timeshiftHours: '4',
             timeshiftMaxGb: '0',
             offlineOnFail: '',
+            qualityMode: '',
+            quality: null,
             headers: '',
             proxy: emptyProxy(),
             sourceId: '',
@@ -1100,6 +1282,8 @@ export function GroupsPage() {
       prefetch: prefetchForm(channel?.prefetch),
       isNew: !channel,
     });
+    if (channel) loadEffective({ gid, cid: channel.id }, `${gid}/${channel.id}`);
+    else setEffective(null);
   };
 
   const needle = keyword.trim().toLowerCase();
@@ -1412,9 +1596,18 @@ export function GroupsPage() {
                 ) : (
                   <Badge tone="muted">本地</Badge>
                 )}
-                {group.offline_on_fail === true && (
-                  <HoverTip text="组内探测失败的频道不进订阅。频道可以单独覆盖。">
-                    <Badge tone="warn">失败下线</Badge>
+                {group.quality?.enabled === false ? (
+                  <HoverTip text="本组及继承本值的频道不参与质量检测。更具体的频道可强制参与。">
+                    <Badge tone="muted">免检</Badge>
+                  </HoverTip>
+                ) : group.quality?.enabled === true ? (
+                  <HoverTip text="本组频道参与质量检测，除非更具体的频道设为免检。">
+                    <Badge tone="info">参与检测</Badge>
+                  </HoverTip>
+                ) : null}
+                {group.offline_on_fail === true && group.quality?.enabled !== false && (
+                  <HoverTip text="组内手工频道质量失败后从订阅隐藏。免检频道不参与检测；同步频道由质量准入移出。">
+                    <Badge tone="warn">失败隐藏</Badge>
                   </HoverTip>
                 )}
                 <HoverTip text={modeTip(group.mode)}>
@@ -1427,6 +1620,11 @@ export function GroupsPage() {
                     <span className={`badge ${counts.valid === counts.tested ? 'ok' : 'warn'}`}>
                       合格 {counts.valid} / {counts.tested}
                     </span>
+                  </HoverTip>
+                )}
+                {(exemptByGroup.get(group.id) ?? 0) > 0 && (
+                  <HoverTip text="免检频道不探测、不移出。合格分母不含免检频道。">
+                    <Badge tone="muted">免检 {exemptByGroup.get(group.id)}</Badge>
                   </HoverTip>
                 )}
                 <span
@@ -1552,6 +1750,7 @@ export function GroupsPage() {
               const menuKey = `${group.id}/${channel.id}`;
               const state = health[menuKey];
               const qualityResult = quality[menuKey];
+              const exemptLayer = exemptions[menuKey];
               const offlineOnFail =
                 channel.offline_on_fail ?? (group.offline_on_fail === true);
               const offline = healthEnabled && offlineOnFail && state?.ok === false;
@@ -1692,11 +1891,19 @@ export function GroupsPage() {
                           <Badge tone="muted">{modeCode(effectiveMode)}</Badge>
                         </HoverTip>
                       )}
-                      {!channel.source_id && (
-                        <Badge tone={offlineOnFail ? 'warn' : 'muted'}>
-                          {offlineOnFail ? '失败下线' : '失败保留'}
-                        </Badge>
-                      )}
+                      {exemptLayer ? (
+                        <HoverTip
+                          text={`不参与质量检测（来源：${exemptLayerLabel(
+                            exemptLayer,
+                          )}）。不探测、不移出、不下线。`}
+                        >
+                          <Badge tone="muted">免检</Badge>
+                        </HoverTip>
+                      ) : !channel.source_id && offlineOnFail ? (
+                        <HoverTip text="质量失败后从订阅隐藏。仅在本频道参与质量检测时生效。">
+                          <Badge tone="warn">失败隐藏</Badge>
+                        </HoverTip>
+                      ) : null}
                       {tvgId !== '' && <Badge tone="muted">tvg-id</Badge>}
                       {logo !== '' && <Badge tone="muted">台标</Badge>}
                       <PrefetchBadge raw={channel.prefetch} />
@@ -1978,13 +2185,30 @@ export function GroupsPage() {
               width={200}
             />
           </Field>
-          <Field
-            label="探测失败下线"
-            tip="开启后，组内最近一次探测失败的频道不出现在订阅里。探测成功后自动恢复。频道可以单独覆盖。"
-            hint="默认关闭。需要启用健康探测。"
-          >
+          <hr className="divider" />
+          <div className="section-title">质量检测</div>
+          <Field label="质量检测" hint="继承源级或全局设置。更具体的频道可覆盖本组。">
+            <QualityChoice
+              value={groupForm.form.qualityMode}
+              onChange={(qualityMode) =>
+                setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
+              }
+            />
+          </Field>
+          <p className="hint">
+            {groupQualitySummary(
+              groupForm.isNew,
+              groupForm.form.qualityMode,
+              effective?.key === groupForm.form.id ? effective : null,
+            )}
+          </p>
+
+          <hr className="divider" />
+          <div className="section-title">失败处理（仅手工频道）</div>
+          <div className="row between">
+            <span className="muted">手工频道失败后从订阅隐藏</span>
             <Switch
-              label="探测失败下线"
+              label="手工频道失败后从订阅隐藏"
               checked={groupForm.form.offlineOnFail}
               onChange={(offlineOnFail) =>
                 setGroupForm({
@@ -1993,7 +2217,11 @@ export function GroupsPage() {
                 })
               }
             />
-          </Field>
+          </div>
+          <p className="hint">
+            只影响订阅清单，不删除频道，不拦截播放。关闭后，本组手工频道不参与质量检测（免检）。
+            同步源频道失败后由质量准入移出，不受此开关影响。
+          </p>
           <NetworkBlock
             summary="网络配置 · 分组默认值，频道可以单独覆盖"
             proxy={groupForm.form.proxy}
@@ -2316,33 +2544,67 @@ export function GroupsPage() {
           </details>
 
           <hr className="divider" />
+          <div className="section-title">质量检测</div>
+          <Field
+            label="质量检测"
+            hint={
+              channelForm.form.sourceId
+                ? '继承源级、分组或全局设置。免检后不探测、不移出，仍保留在分组与订阅。'
+                : '仅当本频道参与质量检测时，「隐藏」才生效。'
+            }
+          >
+            <QualityChoice
+              value={channelForm.form.qualityMode}
+              onChange={(qualityMode) =>
+                setChannelForm({
+                  ...channelForm,
+                  form: { ...channelForm.form, qualityMode },
+                })
+              }
+            />
+          </Field>
+          <p className="hint">
+            {channelQualitySummary(
+              channelForm.isNew,
+              channelForm.form.qualityMode,
+              effective?.key === `${channelForm.gid}/${channelForm.form.id}` ? effective : null,
+              channelForm.form.sourceId ? '' : channelForm.form.offlineOnFail,
+            )}
+          </p>
+
+          <hr className="divider" />
           <div className="section-title">失败处理</div>
           {channelForm.form.sourceId ? (
             <p className="hint">
               由源门控管理，失败立即移出。源停用或删除时可选择保留频道。
             </p>
           ) : (
-            <Field
-              label="手工频道失败处理"
-              tip="质量校验失败时如何处理。默认跟随分组；开启后只从订阅隐藏，不删除频道。"
-              hint="质量停用时回退到健康探测的失败下线。"
-            >
-              <Select
-                ariaLabel="手工频道失败处理"
-                value={channelForm.form.offlineOnFail}
-                options={OFFLINE_OPTIONS}
-                onChange={(next) =>
-                  setChannelForm({
-                    ...channelForm,
-                    form: {
-                      ...channelForm.form,
-                      offlineOnFail: next as ChannelForm['offlineOnFail'],
-                    },
-                  })
-                }
-                width={200}
-              />
-            </Field>
+            <>
+              <Field
+                label="失败后从订阅隐藏"
+                tip="仅影响订阅清单，不删除频道。仅当本频道参与质量检测时，「隐藏」才生效。"
+                hint="选择「保留（不检测）」时，本频道不探测，也不会因质量失败隐藏。"
+              >
+                <Select
+                  ariaLabel="失败后从订阅隐藏"
+                  value={channelForm.form.offlineOnFail}
+                  options={OFFLINE_OPTIONS}
+                  onChange={(next) =>
+                    setChannelForm({
+                      ...channelForm,
+                      form: {
+                        ...channelForm.form,
+                        offlineOnFail: next as ChannelForm['offlineOnFail'],
+                      },
+                    })
+                  }
+                  width={200}
+                />
+              </Field>
+              <p className="hint">
+                关闭失败隐藏是硬免检：即使质量选「参与检测」，本频道仍不探测。
+              </p>
+            </>
           )}
 
           <NetworkBlock

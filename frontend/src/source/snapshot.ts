@@ -22,7 +22,13 @@ const cache = new Map<string, CacheEntry>();
 
 function signatures(source: EditableSource) {
   const plain = cleanSource(toSource(source));
-  const { channel_overrides: _overrides, ...withoutOverrides } = plain;
+  const {
+    channel_overrides: _overrides,
+    quality: _quality,
+    quality_groups: _groups,
+    quality_channels: _channels,
+    ...withoutQuality
+  } = plain;
   return {
     fetch: stableStringify({
       url: plain.url,
@@ -30,8 +36,8 @@ function signatures(source: EditableSource) {
       proxy: plain.proxy?.addr.trim() ? plain.proxy : null,
       mode: plain.mode,
     }),
-    data: stableStringify(plain),
-    rows: stableStringify(withoutOverrides),
+    data: stableStringify(withoutQuality),
+    rows: stableStringify(withoutQuality),
   };
 }
 

@@ -281,9 +281,42 @@ pub async fn put_config(
             .meta_set(crate::quality::GUARD_TRIPPED_KIND, "");
         state.sources.clear_guard_pause();
     }
+    cleanup_exempt_transitions(&state, &previous, &state.snapshot());
 
     tracing::info!("配置已保存并生效");
     Ok(Json(json!({ "ok": true, "revision": revision })))
+}
+
+/// 全量保存后清理「参与 → 免检」频道的旧结果与内存状态。
+fn cleanup_exempt_transitions(
+    state: &AppState,
+    previous: &config::Config,
+    current: &config::Config,
+) {
+    for group in &previous.groups {
+        for channel in &group.channels {
+            if crate::quality::exempt::channel(previous, group, channel).is_some() {
+                continue;
+            }
+            let Some(new_group) = current.group(&group.id) else {
+                continue;
+            };
+            let Some(new_channel) = new_group.channels.iter().find(|item| item.id == channel.id)
+            else {
+                continue;
+            };
+            if crate::quality::exempt::channel(current, new_group, new_channel).is_none() {
+                continue;
+            }
+            state.quality.forget(&group.id, &channel.id);
+            let key = if channel.source_id.is_empty() {
+                format!("channel:{}/{}", group.id, channel.id)
+            } else {
+                format!("sync:{}:{}", channel.source_id, channel.source_key)
+            };
+            let _ = state.quality_store.delete(&key);
+        }
+    }
 }
 
 /// `POST /api/panel/reload`——从数据库重读配置。

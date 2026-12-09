@@ -894,3 +894,64 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 2. 订阅渲染（§5）：总订阅与分组订阅、`access` 过滤、Token 附加、`m3u_header_lines`、`x-tvg-url`（EPG 开启时输出）。
 3. 分组导出（§6.2 两个 `export`）。
 4. 冒烟脚本扩展：分组/频道增删改、订阅形状断言、`access` 矩阵断言。
+
+## 7. 质量免检接口
+
+### 7.1 `GET /api/panel/quality/effective`
+
+参数：`source_id`、`gid`、`cid`，全部可选。
+
+响应字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `rules` | object | 有效阈值。 |
+| `rules.enabled` | bool | 是否实际参与检测。 |
+| `source_layer` | string | 阈值来源层。 |
+| `exempt` | bool / null | 是否免检。只有 `gid + cid` 有值。 |
+| `exempt_layer` | string / null | 免检来源层。 |
+
+三态约定：
+
+- `gid + cid` 命中：`exempt` 与 `exempt_layer` 有值。
+- 只有 `gid`：`exempt = null`。`rules.enabled` 是分组层结论。
+- 缺参或未命中：`exempt = null`。`rules` 为全局值。
+
+### 7.2 `GET /api/panel/quality/exemptions`
+
+响应：
+
+```json
+{ "items": [{ "gid": "...", "cid": "...", "layer": "source_channel" }] }
+```
+
+- 只含免检频道。
+- `layer` 取值：`channel`、`source_channel`、`group`、`source_group`、`source`、`manual_offline`。
+- 跳过归档分组。
+- 全局关闭时仍返回。
+
+### 7.3 `GET /api/panel/quality/status`
+
+`counts` 新增 `exempt`。
+
+- 类型：number。
+- 口径与 exemptions 一致。
+- 包含手工频道保留。
+
+### 7.4 `POST /api/panel/quality/run`
+
+新增 400 条件。
+
+- 指定的频道、分组、源或全部范围中，没有参与检测的频道。
+- 响应：400「范围内频道已全部免检」。
+- 不启动空运行。
+
+### 7.5 源 PUT
+
+`PUT /api/panel/playlist/sources/{id}` 接受：
+
+- `quality`：三态与阈值。
+- `quality_groups`：上游分组映射。
+- `quality_channels`：频道规则键映射。
+
+保存后清理由参与变为免检的频道结果。
