@@ -129,6 +129,23 @@ function hitsChannelControl(node: EventTarget | null): boolean {
   return node instanceof Element && node.closest(CHANNEL_ROW_CONTROLS) !== null;
 }
 
+/** 本页记住的已展开分组。只影响显示，不写回配置。 */
+const GROUP_EXPANDED_KEY = 'tv_buddy_groups_expanded';
+
+function readExpandedGroups(): string[] {
+  try {
+    const raw = localStorage.getItem(GROUP_EXPANDED_KEY);
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(parsed.filter((item): item is string => typeof item === 'string')),
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** 拖动落点：目标元素与插入方位。`after` 为真表示插到目标后面。 */
 type DropMark = { el: HTMLElement; after: boolean };
 
@@ -615,8 +632,14 @@ export function GroupsPage() {
   const [selected, setSelected] = useState<string[]>([]);
   /** 选中的频道。分组单独记录，删除时再合并。 */
   const [selectedChannels, setSelectedChannels] = useState<{ gid: string; cid: string }[]>([]);
-  /** 已折叠的分组 id。只影响本页显示，不写回配置。 */
-  const [collapsed, setCollapsed] = useState<string[]>([]);
+  /** 已展开的分组 id。默认空数组＝全部分组收起，不写回配置。 */
+  const [expanded, setExpanded] = useState<string[]>(readExpandedGroups);
+  /** 搜索期间临时收起的分组。不持久化。 */
+  const [searchCollapsed, setSearchCollapsed] = useState<string[]>([]);
+  /** 搜索是否生效。 */
+  const searchActive = keyword.trim() !== '';
+  const isExpanded = (gid: string) =>
+    searchActive ? !searchCollapsed.includes(gid) : expanded.includes(gid);
   /** 正在拖动的分组 id。为空表示没有拖动。 */
   const [dragging, setDragging] = useState('');
   /** 正在拖动的频道。只允许在同一分组内排序。 */
@@ -628,8 +651,6 @@ export function GroupsPage() {
   const channelDropRef = useRef<DropMark | null>(null);
   /** 标题栏按下时的元素。按下与松开不在同一元素时，click 落在共同祖先上。 */
   const headPress = useRef<EventTarget | null>(null);
-  /** 上一轮是否在搜索。搜索刚开始时展开全部分组，露出匹配的频道。 */
-  const searching = useRef(false);
   /** 解析脚本列表；打开频道弹窗时按需加载。 */
   const [scripts, setScripts] = useState<string[]>([]);
   /** 解析脚本管理弹窗。从频道表单打开，不离开当前编辑。 */
@@ -640,10 +661,18 @@ export function GroupsPage() {
   const [sourceNames, setSourceNames] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    const active = keyword.trim() !== '';
-    if (active && !searching.current) setCollapsed([]);
-    searching.current = active;
+    // 新关键字重新展开命中的分组，只清临时状态，不动持久化状态。
+    setSearchCollapsed((current) => (current.length > 0 ? [] : current));
   }, [keyword]);
+
+  // 展开状态只影响本页显示，按浏览器记住。
+  useEffect(() => {
+    try {
+      localStorage.setItem(GROUP_EXPANDED_KEY, JSON.stringify(expanded));
+    } catch {
+      // 隐私模式禁用存储。本次会话仍然生效。
+    }
+  }, [expanded]);
 
   // 分组被删除后，清掉失效的分组筛选。
   useEffect(() => {
@@ -651,6 +680,14 @@ export function GroupsPage() {
       setGroupFilter('');
     }
   }, [groups, groupFilter]);
+
+  // 选中具体分组时展开它，保证筛选后能看到频道。
+  useEffect(() => {
+    if (groupFilter === '') return;
+    setExpanded((current) =>
+      current.includes(groupFilter) ? current : [...current, groupFilter],
+    );
+  }, [groupFilter]);
 
   useEffect(() => {
     void api<{ token?: string }>('GET', '/me')
@@ -660,7 +697,16 @@ export function GroupsPage() {
 
   const load = useCallback(async () => {
     try {
-      setGroups(await api<Group[]>('GET', '/groups/export'));
+      const list = await api<Group[]>('GET', '/groups/export');
+      setGroups(list);
+      // 只保留仍存在的分组 id。加载失败时不清理，避免误删记忆。
+      const live = new Set(list.map((group) => group.id));
+      const keepLive = (current: string[]) => {
+        const next = current.filter((id) => live.has(id));
+        return next.length === current.length ? current : next;
+      };
+      setExpanded(keepLive);
+      setSearchCollapsed(keepLive);
       // 逐频道探测结果；未启用探测时为空对象。
       const body = await api<{ enabled?: boolean; entries?: Record<string, HealthEntry> }>(
         'GET',
@@ -848,6 +894,10 @@ export function GroupsPage() {
     try {
       if (isNew) {
         await api('POST', '/groups', { id: form.id, ...payload });
+        setExpanded((current) =>
+          current.includes(form.id) ? current : [...current, form.id],
+        );
+        setSearchCollapsed((current) => current.filter((id) => id !== form.id));
       } else {
         await api('PUT', `/groups/${form.id}`, payload);
       }
@@ -893,6 +943,8 @@ export function GroupsPage() {
     try {
       if (isNew) {
         await api('POST', `/groups/${gid}/channels`, { id: form.id, ...payload });
+        setExpanded((current) => (current.includes(gid) ? current : [...current, gid]));
+        setSearchCollapsed((current) => current.filter((id) => id !== gid));
       } else {
         await api('PUT', `/groups/${gid}/channels/${form.id}`, payload);
       }
@@ -1139,9 +1191,10 @@ export function GroupsPage() {
 
   /** 折叠或展开一个分组的频道列表。 */
   const toggleCollapsed = (gid: string) => {
-    setCollapsed((current) =>
-      current.includes(gid) ? current.filter((item) => item !== gid) : [...current, gid],
-    );
+    const toggle = (current: string[]) =>
+      current.includes(gid) ? current.filter((item) => item !== gid) : [...current, gid];
+    if (searchActive) setSearchCollapsed(toggle);
+    else setExpanded(toggle);
   };
 
   /** 批量导出：逐个 `GET /groups/{gid}/export`，合成一个 JSON 数组。 */
@@ -1331,6 +1384,31 @@ export function GroupsPage() {
   const totalChannels = groups.reduce((sum, group) => sum + (group.channels?.length ?? 0), 0);
   /** 当前可见的频道数。筛选时只算命中的频道。 */
   const shownChannels = visible.reduce((sum, item) => sum + item.channels.length, 0);
+  /** 当前可见分组里已展开的数量。 */
+  const expandedVisible = visible.filter((item) => isExpanded(item.group.id)).length;
+  const allVisibleExpanded = visible.length > 0 && expandedVisible === visible.length;
+  const allVisibleCollapsed = visible.length > 0 && expandedVisible === 0;
+
+  /** 只作用于当前可见（搜索或筛选结果）的分组。 */
+  const setVisibleExpanded = (open: boolean) => {
+    const ids = visible.map((item) => item.group.id);
+    if (searchActive) {
+      setSearchCollapsed(open ? [] : ids);
+      return;
+    }
+    if (open) {
+      setExpanded((current) => {
+        const next = new Set([...current, ...ids]);
+        return next.size === current.length ? current : [...next];
+      });
+    } else {
+      const drop = new Set(ids);
+      setExpanded((current) =>
+        current.some((id) => drop.has(id)) ? current.filter((id) => !drop.has(id)) : current,
+      );
+    }
+  };
+
   const clearFilters = () => {
     setKeyword('');
     setGroupFilter('');
@@ -1463,11 +1541,33 @@ export function GroupsPage() {
             清除筛选
           </button>
         )}
+        {visible.length > 0 && (
+          <div className="row">
+            <button
+              className="ghost"
+              title="展开当前筛选结果中的全部分组"
+              aria-disabled={allVisibleExpanded}
+              onClick={() => setVisibleExpanded(true)}
+            >
+              <Icon name="down" size={14} />
+              全部展开
+            </button>
+            <button
+              className="ghost"
+              title="收起当前筛选结果中的全部分组"
+              aria-disabled={allVisibleCollapsed}
+              onClick={() => setVisibleExpanded(false)}
+            >
+              <Icon name="up" size={14} />
+              全部收起
+            </button>
+          </div>
+        )}
         {groups.length > 0 && (
           <span className="muted filter-count" aria-live="polite">
             {filtering
-              ? `显示 ${visible.length} / ${groups.length} 个分组 · ${shownChannels} 个频道`
-              : `共 ${groups.length} 个分组 · ${totalChannels} 个频道`}
+              ? `显示 ${visible.length} / ${groups.length} 个分组 · ${shownChannels} 个频道 · 已展开 ${expandedVisible} 组`
+              : `共 ${groups.length} 个分组 · ${totalChannels} 个频道 · 已展开 ${expandedVisible} 组`}
           </span>
         )}
       </div>
@@ -1514,13 +1614,14 @@ export function GroupsPage() {
         const channels = group.channels ?? [];
         // 排序按 `groups` 的绝对下标；搜索过滤时也不会错位。
         const groupIndex = groups.indexOf(group);
-        const isCollapsed = collapsed.includes(group.id);
+        const isExpandedGroup = isExpanded(group.id);
+        const panelId = `group-channels-${encodeURIComponent(group.id)}`;
         const counts = qualityCounts(channels, quality, group.id);
         return (
           <div
-            className={`card flush group-card${dragging === group.id ? ' dragging' : ''}${
-              multi && selected.includes(group.id) ? ' selected' : ''
-            }`}
+            className={`card flush group-card${isExpandedGroup ? '' : ' collapsed'}${
+              dragging === group.id ? ' dragging' : ''
+            }${multi && selected.includes(group.id) ? ' selected' : ''}`}
             key={group.id}
             onDragOver={(event) => {
               if (dragging === '') return;
@@ -1742,18 +1843,20 @@ export function GroupsPage() {
                 )}
                 <button
                   className="icon-btn chev"
-                  title={isCollapsed ? '展开分组' : '折叠分组'}
-                  aria-label={isCollapsed ? '展开分组' : '折叠分组'}
-                  aria-expanded={!isCollapsed}
+                  title={isExpandedGroup ? '折叠分组' : '展开分组'}
+                  aria-label={`${isExpandedGroup ? '折叠' : '展开'}分组 ${group.name || group.id}`}
+                  aria-expanded={isExpandedGroup}
+                  aria-controls={isExpandedGroup ? panelId : undefined}
                   onClick={() => toggleCollapsed(group.id)}
                 >
-                  <Icon name="down" size={13} className={isCollapsed ? 'folded' : ''} />
+                  <Icon name="down" size={13} className={isExpandedGroup ? '' : 'folded'} />
                 </button>
               </div>
             </div>
 
-            {!isCollapsed &&
-              shown.map((channel) => {
+            {isExpandedGroup && (
+              <div className="group-channels" id={panelId}>
+                {shown.map((channel) => {
               // 排序按钮按完整列表的下标判断边界，搜索过滤不影响排序。
               const channelIndex = channels.indexOf(channel);
               const menuKey = `${group.id}/${channel.id}`;
@@ -2037,9 +2140,13 @@ export function GroupsPage() {
                   )}
                 </div>
               );
-            })}
+                })}
 
-            {channels.length === 0 && <div className="ch-empty">这个分组还没有频道。</div>}
+                {channels.length === 0 && (
+                  <div className="ch-empty">这个分组还没有频道。</div>
+                )}
+              </div>
+            )}
           </div>
         );
       })}
@@ -2200,14 +2307,17 @@ export function GroupsPage() {
           </Field>
           <hr className="divider" />
           <div className="section-title">质量检测</div>
-          <Field label="质量检测" hint="继承源级或全局设置。更具体的频道可覆盖本组。">
-            <QualityChoice
-              value={groupForm.form.qualityMode}
-              onChange={(qualityMode) =>
-                setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
-              }
-            />
-          </Field>
+          <QualityChoice
+            value={groupForm.form.qualityMode}
+            descriptions={{
+              '': '跟随源级与全局设置。',
+              on: '本组频道参与检测，覆盖源级免检。',
+              off: '本组频道免检。更具体的频道仍可强制参与。',
+            }}
+            onChange={(qualityMode) =>
+              setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
+            }
+          />
           <p className="hint">
             {groupQualitySummary(
               groupForm.isNew,
@@ -2558,24 +2668,22 @@ export function GroupsPage() {
 
           <hr className="divider" />
           <div className="section-title">质量检测</div>
-          <Field
-            label="质量检测"
-            hint={
-              channelForm.form.sourceId
-                ? '继承源级、分组或全局设置。免检后不探测、不移出，仍保留在分组与订阅。'
-                : '仅当本频道参与质量检测时，「隐藏」才生效。'
+          <QualityChoice
+            value={channelForm.form.qualityMode}
+            descriptions={{
+              '': '跟随分组、源与全局设置。',
+              on: channelForm.form.sourceId
+                ? '本频道参与检测，覆盖上层免检。'
+                : '本频道参与检测，覆盖上层免检。关闭失败隐藏时仍免检。',
+              off: '本频道不探测、不移出、不下线。',
+            }}
+            onChange={(qualityMode) =>
+              setChannelForm({
+                ...channelForm,
+                form: { ...channelForm.form, qualityMode },
+              })
             }
-          >
-            <QualityChoice
-              value={channelForm.form.qualityMode}
-              onChange={(qualityMode) =>
-                setChannelForm({
-                  ...channelForm,
-                  form: { ...channelForm.form, qualityMode },
-                })
-              }
-            />
-          </Field>
+          />
           <p className="hint">
             {channelQualitySummary(
               channelForm.isNew,

@@ -1093,20 +1093,19 @@ function QualityCard({
         </a>
       }
     >
-      <Field
-        label="质量检测"
-        hint={
-          readOnly
-            ? '聚合源不使用质量检测；切换到托管后生效。'
-            : '免检的频道不探测、不移出、不下线。更具体的分组或频道可强制参与；分组与频道上的设置会覆盖这里。'
-        }
-      >
-        <QualityChoice
-          value={mode}
-          disabled={readOnly}
-          onChange={(next) => patch({ quality: qualityWithEnabled(draft.quality, next) })}
-        />
-      </Field>
+      <QualityChoice
+        value={mode}
+        disabled={readOnly}
+        onChange={(next) => patch({ quality: qualityWithEnabled(draft.quality, next) })}
+        descriptions={{
+          '': '跟随全局开关。全局关闭时不探测。',
+          on: '本源频道参与检测。全局开关仍需开启。',
+          off: '本源频道不探测、不移出、不下线。',
+        }}
+      />
+      {readOnly ? (
+        <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
+      ) : null}
       <p className="hint">当前：{current}</p>
     </Card>
   );

@@ -1109,46 +1109,64 @@ export function Switch({
   );
 }
 
-/** 质量三态：继承 / 参与检测 / 免检。 */
+/** 质量三态：继承 / 强制参与 / 免检。 */
+export type QualityChoiceMode = '' | 'on' | 'off';
+
+const QUALITY_DESCRIPTIONS: Record<QualityChoiceMode, string> = {
+  '': '跟随上层设置。上层免检时，本层也免检。',
+  on: '本层明确要求检测，可覆盖上层的免检。',
+  off: '本层不探测、不移出、不下线。更具体的频道仍可强制参与。',
+};
+
 export function QualityChoice({
   value,
   onChange,
   disabled,
   describedBy,
+  descriptions,
 }: {
-  value: '' | 'on' | 'off';
-  onChange: (next: '' | 'on' | 'off') => void;
+  value: QualityChoiceMode;
+  onChange: (next: QualityChoiceMode) => void;
   disabled?: boolean;
   describedBy?: string;
+  /** 覆盖当前选项的说明。缺项用默认说明。 */
+  descriptions?: Partial<Record<QualityChoiceMode, string>>;
 }) {
   const name = useId();
-  const options: { value: '' | 'on' | 'off'; label: string }[] = [
+  const hintId = useId();
+  const options: { value: QualityChoiceMode; label: string }[] = [
     { value: '', label: '继承' },
-    { value: 'on', label: '参与检测' },
+    { value: 'on', label: '强制参与' },
     { value: 'off', label: '免检' },
   ];
+  const hint = descriptions?.[value] ?? QUALITY_DESCRIPTIONS[value];
   return (
-    <fieldset
-      className="quality-choice"
-      disabled={disabled}
-      aria-describedby={describedBy}
-    >
-      <legend className="sr-only">质量检测</legend>
-      {options.map((option) => (
-        <label
-          key={option.value}
-          className={`quality-choice-item${value === option.value ? ' active' : ''}`}
-        >
-          <input
-            type="radio"
-            name={name}
-            checked={value === option.value}
-            onChange={() => onChange(option.value)}
-          />
-          <span>{option.label}</span>
-        </label>
-      ))}
-    </fieldset>
+    <div className="quality-choice-wrap">
+      <fieldset
+        className="quality-choice"
+        disabled={disabled}
+        aria-describedby={describedBy ? `${describedBy} ${hintId}` : hintId}
+      >
+        <legend className="sr-only">质量检测</legend>
+        {options.map((option) => (
+          <label
+            key={option.value}
+            className={`quality-choice-item${value === option.value ? ' active' : ''}`}
+          >
+            <input
+              type="radio"
+              name={name}
+              checked={value === option.value}
+              onChange={() => onChange(option.value)}
+            />
+            <span>{option.label}</span>
+          </label>
+        ))}
+      </fieldset>
+      <p className="hint quality-choice-hint" id={hintId}>
+        {hint}
+      </p>
+    </div>
   );
 }
 

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 
 import type { ChannelOverride, PreviewChannel, PreviewGroup } from '../api';
 import { Icon } from '../icons';
-import { Badge, Confirm, Field, Loading, Select } from '../ui';
+import { Badge, Confirm, Field, Loading, QualityChoice, Select } from '../ui';
 import {
   displayGroupOf,
   groupModeOf,
@@ -145,6 +145,11 @@ export function GroupsChannels({
 
   const qualityOfGroup = (key: string): boolean | undefined =>
     Object.prototype.hasOwnProperty.call(qualityGroups, key) ? qualityGroups[key] : undefined;
+
+  const qualityModeOfGroup = (key: string): '' | 'on' | 'off' => {
+    const value = qualityOfGroup(key);
+    return value === true ? 'on' : value === false ? 'off' : '';
+  };
 
   const toggleGroupSelected = (key: string) => {
     setGroupSelected((current) => {
@@ -476,6 +481,30 @@ export function GroupsChannels({
                   {selectedGroup.visible}
                 </span>
               </div>
+              <div className="group-quality-row">
+                <span className="group-quality-label">质量检测</span>
+                <QualityChoice
+                  value={qualityModeOfGroup(selectedGroup.original)}
+                  disabled={disabled || qualityReadOnly}
+                  descriptions={{
+                    '': '跟随源级与全局设置。',
+                    on: '本组频道参与检测，覆盖源级免检。',
+                    off: '本组频道免检。更具体的频道仍可强制参与。',
+                  }}
+                  onChange={(next) =>
+                    onQualityGroups(
+                      setQualityToggle(
+                        qualityGroups,
+                        selectedGroup.original,
+                        next === '' ? null : next === 'on',
+                      ),
+                    )
+                  }
+                />
+              </div>
+              {qualityReadOnly ? (
+                <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
+              ) : null}
               <div className="group-process-controls">
                 <Select
                   ariaLabel={`${selectedGroup.original} 目标方式`}

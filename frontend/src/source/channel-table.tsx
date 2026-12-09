@@ -247,6 +247,24 @@ export function ChannelTable({
     announce(`频道质量检测已设为${label}：${count} 条`);
   };
 
+  /** 单行质量三态。`select` 的值：`''` / `on` / `off`。 */
+  const setRowQuality = (key: string, raw: string) => {
+    if (qualityReadOnly) {
+      onError('聚合源不使用质量检测；切换到托管后生效。');
+      return;
+    }
+    const value = raw === '' ? null : raw === 'on';
+    if (value !== null) {
+      const projected = new Set(Object.keys(qualityChannels));
+      projected.add(key);
+      if (projected.size > MAX_QUALITY_CHANNELS) {
+        onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。`);
+        return;
+      }
+    }
+    onQualityChannels(setQualityToggle(qualityChannels, key, value));
+  };
+
   const buildWhitelist = () => {
     if (!groupKey || selected.size === 0 || truncated) return;
     if (displayGroups.get(groupKey) === null) return;
@@ -436,6 +454,7 @@ export function ChannelTable({
                 <th>显示名</th>
                 <th className="channel-group-col">最终分组</th>
                 <th className="channel-id-col">标识</th>
+                <th>质量检测</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -516,6 +535,19 @@ export function ChannelTable({
                     </td>
                     <td className="channel-id-col mono" title={row.key}>
                       {row.tvg_id || '—'}
+                    </td>
+                    <td>
+                      <select
+                        className="quality-select"
+                        aria-label={`${row.raw_name || row.key} 质量检测`}
+                        value={quality === false ? 'off' : quality === true ? 'on' : ''}
+                        disabled={disabled || qualityReadOnly}
+                        onChange={(event) => setRowQuality(row.key, event.target.value)}
+                      >
+                        <option value="">继承</option>
+                        <option value="on">强制参与</option>
+                        <option value="off">免检</option>
+                      </select>
                     </td>
                     <td>
                       <div className="row">
