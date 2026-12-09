@@ -1099,7 +1099,7 @@ function QualityCard({
         onChange={(next) => patch({ quality: qualityWithEnabled(draft.quality, next) })}
         descriptions={{
           '': '跟随全局开关。全局关闭时不探测。',
-          on: '本源频道参与检测。全局开关仍需开启。',
+          on: '本源频道必检。全局开关仍需开启。',
           off: '本源频道不探测、不移出、不下线。',
         }}
       />

@@ -1707,7 +1707,7 @@ export function GroupsPage() {
                   <Badge tone="muted">本地</Badge>
                 )}
                 {group.quality?.enabled === false ? (
-                  <HoverTip text="本组及继承本值的频道不参与质量检测。更具体的频道可强制参与。">
+                  <HoverTip text="本组及继承本值的频道不参与质量检测。更具体的频道可设为必检。">
                     <Badge tone="muted">免检</Badge>
                   </HoverTip>
                 ) : group.quality?.enabled === true ? (
@@ -2311,8 +2311,8 @@ export function GroupsPage() {
             value={groupForm.form.qualityMode}
             descriptions={{
               '': '跟随源级与全局设置。',
-              on: '本组频道参与检测，覆盖源级免检。',
-              off: '本组频道免检。更具体的频道仍可强制参与。',
+              on: '本组频道必检，覆盖源级免检。',
+              off: '本组频道免检。更具体的频道仍可设为必检。',
             }}
             onChange={(qualityMode) =>
               setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
@@ -2673,8 +2673,8 @@ export function GroupsPage() {
             descriptions={{
               '': '跟随分组、源与全局设置。',
               on: channelForm.form.sourceId
-                ? '本频道参与检测，覆盖上层免检。'
-                : '本频道参与检测，覆盖上层免检。关闭失败隐藏时仍免检。',
+                ? '本频道必检，覆盖上层免检。'
+                : '本频道必检，覆盖上层免检。关闭失败隐藏时仍免检。',
               off: '本频道不探测、不移出、不下线。',
             }}
             onChange={(qualityMode) =>

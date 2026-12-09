@@ -243,7 +243,7 @@ export function ChannelTable({
     onQualityChannels(next);
     const count = selected.size;
     setSelected(new Set());
-    const label = value === false ? '免检' : value === true ? '强制参与检测' : '恢复继承';
+    const label = value === false ? '免检' : value === true ? '必检' : '恢复继承';
     announce(`频道质量检测已设为${label}：${count} 条`);
   };
 
@@ -545,7 +545,7 @@ export function ChannelTable({
                         onChange={(event) => setRowQuality(row.key, event.target.value)}
                       >
                         <option value="">继承</option>
-                        <option value="on">强制参与</option>
+                        <option value="on">必检</option>
                         <option value="off">免检</option>
                       </select>
                     </td>
@@ -659,7 +659,7 @@ export function ChannelTable({
               disabled={disabled || qualityReadOnly}
               onClick={() => applyQuality(true)}
             >
-              强制参与所选
+              必检所选
             </button>
             <button
               className="chip"

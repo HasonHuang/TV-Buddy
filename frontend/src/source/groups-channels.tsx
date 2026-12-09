@@ -175,7 +175,7 @@ export function GroupsChannels({
     }
     onQualityGroups(next);
     setGroupSelected(new Set());
-    const label = value === false ? '免检' : value === true ? '强制参与检测' : '恢复继承';
+    const label = value === false ? '免检' : value === true ? '必检' : '恢复继承';
     onNotice(`分组质量检测已设为${label}：${count} 组`);
   };
 
@@ -394,7 +394,7 @@ export function GroupsChannels({
                   disabled={disabled || qualityReadOnly}
                   onClick={() => applyGroupQuality(true)}
                 >
-                  强制参与所选
+                  必检所选
                 </button>
                 <button
                   className="chip"
@@ -489,7 +489,7 @@ export function GroupsChannels({
                   descriptions={{
                     '': '跟随源级与全局设置。',
                     on: '本组频道参与检测，覆盖源级免检。',
-                    off: '本组频道免检。更具体的频道仍可强制参与。',
+                    off: '本组频道免检。更具体的频道仍可设为必检。',
                   }}
                   onChange={(next) =>
                     onQualityGroups(

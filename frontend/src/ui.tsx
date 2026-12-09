@@ -1109,13 +1109,13 @@ export function Switch({
   );
 }
 
-/** 质量三态：继承 / 强制参与 / 免检。 */
+/** 质量三态：继承 / 必检 / 免检。 */
 export type QualityChoiceMode = '' | 'on' | 'off';
 
 const QUALITY_DESCRIPTIONS: Record<QualityChoiceMode, string> = {
   '': '跟随上层设置。上层免检时，本层也免检。',
-  on: '本层明确要求检测，可覆盖上层的免检。',
-  off: '本层不探测、不移出、不下线。更具体的频道仍可强制参与。',
+  on: '本层必须检测，可覆盖上层的免检。',
+  off: '本层不探测、不移出、不下线。更具体的频道仍可设为必检。',
 };
 
 export function QualityChoice({
@@ -1136,7 +1136,7 @@ export function QualityChoice({
   const hintId = useId();
   const options: { value: QualityChoiceMode; label: string }[] = [
     { value: '', label: '继承' },
-    { value: 'on', label: '强制参与' },
+    { value: 'on', label: '必检' },
     { value: 'off', label: '免检' },
   ];
   const hint = descriptions?.[value] ?? QUALITY_DESCRIPTIONS[value];
