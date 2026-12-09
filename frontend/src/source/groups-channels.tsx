@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useState } from 'react';
 
 import type { ChannelOverride, PreviewChannel, PreviewGroup } from '../api';
-import { Icon } from '../icons';
 import { Badge, Confirm, Field, Loading, QualityChoice, Select } from '../ui';
 import {
   displayGroupOf,
@@ -19,6 +18,7 @@ import {
 } from './model';
 import { ChannelTable } from './channel-table';
 import { baseOverride } from './channel-view';
+import type { NameSuggestion } from './name-suggest';
 import { PatternListEditor } from '../pattern-list';
 
 type ProcessMode = 'default' | 'map' | 'new' | 'existing';
@@ -61,6 +61,7 @@ export function GroupsChannels({
   loadingRows,
   overrides,
   existingGroups,
+  suggestions,
   selected,
   disabled,
   onSelect,
@@ -82,6 +83,8 @@ export function GroupsChannels({
   loadingRows: boolean;
   overrides: Record<string, ChannelOverride>;
   existingGroups: ExistingGroupOption[];
+  /** 已读取的频道名；用于过滤与白名单建议。 */
+  suggestions?: NameSuggestion[];
   selected: string | null;
   disabled?: boolean;
   onSelect: (group: string | null) => void;
@@ -100,7 +103,6 @@ export function GroupsChannels({
 }) {
   const [groupQuery, setGroupQuery] = useState('');
   const [pendingMap, setPendingMap] = useState<string | null>(null);
-  const [groupSelected, setGroupSelected] = useState<Set<string>>(new Set());
 
   const displayGroups = useMemo(
     () => buildDisplayGroups(draft, groups, existingGroups),
@@ -119,6 +121,16 @@ export function GroupsChannels({
         : 'default'
     : 'default';
   const selectedDisplay = selected ? displayGroups.get(selected) : undefined;
+  const groupSuggestions = useMemo(
+    () =>
+      selected && suggestions
+        ? suggestions.filter((item) => item.groups.includes(selected))
+        : undefined,
+    [selected, suggestions],
+  );
+  const selectedPatterns = selectedGroup
+    ? draft.group_include[selectedGroup.original] ?? []
+    : [];
   const filteredGroups = groups.filter((group) => {
     const needle = groupQuery.trim().toLowerCase();
     if (!needle) return true;
@@ -132,16 +144,6 @@ export function GroupsChannels({
     groups.length > 0 &&
     groups.every((group) => displayGroups.get(group.original) === null);
 
-  // 分组集合变化时，丢弃已不存在的选择。
-  useEffect(() => {
-    setGroupSelected((current) => {
-      if (current.size === 0) return current;
-      const valid = new Set(groups.map((group) => group.original));
-      const next = new Set<string>();
-      for (const key of current) if (valid.has(key)) next.add(key);
-      return next.size === current.size ? current : next;
-    });
-  }, [groups]);
 
   const qualityOfGroup = (key: string): boolean | undefined =>
     Object.prototype.hasOwnProperty.call(qualityGroups, key) ? qualityGroups[key] : undefined;
@@ -151,33 +153,6 @@ export function GroupsChannels({
     return value === true ? 'on' : value === false ? 'off' : '';
   };
 
-  const toggleGroupSelected = (key: string) => {
-    setGroupSelected((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const applyGroupQuality = (value: boolean | null) => {
-    if (qualityReadOnly) {
-      onError('聚合源不使用质量检测；切换到托管后生效。');
-      return;
-    }
-    if (groupSelected.size === 0) return;
-    const count = groupSelected.size;
-    let next = { ...qualityGroups };
-    for (const key of groupSelected) next = setQualityToggle(next, key, value);
-    if (value !== null && Object.keys(next).length > 2000) {
-      onError('源分组质量设置将超过 2000 条，已取消。请减少选择。');
-      return;
-    }
-    onQualityGroups(next);
-    setGroupSelected(new Set());
-    const label = value === false ? '免检' : value === true ? '必检' : '恢复继承';
-    onNotice(`分组质量检测已设为${label}：${count} 组`);
-  };
 
   const deleteGroupKeys = (name: string, source: EditableSource): EditableSource => {
     const groupMap = { ...source.group_map };
@@ -211,9 +186,13 @@ export function GroupsChannels({
       return;
     }
     if (mode === 'existing') {
+      const target = ownValue(draft.merge_into, selected);
       onDraft({
-        group_map: base.group_map,
-        merge_into: { ...base.merge_into, [selected]: ownValue(draft.merge_into, selected) },
+        // 还没选目标时先保留原组，避免「映射外丢弃」把组立刻丢掉。
+        group_map: target
+          ? base.group_map
+          : { ...base.group_map, [selected]: selected },
+        merge_into: { ...base.merge_into, [selected]: target },
         merge_new: base.merge_new,
       });
       return;
@@ -335,27 +314,35 @@ export function GroupsChannels({
         <div className="source-filter-grid">
           <PatternListEditor
             label="源级只保留"
-            hint="留空 = 全部保留；任一条命中即保留。支持 *、? 与 group:、id:、idname:、url:、name:、key: 前缀。"
+            hint="留空 = 全部保留；命中任一条即保留。"
             value={draft.include}
             onChange={(include) => onDraft({ include })}
+            suggestions={suggestions}
             disabled={disabled}
           />
           <PatternListEditor
             label="源级排除"
-            hint="留空 = 不排除；命中优先于只保留。支持同样的前缀与通配符。"
+            hint="留空 = 不排除；命中优先于只保留。"
             value={draft.exclude}
             onChange={(exclude) => onDraft({ exclude })}
+            suggestions={suggestions}
             disabled={disabled}
           />
         </div>
-        <p className="hint">
-          顺序：分组丢弃 → 全局排除 → 源级只保留 → 源级排除 → 组内只保留 → 频道动作。
-          组内只保留只能进一步收窄；频道级「保留」可救回源级/组内过滤。
-        </p>
-        <p className="hint">
-          过滤按上游原名/原分组匹配，不按改名后的名称；name: 与 key: 是精确匹配。
-          全局排除在全局设置中维护。
-        </p>
+        <details className="pattern-help">
+          <summary>规则说明</summary>
+          <p className="hint">
+            支持 *、? 与 group:、id:、idname:、url:、name:、key:
+            前缀。过滤按上游原名/原分组匹配，不按改名后的名称；name: 与 key: 是精确匹配。
+          </p>
+          <p className="hint">
+            读取频道后可点选频道名；点选添加原名，直接输入片段按包含匹配。
+          </p>
+          <p className="hint">
+            顺序：分组丢弃 → 全局排除 → 源级只保留 → 源级排除 → 组内只保留 → 频道动作。
+            组内只保留只能进一步收窄；频道级「保留」可救回源级/组内过滤。
+          </p>
+        </details>
       </details>
 
       <div className="groups-split">
@@ -375,43 +362,6 @@ export function GroupsChannels({
             <span>全部频道</span>
             <span className="group-count">{groups.reduce((sum, group) => sum + group.total, 0)}</span>
           </button>
-          {groupSelected.size > 0 ? (
-            <div className="batch-bar group-batch" role="region" aria-label="分组批量操作">
-              <div className="batch-info">
-                <Icon name="check" size={14} />
-                <span aria-live="polite">已选 {groupSelected.size} 组</span>
-              </div>
-              <div className="batch-row">
-                <button
-                  className="chip"
-                  disabled={disabled || qualityReadOnly}
-                  onClick={() => applyGroupQuality(false)}
-                >
-                  免检所选
-                </button>
-                <button
-                  className="chip"
-                  disabled={disabled || qualityReadOnly}
-                  onClick={() => applyGroupQuality(true)}
-                >
-                  必检所选
-                </button>
-                <button
-                  className="chip"
-                  disabled={disabled || qualityReadOnly}
-                  onClick={() => applyGroupQuality(null)}
-                >
-                  恢复继承
-                </button>
-                <button className="chip" onClick={() => setGroupSelected(new Set())}>
-                  清除选择
-                </button>
-              </div>
-              {qualityReadOnly ? (
-                <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
-              ) : null}
-            </div>
-          ) : null}
           {filteredGroups.map((group) => {
             const target = displayGroups.get(group.original);
             const label = group.original.trim() || '（无分组）';
@@ -430,14 +380,6 @@ export function GroupsChannels({
                 className={`group-row${selected === group.original ? ' active' : ''}`}
                 key={group.original}
               >
-                <input
-                  type="checkbox"
-                  className="group-check"
-                  aria-label={`批量选择分组 ${label}（${group.total} 个频道）`}
-                  checked={groupSelected.has(group.original)}
-                  disabled={disabled || qualityReadOnly}
-                  onChange={() => toggleGroupSelected(group.original)}
-                />
                 <button
                   className={`group-item${selected === group.original ? ' active' : ''}`}
                   aria-pressed={selected === group.original}
@@ -462,7 +404,7 @@ export function GroupsChannels({
                 {quality === false ? (
                   <Badge tone="muted">免检</Badge>
                 ) : quality === true ? (
-                  <Badge tone="info">参与检测</Badge>
+                  <Badge tone="info">必检</Badge>
                 ) : null}
               </div>
             );
@@ -488,7 +430,7 @@ export function GroupsChannels({
                   disabled={disabled || qualityReadOnly}
                   descriptions={{
                     '': '跟随源级与全局设置。',
-                    on: '本组频道参与检测，覆盖源级免检。',
+                    on: '本组频道必检，覆盖源级免检。',
                     off: '本组频道免检。更具体的频道仍可设为必检。',
                   }}
                   onChange={(next) =>
@@ -506,6 +448,7 @@ export function GroupsChannels({
                 <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
               ) : null}
               <div className="group-process-controls">
+                <span className="group-quality-label">分组目标</span>
                 <Select
                   ariaLabel={`${selectedGroup.original} 目标方式`}
                   value={selectedMode}
@@ -554,6 +497,10 @@ export function GroupsChannels({
                     compact
                   />
                 ) : null}
+                {selectedMode === 'existing' &&
+                ownValue(draft.merge_into, selectedGroup.original).trim() === '' ? (
+                  <span className="hint">请选择目标分组；未选择前先按原名保留。</span>
+                ) : null}
                 {selectedMode === 'new' ? (
                   <input
                     aria-label={`${selectedGroup.original} 新组名`}
@@ -575,32 +522,50 @@ export function GroupsChannels({
                 <div className="row between">
                   <strong>组内只保留</strong>
                   <span className="muted">
-                    {(draft.group_include[selectedGroup.original] ?? []).length > 0
-                      ? `白名单 ${(draft.group_include[selectedGroup.original] ?? []).length} 条规则`
-                      : '全部保留'}
+                    {selectedPatterns.length > 0
+                      ? `白名单 ${selectedPatterns.length} 条规则${
+                          selectedDisplay === null ? '（暂不生效）' : ''
+                        }`
+                      : selectedDisplay === null
+                        ? '分组被丢弃'
+                        : '全部保留'}
                   </span>
                 </div>
                 {selectedDisplay === null ? (
-                  <p className="hint">分组目标为「丢弃」，不会导入；白名单暂不生效。</p>
-                ) : (
-                  <PatternListEditor
-                    label={`${selectedGroup.original} 组内白名单`}
-                    hint="留空 = 全部保留；未匹配频道不导入；以后新增频道默认不保留；源级过滤仍会生效。"
-                    value={draft.group_include[selectedGroup.original] ?? []}
-                    onChange={(patterns) => {
-                      const next = { ...draft.group_include };
-                      if (patterns.length > 0) next[selectedGroup.original] = patterns;
-                      else delete next[selectedGroup.original];
-                      onDraft({ group_include: next });
-                    }}
-                    disabled={disabled}
-                  />
-                )}
+                  <p className="hint">分组被丢弃。添加规则会自动保留该组。</p>
+                ) : null}
+                <PatternListEditor
+                  label={`${selectedGroup.original} 组内白名单`}
+                  hint={
+                    selectedDisplay === null
+                      ? '添加规则后自动保留该组；其他频道不导入。'
+                      : '留空 = 全部保留；其他频道和新增频道不导入。'
+                  }
+                  value={selectedPatterns}
+                  suggestions={groupSuggestions}
+                  suggestionPrefix="name:"
+                  hideHead
+                  onChange={(patterns) => {
+                    const next = { ...draft.group_include };
+                    if (patterns.length > 0) next[selectedGroup.original] = patterns;
+                    else delete next[selectedGroup.original];
+                    const patch: Partial<EditableSource> = { group_include: next };
+                    if (patterns.length > 0 && selectedDisplay === null) {
+                      // 加入映射表即可取消丢弃；不切换全局分组方式。
+                      patch.group_map = {
+                        ...draft.group_map,
+                        [selectedGroup.original]: selectedGroup.original,
+                      };
+                    }
+                    onDraft(patch);
+                  }}
+                  disabled={disabled}
+                />
               </div>
               <p className="hint">
                 最终分组：
                 <span dir="auto">{selectedDisplay === null ? '丢弃' : selectedDisplay ?? '—'}</span>。
-                组内白名单只作用于这个上游分组；映射到同一目标的其他分组不受影响。
+                白名单只作用于这个上游分组。
               </p>
             </div>
           ) : (
@@ -624,10 +589,16 @@ export function GroupsChannels({
               disabled={disabled}
               onChange={onOverrides}
               onWhitelist={(patterns, keepKeys) => {
+                if (!selected) return;
                 const next = { ...draft.group_include };
-                if (patterns.length > 0) next[selected ?? ''] = patterns;
-                else delete next[selected ?? ''];
-                onDraft({ group_include: next });
+                if (patterns.length > 0) next[selected] = patterns;
+                else delete next[selected];
+                const patch: Partial<EditableSource> = { group_include: next };
+                if (patterns.length > 0 && displayGroups.get(selected) === null) {
+                  // 「组内只保留」可直接把被丢弃的分组保留下来；不切换全局分组方式。
+                  patch.group_map = { ...draft.group_map, [selected]: selected };
+                }
+                onDraft(patch);
                 if (keepKeys.length > 0) {
                   const nextOverrides = { ...overrides };
                   for (const key of keepKeys) {

@@ -21,7 +21,6 @@ import {
   useToast,
 } from '../ui';
 import {
-  inheritQualityLabel,
   qualityModeOf,
   qualityWithEnabled,
   type GlobalQuality,
@@ -638,6 +637,7 @@ export function SourceWorkspace({
             loadingRows={loadingRows}
             overrides={draft.channel_overrides}
             existingGroups={existingGroups}
+            suggestions={suggestions}
             selected={selectedGroup}
             disabled={tableDisabled}
             onSelect={setSelectedGroup}
@@ -1077,12 +1077,14 @@ function QualityCard({
   readOnly?: boolean;
 }) {
   const mode = qualityModeOf(draft.quality);
-  const current =
-    mode === ''
-      ? inheritQualityLabel(globalQuality)
-      : mode === 'on'
-        ? '参与检测（来源：源）'
-        : '免检（来源：源）';
+  const inheritText =
+    globalQuality === 'on'
+      ? '跟随全局开关。全局当前已开启。'
+      : globalQuality === 'off'
+        ? '跟随全局开关。全局当前已关闭，本源不探测。'
+        : globalQuality === 'loading'
+          ? '跟随全局开关。正在读取全局状态…'
+          : '跟随全局开关。全局状态暂时未知。';
   return (
     <Card
       title="质量检测"
@@ -1098,7 +1100,7 @@ function QualityCard({
         disabled={readOnly}
         onChange={(next) => patch({ quality: qualityWithEnabled(draft.quality, next) })}
         descriptions={{
-          '': '跟随全局开关。全局关闭时不探测。',
+          '': inheritText,
           on: '本源频道必检。全局开关仍需开启。',
           off: '本源频道不探测、不移出、不下线。',
         }}
@@ -1106,7 +1108,6 @@ function QualityCard({
       {readOnly ? (
         <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
       ) : null}
-      <p className="hint">当前：{current}</p>
     </Card>
   );
 }

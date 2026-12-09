@@ -6656,35 +6656,58 @@ textarea.multiline {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  min-height: 30px;
+  min-height: 24px;
 }
 
 .pattern-chip {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
+  min-width: 68px;
+  min-height: 24px;
   max-width: 100%;
-  padding: 2px 3px 2px 8px;
+  padding: 1px 3px 1px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--panel-2);
   color: var(--text2);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
+  line-height: 20px;
 }
 
 .pattern-text {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pattern-chip .icon-button {
-  width: 26px;
-  min-width: 26px;
-  min-height: 26px;
+.pattern-chip-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
   padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text3);
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.pattern-chip-remove:hover:not(:disabled) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.pattern-chip-remove:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .pattern-add {
@@ -6693,9 +6716,14 @@ textarea.multiline {
   align-items: center;
 }
 
-.pattern-add input {
+.pattern-suggest {
+  position: relative;
   flex: 1 1 160px;
   min-width: 0;
+}
+
+.pattern-suggest > input {
+  width: 100%;
 }
 
 .pattern-bulk {
@@ -7302,6 +7330,13 @@ textarea.multiline {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* 老浏览器没有 :has 时退回 focus-within。 */
+@supports not selector(:has(*)) {
+  .quality-choice-item:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
 .quality-choice[disabled] .quality-choice-item {
   cursor: not-allowed;
   opacity: 0.55;
@@ -7337,6 +7372,7 @@ textarea.multiline {
   align-items: flex-start;
   gap: 10px;
   flex-wrap: wrap;
+  margin-bottom: 4px;
 }
 .group-quality-label {
   flex: none;
@@ -7353,13 +7389,6 @@ textarea.multiline {
   gap: 4px;
   min-width: 0;
 }
-.group-row > .group-check {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  margin: 0 2px;
-  accent-color: var(--accent);
-}
 .group-row > .group-item {
   flex: 1 1 auto;
   min-width: 0;
@@ -7367,15 +7396,6 @@ textarea.multiline {
 .group-row > .badge {
   flex: none;
 }
-/* 分组批量条在左栏滚动容器内贴顶。 */
-.group-list .group-batch {
-  position: sticky;
-  top: 0;
-  bottom: auto;
-  z-index: 21;
-  margin-top: 0;
-}
-
 /* 频道批量条：质量行与输出行各自整行。 */
 .channel-batch {
   flex-direction: column;
@@ -7405,8 +7425,7 @@ textarea.multiline {
     flex-wrap: wrap;
     align-items: stretch;
   }
-  .group-list > input[type='search'],
-  .group-list .group-batch {
+  .group-list > input[type='search'] {
     flex: 1 1 100%;
   }
   .group-row {

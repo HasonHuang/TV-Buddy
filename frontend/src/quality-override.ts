@@ -2,7 +2,7 @@
 
 import type { QualityOverrideLike } from './api';
 
-/** `''` = 继承；`on` = 参与检测；`off` = 免检。 */
+/** `''` = 继承；`on` = 必检；`off` = 免检。 */
 export type QualityMode = '' | 'on' | 'off';
 
 export function qualityModeOf(
@@ -36,11 +36,3 @@ export function qualityWithEnabled(
 
 /** 全局质量开关。`unknown` = 读取失败。 */
 export type GlobalQuality = 'loading' | 'on' | 'off' | 'unknown';
-
-/** 源级继承时的文案。 */
-export function inheritQualityLabel(global: GlobalQuality): string {
-  if (global === 'loading') return '继承全局（正在读取状态…）';
-  if (global === 'unknown') return '继承全局（状态未知）';
-  if (global === 'off') return '继承全局（全局已关闭）';
-  return '继承全局（全局已开启）';
-}

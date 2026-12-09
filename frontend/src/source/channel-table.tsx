@@ -92,9 +92,12 @@ export function ChannelTable({
     patterns: string[];
     keepKeys: string[];
     selectedCount: number;
+    selectedKeys: string[];
     softCount: number;
     unselectedKeep: number;
     excludedSelected: number;
+    /** 当前分组被丢弃；确认后会先加入映射表。 */
+    groupDropped: boolean;
   } | null>(null);
   const [keepSoft, setKeepSoft] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -267,12 +270,10 @@ export function ChannelTable({
 
   const buildWhitelist = () => {
     if (!groupKey || selected.size === 0 || truncated) return;
-    if (displayGroups.get(groupKey) === null) return;
+    const groupDropped = displayGroups.get(groupKey) === null;
     const selectedViews = views.filter(
       (view) =>
-        selected.has(view.row.key) &&
-        view.row.base_state !== 'group_dropped' &&
-        view.row.base_state !== 'global_excluded',
+        selected.has(view.row.key) && view.row.base_state !== 'global_excluded',
     );
     if (selectedViews.length === 0) return;
 
@@ -325,9 +326,11 @@ export function ChannelTable({
       patterns: [...patterns],
       keepKeys: softKeys,
       selectedCount: selectedViews.length,
+      selectedKeys: selectedViews.map((view) => view.row.key),
       softCount: softKeys.length,
       unselectedKeep,
       excludedSelected,
+      groupDropped,
     });
     setKeepSoft(softKeys.length > 0);
   };
@@ -359,11 +362,7 @@ export function ChannelTable({
   const canBulkClear = [...selected].some((key) => viewByKey.get(key)?.renamed);
   const canWhitelist = [...selected].some((key) => {
     const view = viewByKey.get(key);
-    return (
-      view !== undefined &&
-      view.row.base_state !== 'group_dropped' &&
-      view.row.base_state !== 'global_excluded'
-    );
+    return view !== undefined && view.row.base_state !== 'global_excluded';
   });
 
   return (
@@ -550,16 +549,9 @@ export function ChannelTable({
                       </select>
                     </td>
                     <td>
-                      <div className="row">
-                        <Badge tone={stateTone(view.state, row.base_state)}>
-                          {stateLabel(view.state, row.base_state)}
-                        </Badge>
-                        {quality === false ? (
-                          <Badge tone="muted">免检</Badge>
-                        ) : quality === true ? (
-                          <Badge tone="info">参与检测</Badge>
-                        ) : null}
-                      </div>
+                      <Badge tone={stateTone(view.state, row.base_state)}>
+                        {stateLabel(view.state, row.base_state)}
+                      </Badge>
                     </td>
                     <td>
                       <div className="channel-row-actions">
@@ -676,14 +668,16 @@ export function ChannelTable({
             <button className="chip" disabled={disabled || !canBulkKeep} onClick={() => applyBulk('keep')}>
               保留所选
             </button>
-            {groupKey && displayGroups.get(groupKey) !== null ? (
+            {groupKey ? (
               <button
                 className="chip danger"
                 disabled={disabled || truncated || !canWhitelist}
                 title={
                   truncated
                     ? '当前分组未加载完整，不能用选择集建立白名单'
-                    : '只保留所选频道；其他频道以后也不再导入'
+                    : displayGroups.get(groupKey) === null
+                      ? '保留该分组，只导入所选频道；其他频道以后也不再导入'
+                      : '只保留所选频道；其他频道以后也不再导入'
                 }
                 onClick={buildWhitelist}
               >
@@ -716,28 +710,52 @@ export function ChannelTable({
 
       {whitelistConfirm ? (
         <Confirm
-          title="建立组内白名单？"
+          title={
+            whitelistConfirm.groupDropped
+              ? '保留该分组并只保留所选？'
+              : '建立组内白名单？'
+          }
           tone="danger"
-          confirmText="替换组内白名单"
-          text={`分组「${groupKey ?? ''}」保留所选 ${whitelistConfirm.selectedCount} 条。其余未选频道默认不导入（已有频道级「保留」的除外）；以后新增频道也不保留；将替换现有组白名单；源级过滤仍生效。`}
+          confirmText={
+            whitelistConfirm.groupDropped ? '保留该组并只保留所选' : '替换组内白名单'
+          }
+          text={
+            whitelistConfirm.groupDropped
+              ? `分组「${groupKey ?? ''}」当前被丢弃。确认后会保留该分组，只保留所选 ${whitelistConfirm.selectedCount} 条；其余频道和以后新增频道不导入；源级与全局过滤仍生效。`
+              : `分组「${groupKey ?? ''}」保留所选 ${whitelistConfirm.selectedCount} 条。其余未选频道默认不导入（已有频道级「保留」的除外）；以后新增频道也不保留；将替换现有组白名单；源级过滤仍生效。`
+          }
           onCancel={() => setWhitelistConfirm(null)}
           onConfirm={() => {
-            onWhitelist(
-              whitelistConfirm.patterns,
-              keepSoft ? whitelistConfirm.keepKeys : [],
-            );
+            const keepKeys = keepSoft
+              ? whitelistConfirm.groupDropped
+                ? whitelistConfirm.selectedKeys
+                : whitelistConfirm.keepKeys
+              : [];
+            onWhitelist(whitelistConfirm.patterns, keepKeys);
             setSelected(new Set());
+            const dropped = whitelistConfirm.groupDropped;
+            const keptCount = keepKeys.length;
             setWhitelistConfirm(null);
             announce(
-              `已设置组内白名单：${whitelistConfirm.patterns.length} 条规则${
-                keepSoft && whitelistConfirm.softCount > 0
-                  ? `，同时保留 ${whitelistConfirm.softCount} 条`
-                  : ''
-              }`,
+              `${dropped ? `已保留分组「${groupKey ?? ''}」` : '已设置组内白名单'}：${
+                whitelistConfirm.patterns.length
+              } 条规则${keptCount > 0 ? `，同时保留 ${keptCount} 条` : ''}`,
             );
           }}
         >
-          {whitelistConfirm.softCount > 0 ? (
+          {whitelistConfirm.groupDropped ? (
+            <label className="check-line whitelist-check">
+              <input
+                type="checkbox"
+                checked={keepSoft}
+                onChange={(event) => setKeepSoft(event.target.checked)}
+              />
+              同时将所选 {whitelistConfirm.selectedCount} 条设为频道级保留
+              <span className="hint">
+                确保所选频道不被源级过滤排除；会覆盖源级只保留/排除。
+              </span>
+            </label>
+          ) : whitelistConfirm.softCount > 0 ? (
             <label className="check-line whitelist-check">
               <input
                 type="checkbox"
@@ -767,7 +785,7 @@ export function ChannelTable({
 
       <p className="hint">
         排除只影响播放列表与 EPG；被排除频道仍参与质量检测，除非已免检。保留可越过源级只保留/排除与组内白名单，
-        不能越过全局排除与分组丢弃。「恢复默认动作」只清动作，频道改名单独清除。
+        不能越过全局排除与分组丢弃；被丢弃的分组可用「组内只保留」先保留该组。「恢复默认动作」只清动作，频道改名单独清除。
       </p>
     </div>
   );

@@ -505,7 +505,7 @@ function overrideValueText(key: string, value: unknown): string {
 
 /** 质量三态值 → 列文本。 */
 function qualityModeText(value: unknown): string {
-  if (value === true) return '参与检测';
+  if (value === true) return '必检';
   if (value === false) return '免检';
   return '继承';
 }
