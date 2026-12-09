@@ -27,6 +27,7 @@ export function PatternListEditor({
   suggestions,
   suggestionPrefix = '',
   suggestionHint,
+  hideHead = false,
   placeholder = '输入名称、前缀或通配符，回车添加',
 }: {
   label: string;
@@ -40,6 +41,8 @@ export function PatternListEditor({
   /** 建议插入的前缀，例如 `name:`。 */
   suggestionPrefix?: string;
   suggestionHint?: string;
+  /** 外层已有标题时隐藏内部标题与计数。 */
+  hideHead?: boolean;
   placeholder?: string;
 }) {
   const id = useId();
@@ -130,10 +133,12 @@ export function PatternListEditor({
 
   return (
     <div className="pattern-editor">
-      <div className="pattern-editor-head">
-        <strong>{label}</strong>
-        <span className="muted">{value.length} 条</span>
-      </div>
+      {hideHead ? null : (
+        <div className="pattern-editor-head">
+          <strong>{label}</strong>
+          <span className="muted">{value.length} 条</span>
+        </div>
+      )}
       {hint ? <p className="hint">{hint}</p> : null}
       <div className="pattern-chips" aria-label={`${label}规则`}>
         {value.map((pattern, index) => (

@@ -554,54 +554,67 @@ export function ChannelTable({
                       </Badge>
                     </td>
                     <td>
-                      <div className="channel-row-actions">
-                        <button
-                          className="chip"
-                          aria-pressed={view.action === 'keep'}
-                          disabled={disabled || !canKeep(view)}
-                          onClick={() => setRowAction(row.key, 'keep')}
-                        >
-                          保留
-                        </button>
-                        <button
-                          className="chip"
-                          aria-pressed={view.action === 'exclude'}
-                          disabled={disabled || !canExclude(view)}
-                          onClick={() => setRowAction(row.key, 'exclude')}
-                        >
-                          排除
-                        </button>
-                        <button
-                          className="chip"
-                          disabled={disabled || view.action === 'default'}
-                          onClick={() => setRowAction(row.key, 'default')}
-                        >
-                          恢复默认动作
-                        </button>
-                        <button
-                          className="chip"
-                          disabled={disabled || !canRename(view)}
-                          onClick={() => {
-                            skipBlurRef.current = false;
-                            setEditingKey(row.key);
-                            setEditingName(view.name);
-                          }}
-                        >
-                          改名
-                        </button>
-                        {view.renamed ? (
-                          <button
-                            className="chip"
-                            disabled={disabled}
-                            onClick={() => {
-                              onChange(clearRename(overrides, view));
-                              announce(`已清除频道改名：${row.raw_name || row.key}`);
-                            }}
-                          >
-                            清除改名
-                          </button>
-                        ) : null}
-                      </div>
+                      {row.base_state === 'group_dropped' ||
+                      row.base_state === 'global_excluded' ? (
+                        <span className="muted">—</span>
+                      ) : (
+                        <div className="channel-row-actions">
+                          {canKeep(view) ? (
+                            <button
+                              className="chip"
+                              aria-pressed={view.action === 'keep'}
+                              disabled={disabled}
+                              onClick={() => setRowAction(row.key, 'keep')}
+                            >
+                              保留
+                            </button>
+                          ) : null}
+                          {canExclude(view) || view.action === 'exclude' ? (
+                            <button
+                              className="chip"
+                              aria-pressed={view.action === 'exclude'}
+                              disabled={disabled || !canExclude(view)}
+                              onClick={() => setRowAction(row.key, 'exclude')}
+                            >
+                              排除
+                            </button>
+                          ) : null}
+                          {view.action !== 'default' ? (
+                            <button
+                              className="chip"
+                              disabled={disabled}
+                              onClick={() => setRowAction(row.key, 'default')}
+                            >
+                              恢复默认动作
+                            </button>
+                          ) : null}
+                          {canRename(view) ? (
+                            <button
+                              className="chip"
+                              disabled={disabled}
+                              onClick={() => {
+                                skipBlurRef.current = false;
+                                setEditingKey(row.key);
+                                setEditingName(view.name);
+                              }}
+                            >
+                              改名
+                            </button>
+                          ) : null}
+                          {view.renamed ? (
+                            <button
+                              className="chip"
+                              disabled={disabled}
+                              onClick={() => {
+                                onChange(clearRename(overrides, view));
+                                announce(`已清除频道改名：${row.raw_name || row.key}`);
+                              }}
+                            >
+                              清除改名
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -784,8 +797,8 @@ export function ChannelTable({
       </span>
 
       <p className="hint">
-        排除只影响播放列表与 EPG；被排除频道仍参与质量检测，除非已免检。保留可越过源级只保留/排除与组内白名单，
-        不能越过全局排除与分组丢弃；被丢弃的分组可用「组内只保留」先保留该组。「恢复默认动作」只清动作，频道改名单独清除。
+        排除只影响播放列表与 EPG。保留可越过源级/组内过滤，不能越过全局排除与分组丢弃；
+        被丢弃的分组用「组内只保留」先保留该组。
       </p>
     </div>
   );

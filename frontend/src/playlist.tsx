@@ -7,9 +7,10 @@ import type { ChannelOverride, NameRule, QualityOverrideLike } from './api';
 import { modeText } from './modes';
 import { DailyTimesInput } from './daily-times';
 import { NameRuleEditor } from './name-rules';
+import { PatternListEditor } from './pattern-list';
 import { SourceWorkspace } from './source/workspace';
 import type { EditableRule, WorkspaceTab } from './source/model';
-import { cleanDailyTimes, cleanSource, lines, newUid } from './source/model';
+import { cleanDailyTimes, cleanSource, newUid } from './source/model';
 import { clearSnapshots, dropSnapshot } from './source/snapshot';
 import {
   Badge,
@@ -223,55 +224,6 @@ function blankSource(): Source {
     quality_groups: {},
     quality_channels: {},
   };
-}
-
-/**
- * 多行输入。编辑期间显示原文，解析结果只写回草稿。
- *
- * 若直接用解析后的列表或映射生成 value，空行会被过滤掉：回车新建的行
- * 立刻消失，表现为无法换行。改名表还会丢掉没写完的「源=目标」行。
- */
-function MultilineBox({
-  label,
-  tip,
-  hint,
-  value,
-  disabled,
-  onChange,
-}: {
-  label: string;
-  tip?: string;
-  hint?: string;
-  value: string;
-  disabled?: boolean;
-  onChange: (text: string) => void;
-}) {
-  const [text, setText] = useState(value);
-  const [editing, setEditing] = useState(false);
-
-  // 外部修改（如「加入改名表」）在未编辑时同步到输入框。
-  useEffect(() => {
-    if (!editing) setText(value);
-  }, [value, editing]);
-
-  return (
-    <label>
-      {label}
-      {tip ? <Tip text={tip} /> : null}
-      <textarea
-        value={text}
-        disabled={disabled}
-        spellCheck={false}
-        onFocus={() => setEditing(true)}
-        onChange={(event) => {
-          setText(event.target.value);
-          onChange(event.target.value);
-        }}
-        onBlur={() => setEditing(false)}
-      />
-      {hint ? <span className="hint">{hint}</span> : null}
-    </label>
-  );
 }
 
 function when(value: number): string {
@@ -1126,12 +1078,14 @@ export function PlaylistPage({
             onChange={(rules) => setGlobal({ ...global, name_rules: rules })}
           />
         </details>
-        <MultilineBox
-          label="全局排除"
-          tip="这些名字不会出现在聚合和同步结果里。每行一条。支持 *（任意长度）和 ?（一个字符）通配符。"
-          value={(global.global_exclude ?? []).join('\n')}
-          onChange={(text) => setGlobal({ ...global, global_exclude: lines(text) })}
-        />
+        <div className="span-all">
+          <PatternListEditor
+            label="全局排除"
+            hint="这些名字不会出现在聚合和同步结果里；支持 * 和 ?。"
+            value={global.global_exclude ?? []}
+            onChange={(global_exclude) => setGlobal({ ...global, global_exclude })}
+          />
+        </div>
       </div>
         </>
       )}

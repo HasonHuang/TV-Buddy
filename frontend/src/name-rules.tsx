@@ -297,10 +297,13 @@ export function NameRuleEditor({
         );
       })}
 
-      <p className="hint">
-        整名：完整名称精确匹配；包含：子串替换第一处；通配：* 与 ?，替换可用 $1..$n；
-        正则：$1 捕获。结果为空时保留原名。
-      </p>
+      <details className="pattern-help">
+        <summary>规则说明</summary>
+        <p className="hint">
+          整名：完整名称精确匹配；包含：子串替换第一处；通配：* 与 ?，替换可用 $1..$n；
+          正则：$1 捕获。结果为空时保留原名。
+        </p>
+      </details>
     </div>
   );
 }

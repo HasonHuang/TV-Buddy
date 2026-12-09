@@ -531,9 +531,6 @@ export function GroupsChannels({
                         : '全部保留'}
                   </span>
                 </div>
-                {selectedDisplay === null ? (
-                  <p className="hint">分组被丢弃。添加规则会自动保留该组。</p>
-                ) : null}
                 <PatternListEditor
                   label={`${selectedGroup.original} 组内白名单`}
                   hint={
@@ -562,11 +559,6 @@ export function GroupsChannels({
                   disabled={disabled}
                 />
               </div>
-              <p className="hint">
-                最终分组：
-                <span dir="auto">{selectedDisplay === null ? '丢弃' : selectedDisplay ?? '—'}</span>。
-                白名单只作用于这个上游分组。
-              </p>
             </div>
           ) : (
             <div className="group-process">

@@ -6730,10 +6730,19 @@ textarea.multiline {
   margin-top: 2px;
 }
 
-.pattern-bulk > summary {
+.pattern-bulk > summary,
+.pattern-help > summary {
   cursor: pointer;
   color: var(--text2);
   font-size: 13px;
+}
+
+.pattern-help {
+  margin-top: 2px;
+}
+
+.pattern-help .hint {
+  margin: 4px 0 0;
 }
 
 .group-whitelist {
@@ -7344,6 +7353,18 @@ textarea.multiline {
 .quality-choice-hint {
   margin: 6px 0 0;
   min-height: 18px;
+}
+
+/* 分组处理条：质量三态与说明同一行，减少面板高度。 */
+.group-process .quality-choice-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.group-process .quality-choice-hint {
+  margin: 0;
 }
 
 /* 频道行内的质量三态。原生 select，保持轻量。 */
