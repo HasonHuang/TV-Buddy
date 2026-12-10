@@ -770,7 +770,8 @@ export function GroupsPage() {
           setExemptionsReady(true);
         })
         .catch(() => {
-          // 不更新，避免闪回错误徽章。
+          // 保留旧数据给徽章用；摘要不再以「当前」口吻显示旧值。
+          if (active) setExemptionsReady(false);
         });
     };
     loadExemptions();
@@ -804,12 +805,12 @@ export function GroupsPage() {
     const layers = channels
       .map((channel) => exemptions[`${group.id}/${channel.id}`])
       .filter((layer): layer is string => Boolean(layer));
-    if (layers.length === 0) return '当前：组内频道按源分组、源级与全局设置。';
+    if (layers.length === 0) return `当前：组内 0 / ${channels.length} 个频道免检。`;
     const unique = [...new Set(layers)];
     const source = unique.length === 1 ? `（来源：${exemptLayerLabel(unique[0])}）` : '';
     return layers.length === channels.length
       ? `当前：组内 ${channels.length} 个频道全部免检${source}。`
-      : `当前：组内 ${layers.length} / ${channels.length} 个频道免检。`;
+      : `当前：组内 ${layers.length} / ${channels.length} 个频道免检${source}。`;
   })();
 
   /** 读取弹窗对象的生效设置。用请求序号丢弃过期响应。 */
