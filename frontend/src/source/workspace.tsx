@@ -30,6 +30,7 @@ import {
   cleanSource,
   isDirty,
   lines,
+  migrateChannelQualityKeys,
   newUid,
   scopeKey,
   toEditable,
@@ -501,8 +502,9 @@ export function SourceWorkspace({
       (key) => key.trim() !== '' && !known.has(key),
     );
   }, [hook.status, hook.dataCurrent, groups, draft.quality_groups]);
-  const channelsReliable =
-    hook.status === 'ready' && hook.dataCurrent && allRowsComplete;
+  const channelsCurrent =
+    hook.status === 'ready' && hook.dataCurrent && Boolean(allScope);
+  const channelsReliable = channelsCurrent && allRowsComplete;
   const orphanChannels = useMemo(() => {
     if (!channelsReliable) return [] as string[];
     const known = new Set((allScope?.rows ?? []).map((row) => row.key));
@@ -510,6 +512,25 @@ export function SourceWorkspace({
       (key) => key.trim() !== '' && !known.has(key),
     );
   }, [channelsReliable, allScope, draft.quality_channels]);
+
+  // 旧版本保存时把频道键的 `\u001f` 删掉了。行加载后还原一次。
+  // 允许截断：只迁移当前行能唯一匹配的键。
+  const migratedRef = useRef(false);
+  useEffect(() => {
+    if (!channelsCurrent) return;
+    const { next, changed } = migrateChannelQualityKeys(
+      draft.quality_channels ?? {},
+      allScope?.rows ?? [],
+    );
+    if (!changed) return;
+    patch({ quality_channels: next });
+    if (!migratedRef.current) {
+      migratedRef.current = true;
+      ok('已还原旧版本丢失的频道质量设置，保存后生效');
+    }
+    // patch 每次渲染都是新函数，不放进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelsCurrent, allScope, draft.quality_channels]);
   const [confirmOrphans, setConfirmOrphans] = useState(false);
   const clearOrphans = () => {
     const nextGroups = { ...(draft.quality_groups ?? {}) };

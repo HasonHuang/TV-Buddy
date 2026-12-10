@@ -112,14 +112,21 @@ export function cleanGroupInclude(
   return out;
 }
 
-/** 质量三态映射：去控制字符、trim、去空、按键序确定性去重。 */
+/** 质量三态映射：去控制字符、trim、去空、按键序确定性去重。
+ *
+ * `keepUnitSeparator` 用于频道规则键：`name:` 键用 `\u001f` 分隔分组与名称。
+ */
 export function cleanQualityMap(
   map: Record<string, boolean> | undefined,
+  keepUnitSeparator = false,
 ): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   const entries = Object.entries(map ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const strip = keepUnitSeparator
+    ? /[\u0000-\u001e\u007f]/g
+    : /[\u0000-\u001f\u007f]/g;
   for (const [rawKey, value] of entries) {
-    const key = rawKey.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    const key = rawKey.replace(strip, '').trim();
     if (!key) continue;
     out[key] = value;
   }
@@ -150,6 +157,44 @@ export function setQualityToggle(
   if (value === null) delete next[key];
   else next[key] = value;
   return next;
+}
+
+/**
+ * 修复旧版本丢失 `\u001f` 的频道键。
+ *
+ * 旧前端保存时把 `name:` 键的分隔符删掉了。用当前预览行还原：
+ * 只有唯一匹配且新键不存在时才迁移。
+ */
+export function migrateChannelQualityKeys(
+  map: Record<string, boolean>,
+  rows: { key: string }[],
+): { next: Record<string, boolean>; changed: boolean } {
+  const known = new Set(rows.map((row) => row.key));
+  const byStripped = new Map<string, string[]>();
+  for (const row of rows) {
+    const stripped = row.key.replace(/\u001f/g, '');
+    const list = byStripped.get(stripped) ?? [];
+    list.push(row.key);
+    byStripped.set(stripped, list);
+  }
+  const next = { ...map };
+  let changed = false;
+  for (const [key, value] of Object.entries(map)) {
+    if (known.has(key)) continue;
+    const candidates = byStripped.get(key);
+    if (candidates?.length !== 1) continue;
+    const target = candidates[0];
+    if (Object.prototype.hasOwnProperty.call(next, target)) {
+      // 新键已存在，旧键没有意义。
+      delete next[key];
+      changed = true;
+      continue;
+    }
+    delete next[key];
+    next[target] = value;
+    changed = true;
+  }
+  return { next, changed };
 }
 
 /** 每天时间：trim、去空、排序、去重；格式由保存前校验。 */
@@ -203,7 +248,7 @@ export function cleanSource(source: Source): Source {
     channel_overrides: Object.fromEntries(overrides),
     quality: cleanQuality(source.quality),
     quality_groups: cleanQualityMap(source.quality_groups),
-    quality_channels: cleanQualityMap(source.quality_channels),
+    quality_channels: cleanQualityMap(source.quality_channels, true),
   };
 }
 

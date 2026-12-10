@@ -1610,6 +1610,19 @@ fn normalize_toggle_map(map: BTreeMap<String, bool>) -> BTreeMap<String, bool> {
         .collect()
 }
 
+/// 频道规则键的归一。`name:` 键用 `\u{1f}` 分隔分组与名称。
+fn normalize_rule_key_map(map: BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    map.into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.trim();
+            if key.is_empty() || key.chars().any(|ch| ch.is_control() && ch != '\u{1f}') {
+                return None;
+            }
+            Some((key.to_string(), value))
+        })
+        .collect()
+}
+
 impl QualityOverride {
     /// 已知字段与 `extra` 都为空。用于归一清理空覆盖。
     pub fn is_empty(&self) -> bool {
@@ -1846,7 +1859,7 @@ impl PlaylistSource {
         }
         self.channel_overrides = normalized;
         self.quality_groups = normalize_toggle_map(std::mem::take(&mut self.quality_groups));
-        self.quality_channels = normalize_toggle_map(std::mem::take(&mut self.quality_channels));
+        self.quality_channels = normalize_rule_key_map(std::mem::take(&mut self.quality_channels));
     }
 }
 
@@ -2873,6 +2886,22 @@ mod tests {
                 .and_then(|q| q.min_speed_mib),
             Some(3.0)
         );
+    }
+
+    #[test]
+    fn quality_channel_rule_keys_keep_unit_separator() {
+        let mut source = PlaylistSource {
+            id: "s".into(),
+            ..PlaylistSource::default()
+        };
+        let key = "name:央视\u{1f}cctv1#abcd1234";
+        source.quality_channels.insert(key.into(), false);
+        source.quality_channels.insert("bad\u{7}key".into(), false);
+        source.quality_groups.insert("组\u{1f}名".into(), false);
+        source.normalize();
+        assert_eq!(source.quality_channels.get(key), Some(&false));
+        assert_eq!(source.quality_channels.len(), 1);
+        assert!(source.quality_groups.is_empty());
     }
 
     #[test]

@@ -597,6 +597,7 @@ export function GroupsPage() {
   } | null>(null);
   /** 免检频道：`gid/cid` → 免检来源层。读取失败时保留上次成功数据。 */
   const [exemptions, setExemptions] = useState<Record<string, string>>({});
+  const [exemptionsReady, setExemptionsReady] = useState(false);
   /** 弹窗里的生效设置。`key` 用于丢弃过期响应。 */
   const [effective, setEffective] = useState<{
     key: string;
@@ -766,6 +767,7 @@ export function GroupsPage() {
               (body.items ?? []).map((item) => [`${item.gid}/${item.cid}`, item.layer]),
             ),
           );
+          setExemptionsReady(true);
         })
         .catch(() => {
           // 不更新，避免闪回错误徽章。
@@ -790,6 +792,25 @@ export function GroupsPage() {
     }
     return map;
   }, [exemptions]);
+
+  /** 分组弹窗的生效提示。只在本层继承时显示，避免与显式选择冲突。 */
+  const groupEffectiveHint = (() => {
+    if (!exemptionsReady) return '';
+    if (!groupForm || groupForm.isNew || groupForm.form.qualityMode !== '') return '';
+    const group = groups.find((item) => item.id === groupForm.form.id);
+    if (!group || group.access === 'archived') return '';
+    const channels = group.channels ?? [];
+    if (channels.length === 0) return '';
+    const layers = channels
+      .map((channel) => exemptions[`${group.id}/${channel.id}`])
+      .filter((layer): layer is string => Boolean(layer));
+    if (layers.length === 0) return '当前：组内频道按源分组、源级与全局设置。';
+    const unique = [...new Set(layers)];
+    const source = unique.length === 1 ? `（来源：${exemptLayerLabel(unique[0])}）` : '';
+    return layers.length === channels.length
+      ? `当前：组内 ${channels.length} 个频道全部免检${source}。`
+      : `当前：组内 ${layers.length} / ${channels.length} 个频道免检。`;
+  })();
 
   /** 读取弹窗对象的生效设置。用请求序号丢弃过期响应。 */
   const loadEffective = (params: { gid?: string; cid?: string }, key: string) => {
@@ -2289,7 +2310,7 @@ export function GroupsPage() {
           <QualityChoice
             value={groupForm.form.qualityMode}
             descriptions={{
-              '': '跟随源级与全局设置。',
+              '': '跟随源分组、源级与全局设置。',
               on: '本组频道必检，覆盖源级免检。',
               off: '本组频道免检。更具体的频道仍可设为必检。',
             }}
@@ -2297,6 +2318,7 @@ export function GroupsPage() {
               setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
             }
           />
+          {groupEffectiveHint ? <p className="hint">{groupEffectiveHint}</p> : null}
 
           <hr className="divider" />
           <div className="section-title">失败处理（仅手工频道）</div>

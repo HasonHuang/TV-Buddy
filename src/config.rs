@@ -439,7 +439,8 @@ pub(crate) fn validate_quality_maps(
         bail!("订阅源 {} 的免检频道超过 5000 条", source.id);
     }
     for key in source.quality_channels.keys() {
-        if key.trim().is_empty() || key.chars().any(char::is_control) {
+        // `name:` 规则键用 `\u{1f}` 分隔分组与名称，属于合法键。
+        if key.trim().is_empty() || key.chars().any(|ch| ch.is_control() && ch != '\u{1f}') {
             bail!("订阅源 {} 的免检频道不能有空键或控制字符", source.id);
         }
         if key.len() > 512 {
@@ -527,6 +528,22 @@ pub(crate) fn effective_daily_times<'a>(
 mod tests {
     use super::*;
     use crate::config::model::{Channel, Group, PlaylistSource};
+
+    #[test]
+    fn quality_channel_key_allows_unit_separator() {
+        let mut source = source("sync");
+        source
+            .quality_channels
+            .insert("name:央视\u{1f}cctv1#abcd1234".into(), false);
+        validate_quality_maps(&source).expect("name: 规则键可以带分隔符");
+    }
+
+    #[test]
+    fn quality_group_key_rejects_unit_separator() {
+        let mut source = source("sync");
+        source.quality_groups.insert("组\u{1f}名".into(), false);
+        assert!(validate_quality_maps(&source).is_err());
+    }
 
     fn config_with_source(source: PlaylistSource) -> Config {
         let mut config = Config::default();
