@@ -2112,28 +2112,22 @@ export function GroupsPage() {
                       >
                         <Icon name="copy" size={13} />
                       </button>
-                      <button
-                        className="chip"
-                        title={
-                          exemptLayer
-                            ? '已免检，不参与质量检测'
-                            : '立即校验这个频道。使用已保存的质量规则。'
-                        }
-                        disabled={checkingQuality === menuKey || Boolean(exemptLayer)}
-                        onClick={() => {
-                          setQualityConfirm({
-                            gid: group.id,
-                            cid: channel.id,
-                            label: channel.name || channel.id,
-                          });
-                        }}
-                      >
-                        {exemptLayer
-                          ? '已免检'
-                          : checkingQuality === menuKey
-                            ? '已排入…'
-                            : '校验'}
-                      </button>
+                      {!exemptLayer ? (
+                        <button
+                          className="chip"
+                          title="立即校验这个频道。使用已保存的质量规则。"
+                          disabled={checkingQuality === menuKey}
+                          onClick={() => {
+                            setQualityConfirm({
+                              gid: group.id,
+                              cid: channel.id,
+                              label: channel.name || channel.id,
+                            });
+                          }}
+                        >
+                          {checkingQuality === menuKey ? '已排入…' : '校验'}
+                        </button>
+                      ) : null}
                       <button
                         className="chip"
                         aria-label="编辑频道"
