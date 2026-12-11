@@ -810,10 +810,10 @@ export function GroupsPage() {
     return map;
   }, [exemptions]);
 
-  /** 分组弹窗的生效提示。只在本层继承时显示，避免与显式选择冲突。 */
+  /** 分组弹窗的生效提示。 */
   const groupEffectiveHint = (() => {
     if (!exemptionsReady) return '';
-    if (!groupForm || groupForm.isNew || groupForm.form.qualityMode !== '') return '';
+    if (!groupForm || groupForm.isNew) return '';
     const group = groups.find((item) => item.id === groupForm.form.id);
     if (!group || group.access === 'archived') return '';
     const channels = group.channels ?? [];
@@ -827,6 +827,22 @@ export function GroupsPage() {
     return layers.length === channels.length
       ? `当前：组内 ${channels.length} 个频道全部免检${source}。`
       : `当前：组内 ${layers.length} / ${channels.length} 个频道免检${source}。`;
+  })();
+
+  /** 分组弹窗显示值：组内一致时显示实际结果，不一致时显示本层设置。 */
+  const groupDisplayMode = (() => {
+    const local = groupForm?.form.qualityMode ?? '';
+    if (!groupForm || groupForm.isNew || !exemptionsReady) return local;
+    const group = groups.find((item) => item.id === groupForm.form.id);
+    if (!group || group.access === 'archived') return local;
+    const channels = group.channels ?? [];
+    if (channels.length === 0) return local;
+    const exempt = channels.filter(
+      (channel) => exemptions[`${group.id}/${channel.id}`],
+    ).length;
+    if (exempt === channels.length) return 'off';
+    if (exempt === 0) return 'on';
+    return local;
   })();
 
   /** 频道弹窗标题旁的生效状态。与列表徽章一致。 */
@@ -2335,9 +2351,9 @@ export function GroupsPage() {
           <hr className="divider" />
           <div className="section-title">质量检测</div>
           <QualityChoice
-            value={groupForm.form.qualityMode}
+            value={groupDisplayMode}
             descriptions={{
-              '': '跟随源分组、源级与全局设置。',
+              '': '清除本分组设置，跟随源分组、源级与全局。',
               on: '本组频道必检，覆盖源级免检。',
               off: '本组频道免检。更具体的频道仍可设为必检。',
             }}
@@ -2345,6 +2361,9 @@ export function GroupsPage() {
               setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
             }
           />
+          {!groupForm.isNew ? (
+            <p className="hint">显示实际生效值；修改会写入本分组设置。</p>
+          ) : null}
           {groupEffectiveHint ? <p className="hint">{groupEffectiveHint}</p> : null}
 
           <hr className="divider" />
@@ -2688,18 +2707,11 @@ export function GroupsPage() {
           </details>
 
           <hr className="divider" />
-          <div className="section-title">
-            质量检测
-            {channelMode ? (
-              <Badge tone={channelMode === 'off' ? 'muted' : 'info'}>
-                {channelMode === 'off' ? '免检' : '必检'}
-              </Badge>
-            ) : null}
-          </div>
+          <div className="section-title">质量检测</div>
           <QualityChoice
-            value={channelForm.form.qualityMode}
+            value={channelMode ?? channelForm.form.qualityMode}
             descriptions={{
-              '': '跟随分组、源与全局设置。',
+              '': '清除本频道设置，跟随分组、源与全局。',
               on: channelForm.form.sourceId
                 ? '本频道必检，覆盖上层免检。'
                 : '本频道必检，覆盖上层免检。关闭失败隐藏时仍免检。',
@@ -2712,6 +2724,11 @@ export function GroupsPage() {
               })
             }
           />
+          <p className="hint">
+            {channelForm.isNew
+              ? '新建频道：保存后按本层设置计算。'
+              : '显示实际生效值；修改会写入本频道设置。'}
+          </p>
           <p className="hint">
             {channelQualitySummary(
               channelForm.isNew,
