@@ -7368,25 +7368,6 @@ textarea.multiline {
 }
 
 /* 频道行内的质量三态。原生 select，保持轻量。 */
-.quality-select {
-  height: 28px;
-  max-width: 104px;
-  padding: 0 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
-  background: var(--panel);
-  color: var(--text);
-  font-size: 12px;
-}
-.quality-select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.quality-select:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-
 /* 源工作台：选中分组的质量三态。 */
 .group-quality-row {
   display: flex;

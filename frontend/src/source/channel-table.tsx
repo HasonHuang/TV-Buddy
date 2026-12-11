@@ -536,17 +536,19 @@ export function ChannelTable({
                       {row.tvg_id || '—'}
                     </td>
                     <td>
-                      <select
-                        className="quality-select"
-                        aria-label={`${row.raw_name || row.key} 质量检测`}
+                      <Select
+                        ariaLabel={`${row.raw_name || row.key} 质量检测`}
                         value={quality === false ? 'off' : quality === true ? 'on' : ''}
+                        options={[
+                          { value: '', label: '继承' },
+                          { value: 'on', label: '必检' },
+                          { value: 'off', label: '免检' },
+                        ]}
+                        onChange={(next) => setRowQuality(row.key, next)}
                         disabled={disabled || qualityReadOnly}
-                        onChange={(event) => setRowQuality(row.key, event.target.value)}
-                      >
-                        <option value="">继承</option>
-                        <option value="on">必检</option>
-                        <option value="off">免检</option>
-                      </select>
+                        compact
+                        width={96}
+                      />
                     </td>
                     <td>
                       <Badge tone={stateTone(view.state, row.base_state)}>

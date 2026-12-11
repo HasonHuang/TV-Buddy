@@ -362,6 +362,22 @@ function channelQualitySummary(
   return '当前：继承上层设置。';
 }
 
+/** 频道弹窗标题旁的生效徽章。读不到生效值时返回 `null`。 */
+function channelEffectiveMode(
+  isNew: boolean,
+  mode: QualityMode,
+  effective: EffectiveState | null,
+  manualOffline: '' | 'on' | 'off',
+): QualityMode | null {
+  if (isNew) return mode === '' ? null : mode;
+  if (manualOffline === 'off') return 'off';
+  if (mode !== '') return mode;
+  if (!effective || effective.loading || effective.error) return null;
+  const data = effective.data;
+  if (!data) return null;
+  return data.exempt ? 'off' : 'on';
+}
+
 function emptyProxy(): ProxyForm {
   return { kind: 'http', addr: '', user: '', pass: '' };
 }
@@ -812,6 +828,16 @@ export function GroupsPage() {
       ? `当前：组内 ${channels.length} 个频道全部免检${source}。`
       : `当前：组内 ${layers.length} / ${channels.length} 个频道免检${source}。`;
   })();
+
+  /** 频道弹窗标题旁的生效状态。与列表徽章一致。 */
+  const channelMode = channelForm
+    ? channelEffectiveMode(
+        channelForm.isNew,
+        channelForm.form.qualityMode,
+        effective?.key === `${channelForm.gid}/${channelForm.form.id}` ? effective : null,
+        channelForm.form.sourceId ? '' : channelForm.form.offlineOnFail,
+      )
+    : null;
 
   /** 读取弹窗对象的生效设置。用请求序号丢弃过期响应。 */
   const loadEffective = (params: { gid?: string; cid?: string }, key: string) => {
@@ -2662,7 +2688,14 @@ export function GroupsPage() {
           </details>
 
           <hr className="divider" />
-          <div className="section-title">质量检测</div>
+          <div className="section-title">
+            质量检测
+            {channelMode ? (
+              <Badge tone={channelMode === 'off' ? 'muted' : 'info'}>
+                {channelMode === 'off' ? '免检' : '必检'}
+              </Badge>
+            ) : null}
+          </div>
           <QualityChoice
             value={channelForm.form.qualityMode}
             descriptions={{
