@@ -18,6 +18,7 @@ import {
   fetchQualityEffective,
   fetchQualityExemptions,
   fetchQualityResults,
+  fetchQualityStatus,
   putConfig,
   runQuality,
 } from './api';
@@ -307,6 +308,70 @@ function exemptLayerLabel(layer: string): string {
     default:
       return layer;
   }
+}
+
+type ProbeStatus = {
+  text: string;
+  tone: 'ok' | 'err' | 'muted';
+  dot: '' | 'ok' | 'err';
+  tip: string;
+};
+
+/** 频道行只显示一条生效的检测状态：免检、质量或健康。 */
+function channelProbeStatus(
+  exemptLayer: string | undefined,
+  qualityEnabled: boolean | null,
+  result: QualityResult | undefined,
+  healthEnabled: boolean,
+  health: HealthEntry | undefined,
+  offline: boolean,
+): ProbeStatus {
+  if (exemptLayer) {
+    return {
+      text: '免检',
+      tone: 'muted',
+      dot: '',
+      tip: `免检频道不探测、不移出、不下线（来源：${exemptLayerLabel(exemptLayer)}）。`,
+    };
+  }
+  const fromQuality = (item: QualityResult): ProbeStatus => {
+    const hidden = item.hidden === true || item.action === 'hidden';
+    const text = hidden ? '已隐藏' : item.ok ? '正常' : '异常';
+    const tone = hidden || !item.ok ? 'err' : 'ok';
+    return { text, tone, dot: tone, tip: `质量检测：${text}。` };
+  };
+  const fromHealth = (item: HealthEntry): ProbeStatus => {
+    if (offline) {
+      return {
+        text: '已下线',
+        tone: 'err',
+        dot: 'err',
+        tip: '健康探测失败，已从订阅清单移除。',
+      };
+    }
+    if (item.ok) {
+      const latency = item.latency_ms ? ` · ${item.latency_ms}ms` : '';
+      return { text: '正常', tone: 'ok', dot: 'ok', tip: `健康探测成功${latency}。` };
+    }
+    const error = item.error ? `：${item.error}` : '';
+    return { text: '异常', tone: 'err', dot: 'err', tip: `健康探测失败${error}。` };
+  };
+  if (qualityEnabled === true) {
+    return result
+      ? fromQuality(result)
+      : { text: '未检测', tone: 'muted', dot: '', tip: '质量检测已开启；还没有本频道结果。' };
+  }
+  if (qualityEnabled === false) {
+    if (!healthEnabled) {
+      return { text: '未检测', tone: 'muted', dot: '', tip: '健康探测已关闭。' };
+    }
+    return health
+      ? fromHealth(health)
+      : { text: '未检测', tone: 'muted', dot: '', tip: '健康探测还没有结果。' };
+  }
+  if (result) return fromQuality(result);
+  if (healthEnabled && health) return fromHealth(health);
+  return { text: '未检测', tone: 'muted', dot: '', tip: '还没有检测结果。' };
 }
 
 /** 阈值来源层。 */
@@ -600,6 +665,8 @@ export function GroupsPage() {
   const [health, setHealth] = useState<Record<string, HealthEntry>>({});
   /** `[health].enabled`。关闭时不按探测结果下线。 */
   const [healthEnabled, setHealthEnabled] = useState(true);
+  /** 全局质量检测开关。`null` = 读取中或读取失败。 */
+  const [qualityEnabled, setQualityEnabled] = useState<boolean | null>(null);
   /** 质量结果，键为 `gid/cid`。读取失败时保持空，不影响分组页。 */
   const [quality, setQuality] = useState<Record<string, QualityResult>>({});
   /** 最近一次质量任务 ID，用于标记「上次结果」。 */
@@ -768,6 +835,26 @@ export function GroupsPage() {
     return () => {
       active = false;
       window.removeEventListener('tv-buddy:quality-changed', loadQuality);
+    };
+  }, []);
+
+  // 全局质量开关决定显示哪条检测状态。读取失败时保持 null。
+  useEffect(() => {
+    let active = true;
+    const loadStatus = () => {
+      fetchQualityStatus()
+        .then((status) => {
+          if (active) setQualityEnabled(status.enabled);
+        })
+        .catch(() => {
+          if (active) setQualityEnabled(null);
+        });
+    };
+    loadStatus();
+    window.addEventListener('tv-buddy:quality-changed', loadStatus);
+    return () => {
+      active = false;
+      window.removeEventListener('tv-buddy:quality-changed', loadStatus);
     };
   }, []);
 
@@ -1909,6 +1996,14 @@ export function GroupsPage() {
               const offlineOnFail =
                 channel.offline_on_fail ?? (group.offline_on_fail === true);
               const offline = healthEnabled && offlineOnFail && state?.ok === false;
+              const probe = channelProbeStatus(
+                exemptLayer,
+                qualityEnabled,
+                qualityResult,
+                healthEnabled,
+                state,
+                offline,
+              );
               const logo = text(channel, 'logo') || text(channel, 'tvg_logo');
               const tvgId = text(channel, 'tvg_id');
               const effectiveMode = channel.mode ?? group.mode;
@@ -1996,24 +2091,14 @@ export function GroupsPage() {
                       onChange={() => toggleChannelSelected(group.id, channel.id)}
                     />
                   )}
-                  <span
-                    className={`dot${state?.ok === true ? ' ok' : state?.ok === false ? ' err' : ''}`}
-                    role="img"
-                    aria-label={
-                      state ? (state.ok ? '最近探测成功' : '最近探测失败') : '未启用主动探测'
-                    }
-                    title={state ? (state.ok ? '最近探测成功' : '最近探测失败') : '未启用主动探测'}
-                  />
+                  <span className={`probe-status ${probe.tone}`} title={probe.tip}>
+                    <span className={`dot ${probe.dot}`} aria-hidden="true" />
+                    {probe.text}
+                  </span>
                   <div className="ch-main">
                     <div className="ch-name">
                       <span>{channel.name || channel.id}</span>
                       <span className="cid">[{channel.id}]</span>
-                      {state?.ok === false && <Badge tone="warn">异常</Badge>}
-                      {offline && (
-                        <HoverTip text="最近一次探测失败，已从订阅清单移除。探测成功后自动恢复。">
-                          <Badge tone="danger">已下线</Badge>
-                        </HoverTip>
-                      )}
                       {channel.livestream === true && <Badge tone="info">回看</Badge>}
                       {allTracks && <Badge tone="muted">全部轨道</Badge>}
                     </div>
@@ -2046,31 +2131,24 @@ export function GroupsPage() {
                           <Badge tone="muted">{modeCode(effectiveMode)}</Badge>
                         </HoverTip>
                       )}
-                      {exemptLayer ? (
-                        <HoverTip
-                          text={`不参与质量检测（来源：${exemptLayerLabel(
-                            exemptLayer,
-                          )}）。不探测、不移出、不下线。`}
-                        >
-                          <Badge tone="muted">免检</Badge>
-                        </HoverTip>
-                      ) : null}
                       {tvgId !== '' && <Badge tone="muted">tvg-id</Badge>}
                       {logo !== '' && <Badge tone="muted">台标</Badge>}
                       <PrefetchBadge raw={channel.prefetch} />
-                      <QualityBadges
-                        result={qualityResult}
-                        latestRunId={qualityLastRunId}
-                        onClick={
-                          multi
-                            ? undefined
-                            : () => {
-                                window.location.hash = `#/quality/results?gid=${encodeURIComponent(
-                                  group.id,
-                                )}&cid=${encodeURIComponent(channel.id)}`;
-                              }
-                        }
-                      />
+                      {qualityEnabled !== false && !exemptLayer ? (
+                        <QualityBadges
+                          result={qualityResult}
+                          latestRunId={qualityLastRunId}
+                          onClick={
+                            multi
+                              ? undefined
+                              : () => {
+                                  window.location.hash = `#/quality/results?gid=${encodeURIComponent(
+                                    group.id,
+                                  )}&cid=${encodeURIComponent(channel.id)}`;
+                                }
+                          }
+                        />
+                      ) : null}
                     </div>
                   </div>
                   {!multi && (
@@ -2926,7 +3004,11 @@ export function GroupsPage() {
       {qualityConfirm ? (
         <Confirm
           title="重新校验这个频道？"
-          text={`将校验「${qualityConfirm.label}」。失败会立即从分组移出。`}
+          text={
+            qualityEnabled === false
+              ? `将测量「${qualityConfirm.label}」。质量检测已关闭，只测量，不移出。`
+              : `将校验「${qualityConfirm.label}」。失败会立即从分组移出。`
+          }
           confirmText="开始校验"
           onCancel={() => setQualityConfirm(null)}
           onConfirm={() => {

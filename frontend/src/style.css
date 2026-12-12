@@ -4657,6 +4657,28 @@ button.ov-range-btn.active {
   background: var(--danger);
 }
 
+/* 频道行：一条生效的检测状态。 */
+.probe-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 64px;
+  margin-top: 2px;
+  color: var(--text3);
+  font-size: 12px;
+  line-height: 20px;
+  flex: none;
+}
+
+.probe-status .dot {
+  margin-top: 0;
+}
+
+.probe-status.ok,
+.probe-status.err {
+  color: var(--text2);
+}
+
 .ch-main {
   flex: 1;
   min-width: 0;
