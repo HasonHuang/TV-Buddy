@@ -510,6 +510,11 @@ function qualityModeText(value: unknown): string {
   return '继承';
 }
 
+/** 源频道键的显示文本。地址键只显示摘要。 */
+function sourceChannelLabel(key: string): string {
+  return key.startsWith('url:') ? `地址 ${key.slice(4, 12)}` : key;
+}
+
 /** 覆盖对象 → 质量检测列与阈值摘要列。 */
 function overrideSummary(value: unknown): { mode: string; thresholds: string } {
   if (!value || typeof value !== 'object') {
@@ -1108,7 +1113,7 @@ function RulesTab({
         rows.push({
           key: `source-channel:${sourceId}:${channel}`,
           scope: '源频道',
-          target: `${name} / ${channel}`,
+          target: `${name} / ${sourceChannelLabel(channel)}`,
           mode: qualityModeText(value),
           thresholds: '继承',
           layer: '源频道',
@@ -1779,7 +1784,7 @@ function RulesTab({
       </div>
       <Card
         title="覆盖与免检"
-        note="免检按就近覆盖：频道 > 源频道 > 分组 > 源分组 > 源。更具体层级优先。"
+        note="免检按就近覆盖：频道 > 源频道 > 分组 > 源分组 > 源。更具体层级优先。源频道免检按地址生效；地址变化后需要重新设置。"
       >
         {overrideRows.length === 0 ? (
           <Empty text="还没有覆盖或免检设置。到订阅源或分组页勾选频道。" icon="settings" />
