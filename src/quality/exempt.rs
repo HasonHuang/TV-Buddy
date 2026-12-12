@@ -87,9 +87,9 @@ pub fn channel_with_source(
             let (primary, fallback, url_key) = naming::channel_quality_keys(channel);
             let value = source
                 .quality_channels
-                .get(&primary)
-                .or_else(|| source.quality_channels.get(&fallback))
-                .or_else(|| source.quality_channels.get(&url_key));
+                .get(&url_key)
+                .or_else(|| source.quality_channels.get(&primary))
+                .or_else(|| source.quality_channels.get(&fallback));
             match decision(value.copied()) {
                 Decision::Exempt => return Some(Layer::SourceChannel),
                 Decision::Participate => return None,
@@ -242,6 +242,67 @@ mod tests {
             channel(&config, group, &group.channels[0]),
             Some(Layer::SourceChannel)
         );
+    }
+
+    #[test]
+    fn url_key_wins_over_rule_key() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let mut source = source(None);
+        let item = build_channel("s1");
+        let (primary, _, url_key) = naming::channel_quality_keys(&item);
+        source.quality_channels.insert(primary, true);
+        source.quality_channels.insert(url_key, false);
+        config.playlist.sources.push(source);
+        let mut group = Group::default();
+        group.channels.push(item);
+        config.groups.push(group);
+        let group = &config.groups[0];
+        assert_eq!(
+            channel(&config, group, &group.channels[0]),
+            Some(Layer::SourceChannel)
+        );
+    }
+
+    #[test]
+    fn url_key_survives_tvg_id_change() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let mut source = source(None);
+        let item = build_channel("s1");
+        let (_, _, url_key) = naming::channel_quality_keys(&item);
+        source.quality_channels.insert(url_key, false);
+        config.playlist.sources.push(source);
+        let mut changed = build_channel("s1");
+        changed
+            .extra
+            .insert("tvg_id".into(), Value::String("new-id".into()));
+        let mut group = Group::default();
+        group.channels.push(changed);
+        config.groups.push(group);
+        let group = &config.groups[0];
+        assert_eq!(
+            channel(&config, group, &group.channels[0]),
+            Some(Layer::SourceChannel)
+        );
+    }
+
+    #[test]
+    fn url_key_does_not_apply_to_new_url() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let mut source = source(None);
+        let item = build_channel("s1");
+        let (_, _, url_key) = naming::channel_quality_keys(&item);
+        source.quality_channels.insert(url_key, false);
+        config.playlist.sources.push(source);
+        let mut changed = build_channel("s1");
+        changed.url = "https://example/new.m3u8".into();
+        let mut group = Group::default();
+        group.channels.push(changed);
+        config.groups.push(group);
+        let group = &config.groups[0];
+        assert_eq!(channel(&config, group, &group.channels[0]), None);
     }
 
     #[test]
