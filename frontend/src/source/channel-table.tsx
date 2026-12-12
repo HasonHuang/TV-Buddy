@@ -23,7 +23,7 @@ import {
   type RowAction,
   type RowState,
 } from './channel-view';
-import { setQualityToggle } from './model';
+import { qualityKeyOf, setQualityToggle } from './model';
 
 const PAGE_SIZE = 200;
 const PREVIEW_LIMIT = 5000;
@@ -72,7 +72,7 @@ export function ChannelTable({
   onChange: (next: Record<string, ChannelOverride>) => void;
   onWhitelist: (patterns: string[], keepKeys: string[]) => void;
   onNotice: (message: string) => void;
-  /** 源频道规则键 → 参与 / 免检。缺键 = 继承。 */
+  /** 地址键或旧规则键 → 参与 / 免检。缺键 = 继承。 */
   qualityChannels: Record<string, boolean>;
   onQualityChannels: (next: Record<string, boolean>) => void;
   /** 聚合源只读。 */
@@ -222,10 +222,15 @@ export function ChannelTable({
     announce(`已清除 ${result.done} 条频道改名`);
   };
 
-  const qualityOf = (key: string): boolean | undefined =>
-    Object.prototype.hasOwnProperty.call(qualityChannels, key)
-      ? qualityChannels[key]
+  const qualityOf = (row: PreviewChannel): boolean | undefined => {
+    const urlKey = qualityKeyOf(row);
+    if (Object.prototype.hasOwnProperty.call(qualityChannels, urlKey)) {
+      return qualityChannels[urlKey];
+    }
+    return Object.prototype.hasOwnProperty.call(qualityChannels, row.key)
+      ? qualityChannels[row.key]
       : undefined;
+  };
 
   const applyQuality = (value: boolean | null) => {
     if (qualityReadOnly) {
@@ -233,16 +238,18 @@ export function ChannelTable({
       return;
     }
     if (selected.size === 0) return;
-    if (value !== null) {
-      const projected = new Set(Object.keys(qualityChannels));
-      for (const key of selected) projected.add(key);
-      if (projected.size > MAX_QUALITY_CHANNELS) {
-        onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。请减少选择。`);
-        return;
-      }
-    }
+    const rowByKey = new Map(rows.map((row) => [row.key, row]));
     let next = { ...qualityChannels };
-    for (const key of selected) next = setQualityToggle(next, key, value);
+    for (const key of selected) {
+      const row = rowByKey.get(key);
+      const urlKey = row ? qualityKeyOf(row) : key;
+      if (urlKey !== key) delete next[key];
+      next = setQualityToggle(next, urlKey, value);
+    }
+    if (value !== null && Object.keys(next).length > MAX_QUALITY_CHANNELS) {
+      onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。请减少选择。`);
+      return;
+    }
     onQualityChannels(next);
     const count = selected.size;
     setSelected(new Set());
@@ -251,21 +258,21 @@ export function ChannelTable({
   };
 
   /** 单行质量三态。`select` 的值：`''` / `on` / `off`。 */
-  const setRowQuality = (key: string, raw: string) => {
+  const setRowQuality = (row: PreviewChannel, raw: string) => {
     if (qualityReadOnly) {
       onError('聚合源不使用质量检测；切换到托管后生效。');
       return;
     }
     const value = raw === '' ? null : raw === 'on';
-    if (value !== null) {
-      const projected = new Set(Object.keys(qualityChannels));
-      projected.add(key);
-      if (projected.size > MAX_QUALITY_CHANNELS) {
-        onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。`);
-        return;
-      }
+    const urlKey = qualityKeyOf(row);
+    let next = { ...qualityChannels };
+    if (urlKey !== row.key) delete next[row.key];
+    next = setQualityToggle(next, urlKey, value);
+    if (value !== null && Object.keys(next).length > MAX_QUALITY_CHANNELS) {
+      onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。`);
+      return;
     }
-    onQualityChannels(setQualityToggle(qualityChannels, key, value));
+    onQualityChannels(next);
   };
 
   const buildWhitelist = () => {
@@ -463,7 +470,7 @@ export function ChannelTable({
                 const { row } = view;
                 const editing = editingKey === row.key;
                 const finalGroup = displayGroups.get(row.original_group);
-                const quality = qualityOf(row.key);
+                const quality = qualityOf(row);
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -544,7 +551,7 @@ export function ChannelTable({
                           { value: 'on', label: '必检' },
                           { value: 'off', label: '免检' },
                         ]}
-                        onChange={(next) => setRowQuality(row.key, next)}
+                        onChange={(next) => setRowQuality(row, next)}
                         disabled={disabled || qualityReadOnly}
                         compact
                         width={96}

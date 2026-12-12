@@ -159,6 +159,12 @@ export function setQualityToggle(
   return next;
 }
 
+/** 源频道质量键：按地址。`url_hash` 为空时回退规则键。 */
+export function qualityKeyOf(row: { key: string; url_hash: string }): string {
+  const hash = row.url_hash.trim();
+  return hash ? `url:${hash}` : row.key;
+}
+
 /**
  * 修复旧版本丢失 `\u001f` 的频道键。
  *
