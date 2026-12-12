@@ -695,7 +695,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 1. 手工频道且 `!offline_on_fail` → `ManualOffline`。
 2. 频道 `quality.enabled`。
-3. 源 `quality_channels[规则键]`。
+3. 源 `quality_channels[地址键]`，再查旧规则键。
 4. 分组 `quality.enabled`。
 5. 源 `quality_groups[上游分组]`。
 6. 源 `quality.enabled`。
@@ -704,23 +704,22 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 每个显式值非 `Inherit` 即返回。必须停止继续向上看。
 `candidate` 只用于新候选。已有频道与 URL 变化一律用 `effective_rules`。
 
-### 13.3 规则键
+### 13.3 键
 
-三处使用同一形键。
-
-- 预检行键：`PreviewChannel.key`。
-- 计划键：`PlannedChannel.rule_key`。
-- 物化键：`naming::channel_quality_keys`。
+源频道键按地址。规范键为 `url:<完整 SHA-256>`。
+旧规则键继续可读。两者同时存在时，地址键优先。
 
 物化查找使用三键。共用一次 URL SHA-256。
 
-1. 主键：RefParts 形。`tvg_id` + 源名 + 上游组 + URL。
-2. 兜底键：`naming::channel_rule_key`。覆盖旧 `source_key` 与摘要形态。
-3. URL 键：`url:<哈希>`。覆盖无名称且无 `tvg_id` 的上游条目。
+1. 地址键：`url:<哈希>`。规范键。
+2. 主键：RefParts 形。`tvg_id` + 源名 + 上游组 + URL。
+3. 兜底键：`naming::channel_rule_key`。覆盖旧 `source_key` 与摘要形态。
 
 按顺序优先。只有 `quality_channels` 非空时才计算。
 
-`subscription::plan()` 在无名称规则时也必须填 `rule_key`。否则新候选永远查不中源频道免检。
+地址键随 URL 变化。地址不变时，`tvg-id`、名称、分组变化不影响命中。
+`candidate` 先查地址键，再查 `PlannedChannel.rule_key`。
+`subscription::plan()` 在无名称规则时也必须填 `rule_key`，供旧键兼容。
 
 ### 13.4 集成点
 

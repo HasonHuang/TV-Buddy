@@ -421,13 +421,16 @@ tv-buddy-<version>-linux-<arch>/
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `quality_groups` | `BTreeMap<String, bool>` | 上游分组名 → 参与或免检。 |
-| `quality_channels` | `BTreeMap<String, bool>` | 频道规则键 → 参与或免检。 |
+| `quality_channels` | `BTreeMap<String, bool>` | 频道地址键 `url:<SHA-256>` → 参与或免检。旧规则键可读。 |
 
 取值规则：
 
 - `true` = 参与检测。
 - `false` = 免检。
 - 缺键 = 继承上一层。
+
+源频道键按地址。地址不变时，`tvg-id`、名称、分组变化不影响免检。
+地址变化时，新地址生成新键，旧键失效。旧规则键继续可读，打开源编辑器时迁移。
 
 `PlaylistSource.quality`、`Group.quality`、`Channel.quality` 已有 `QualityOverride`。
 本次只把 `enabled` 用作三态。阈值字段不改。
@@ -459,7 +462,7 @@ tv-buddy-<version>-linux-<arch>/
 | `quality_channels` 条数 | ≤ 5000 |
 | 键长度 | ≤ 512 字节 |
 | 键内容 | 非空；`quality_groups` 无控制字符；`quality_channels` 只允许 `\u001F` 分隔符 |
-| 频道键格式 | 通过 `naming::validate_rule_key` |
+| 频道键格式 | 通过 `naming::validate_rule_key`。接受 `url:<64 位十六进制>` 与旧规则键 |
 
 保存路径不同，处理不同：
 
@@ -469,5 +472,14 @@ tv-buddy-<version>-linux-<arch>/
 前端保存前先删除非法控制字符，并保留频道键的 `\u001F`。正常操作不会触发 400。
 
 旧版本的前端曾删除 `\u001F`，导致 `name:` 频道键无法命中。
-订阅源工作台在频道行加载后自动还原这些键。还原只做唯一匹配。
-行被截断时只还原已加载行能匹配的键。保存后写回带分隔符的键。
+订阅源工作台在频道行加载后迁移旧键。迁移只做唯一匹配。
+行被截断时只迁移已加载行能匹配的键。
+
+迁移目标：
+
+- 旧规则键 → `url:<SHA-256>`。
+- 丢失 `\u001F` 的旧键 → 先唯一匹配行，再写地址键。
+- 已有地址键时保留地址键，删除旧键。
+- 无法匹配的键保留为失效项。地址可能已变化。
+
+保存后写回地址键。引擎先查地址键，再查旧规则键。

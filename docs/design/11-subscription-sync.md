@@ -644,16 +644,21 @@
 | 字段 | 键 | 作用 |
 | --- | --- | --- |
 | `quality_groups` | 上游原分组名 | 该组新候选是否探测。 |
-| `quality_channels` | 频道规则键 | 该频道新候选是否探测。 |
+| `quality_channels` | 频道地址键 `url:<SHA-256>`（旧规则键兼容） | 该地址新候选是否探测。 |
 
 值为 `true` / `false`。缺键继承。
 
+源频道键按地址。地址不变时，`tvg-id`、名称、分组变化不影响免检。
+地址变化时，新地址重新探测。旧规则键继续可读。
+
 ### 10.2 计划阶段
 
-`plan()` 必须为每个频道填 `rule_key`。
+`plan()` 必须为每个频道填 `rule_key`。门控同时计算地址键。
 
 - 有名称规则时，现有的规则键不变。
 - 无名称规则时，改为 `naming::rule_key(item.entry, &item.original)`。
+- 地址键为 `url:<naming::url_hash(planned.url)>`。
+- 查找顺序：地址键 → 计划规则键。
 - 不填时，默认源的新候选无法命中 `quality_channels`。
 
 ### 10.3 门控阶段
