@@ -30,8 +30,9 @@ import {
   cleanSource,
   isDirty,
   lines,
-  migrateChannelQualityKeys,
+  migrateQualityKeysToUrl,
   newUid,
+  qualityKeyOf,
   scopeKey,
   toEditable,
   toSource,
@@ -507,18 +508,22 @@ export function SourceWorkspace({
   const channelsReliable = channelsCurrent && allRowsComplete;
   const orphanChannels = useMemo(() => {
     if (!channelsReliable) return [] as string[];
-    const known = new Set((allScope?.rows ?? []).map((row) => row.key));
+    const known = new Set<string>();
+    for (const row of allScope?.rows ?? []) {
+      known.add(row.key);
+      known.add(qualityKeyOf(row));
+      known.add(row.key.replace(/\u001f/g, ''));
+    }
     return Object.keys(draft.quality_channels ?? {}).filter(
       (key) => key.trim() !== '' && !known.has(key),
     );
   }, [channelsReliable, allScope, draft.quality_channels]);
 
-  // 旧版本保存时把频道键的 `\u001f` 删掉了。行加载后还原一次。
-  // 允许截断：只迁移当前行能唯一匹配的键。
+  // 旧规则键迁移为地址键。允许截断：只迁移当前行能唯一匹配的键。
   const migratedRef = useRef(false);
   useEffect(() => {
     if (!channelsCurrent) return;
-    const { next, changed } = migrateChannelQualityKeys(
+    const { next, changed } = migrateQualityKeysToUrl(
       draft.quality_channels ?? {},
       allScope?.rows ?? [],
     );
@@ -526,7 +531,7 @@ export function SourceWorkspace({
     patch({ quality_channels: next });
     if (!migratedRef.current) {
       migratedRef.current = true;
-      ok('已还原旧版本丢失的频道质量设置，保存后生效');
+      ok('已迁移频道质量设置到地址键，保存后生效');
     }
     // patch 每次渲染都是新函数，不放进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps

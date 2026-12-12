@@ -166,38 +166,36 @@ export function qualityKeyOf(row: { key: string; url_hash: string }): string {
 }
 
 /**
- * 修复旧版本丢失 `\u001f` 的频道键。
+ * 把旧规则键迁移为地址键。
  *
- * 旧前端保存时把 `name:` 键的分隔符删掉了。用当前预览行还原：
- * 只有唯一匹配且新键不存在时才迁移。
+ * 只迁移当前行能唯一匹配的键。`url:` 键保留。
  */
-export function migrateChannelQualityKeys(
+export function migrateQualityKeysToUrl(
   map: Record<string, boolean>,
-  rows: { key: string }[],
+  rows: { key: string; url_hash: string }[],
 ): { next: Record<string, boolean>; changed: boolean } {
-  const known = new Set(rows.map((row) => row.key));
+  const byRule = new Map<string, string[]>();
   const byStripped = new Map<string, string[]>();
+  const push = (index: Map<string, string[]>, key: string, target: string) => {
+    const list = index.get(key) ?? [];
+    list.push(target);
+    index.set(key, list);
+  };
   for (const row of rows) {
-    const stripped = row.key.replace(/\u001f/g, '');
-    const list = byStripped.get(stripped) ?? [];
-    list.push(row.key);
-    byStripped.set(stripped, list);
+    const target = qualityKeyOf(row);
+    push(byRule, row.key, target);
+    push(byStripped, row.key.replace(/\u001f/g, ''), target);
   }
   const next = { ...map };
   let changed = false;
   for (const [key, value] of Object.entries(map)) {
-    if (known.has(key)) continue;
-    const candidates = byStripped.get(key);
-    if (candidates?.length !== 1) continue;
+    if (key.startsWith('url:')) continue;
+    const candidates = byRule.get(key) ?? byStripped.get(key);
+    if (!candidates || new Set(candidates).size !== 1) continue;
     const target = candidates[0];
-    if (Object.prototype.hasOwnProperty.call(next, target)) {
-      // 新键已存在，旧键没有意义。
-      delete next[key];
-      changed = true;
-      continue;
-    }
+    if (target === key) continue;
     delete next[key];
-    next[target] = value;
+    if (!Object.prototype.hasOwnProperty.call(next, target)) next[target] = value;
     changed = true;
   }
   return { next, changed };
