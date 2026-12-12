@@ -545,6 +545,22 @@ mod tests {
         assert!(validate_quality_maps(&source).is_err());
     }
 
+    #[test]
+    fn quality_channel_url_key_is_valid() {
+        let mut source = source("sync");
+        source
+            .quality_channels
+            .insert(format!("url:{}", "a".repeat(64)), false);
+        validate_quality_maps(&source).expect("完整地址键可以保存");
+    }
+
+    #[test]
+    fn quality_channel_url_key_rejects_short_hash() {
+        let mut source = source("sync");
+        source.quality_channels.insert("url:abcd1234".into(), false);
+        assert!(validate_quality_maps(&source).is_err());
+    }
+
     fn config_with_source(source: PlaylistSource) -> Config {
         let mut config = Config::default();
         config.playlist.sources.push(source);

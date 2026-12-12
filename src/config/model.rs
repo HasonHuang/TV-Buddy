@@ -2964,12 +2964,16 @@ mod tests {
         source
             .quality_channels
             .insert("id:cctv1#abcd1234".into(), false);
+        let url_key = format!("url:{}", "b".repeat(64));
+        source.quality_channels.insert(url_key.clone(), true);
         let json = serde_json::to_value(&source).expect("序列化");
         assert_eq!(json["quality"]["min_speed_mib"], 1.5);
         assert_eq!(json["quality_groups"]["央视"], true);
         assert_eq!(json["quality_channels"]["id:cctv1#abcd1234"], false);
+        assert_eq!(json["quality_channels"][url_key.as_str()], true);
         let decoded: PlaylistSource = serde_json::from_value(json).expect("解析");
         assert_eq!(decoded.quality_groups.len(), 1);
-        assert_eq!(decoded.quality_channels.len(), 1);
+        assert_eq!(decoded.quality_channels.len(), 2);
+        assert_eq!(decoded.quality_channels.get(&url_key), Some(&true));
     }
 }

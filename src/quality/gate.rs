@@ -128,6 +128,16 @@ pub fn select_targets(
                 .map(|index| &config.groups[index])
         });
         let mut rules = candidate_rules(config, source, existing, target);
+        let is_url_change = existing
+            .is_some_and(|(_, channel)| url_hash_hex(&channel.url) != url_hash_hex(&planned.url));
+        // 地址变化时，源频道层要按新地址判定。旧地址的免检不得压掉新地址探测。
+        if is_url_change {
+            if let Some((group, channel)) = existing {
+                let mut next = channel.clone();
+                next.url = planned.url.clone();
+                rules = candidate_rules(config, source, Some((group, &next)), target);
+            }
+        }
         // 新候选没有物化频道。用计划键做完整分层判定，避免合成频道漏掉
         // 源频道 / 源分组的显式「参与检测」。
         if existing.is_none() {
@@ -152,8 +162,6 @@ pub fn select_targets(
             .or_else(|| target.and_then(|group| group.proxy.as_ref()))
             .or(source.proxy.as_ref())
             .cloned();
-        let is_url_change = existing
-            .is_some_and(|(_, channel)| url_hash_hex(&channel.url) != url_hash_hex(&planned.url));
         let header_group = existing.map(|(group, _)| group).or(target);
         let channel_agent =
             existing.and_then(|(_, channel)| stream_headers::user_agent(&channel.extra));
@@ -1180,6 +1188,21 @@ mod tests {
         assert_eq!(targets.new.len(), 0, "地址键免检的新候选不得探测");
         assert_eq!(targets.kept.len(), 1);
         assert_eq!(targets.kept[0].key, "c1");
+    }
+
+    #[test]
+    fn gate_url_change_old_address_exempt_probes_new_address() {
+        let mut config = config_with_existing(&["c1"]);
+        let old_url = "http://up/live.m3u8";
+        config.playlist.sources[0]
+            .quality_channels
+            .insert(format!("url:{}", crate::naming::url_hash(old_url)), false);
+        let mut plan = plan_with(&["c1"]);
+        plan.channels[0].url = "http://up/new.m3u8".into();
+        let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
+        assert_eq!(targets.kept.len(), 0, "旧地址免检不得压掉新地址");
+        assert_eq!(targets.url_changed.len(), 1);
+        assert_eq!(targets.url_changed[0].key, "c1");
     }
 
     #[test]
