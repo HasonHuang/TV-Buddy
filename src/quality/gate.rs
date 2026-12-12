@@ -137,6 +137,7 @@ pub fn select_targets(
                     target,
                     &planned.source_group,
                     &planned.rule_key,
+                    &planned.url,
                 )
                 .is_none();
         }
@@ -1163,6 +1164,20 @@ mod tests {
         let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
         assert_eq!(targets.new.len(), 0, "免检新候选不得探测");
         assert_eq!(targets.url_changed.len(), 0);
+        assert_eq!(targets.kept.len(), 1);
+        assert_eq!(targets.kept[0].key, "c1");
+    }
+
+    #[test]
+    fn gate_new_candidate_exempt_by_url_key_stays_kept() {
+        let mut config = config_with_existing(&[]);
+        let url = "http://up/live.m3u8";
+        config.playlist.sources[0]
+            .quality_channels
+            .insert(format!("url:{}", crate::naming::url_hash(url)), false);
+        let plan = plan_with(&["c1"]);
+        let targets = select_targets(&config, &config.playlist.sources[0], &plan, None, 10);
+        assert_eq!(targets.new.len(), 0, "地址键免检的新候选不得探测");
         assert_eq!(targets.kept.len(), 1);
         assert_eq!(targets.kept[0].key, "c1");
     }

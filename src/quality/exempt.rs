@@ -136,7 +136,17 @@ pub fn candidate(
     target: Option<&Group>,
     source_group: &str,
     rule_key: &str,
+    url: &str,
 ) -> Option<Layer> {
+    if !source.quality_channels.is_empty() {
+        let url_key = format!("url:{}", naming::url_hash(url));
+        match decision(source.quality_channels.get(&url_key).copied()) {
+            Decision::Exempt => return Some(Layer::SourceChannel),
+            Decision::Participate => return None,
+            Decision::Inherit => {}
+        }
+    }
+
     match decision(source.quality_channels.get(rule_key).copied()) {
         Decision::Exempt => return Some(Layer::SourceChannel),
         Decision::Participate => return None,
@@ -441,13 +451,48 @@ mod tests {
     }
 
     #[test]
+    fn candidate_url_key_exempts() {
+        let mut source = source(None);
+        let url = "https://example/1.m3u8";
+        source
+            .quality_channels
+            .insert(format!("url:{}", naming::url_hash(url)), false);
+        assert_eq!(
+            candidate(&source, None, "央视", "id:cctv1#abcd1234", url),
+            Some(Layer::SourceChannel)
+        );
+    }
+
+    #[test]
+    fn candidate_url_key_participate_overrides_rule_exempt() {
+        let mut source = source(None);
+        let url = "https://example/1.m3u8";
+        source
+            .quality_channels
+            .insert(format!("url:{}", naming::url_hash(url)), true);
+        source
+            .quality_channels
+            .insert("id:cctv1#abcd1234".into(), false);
+        assert_eq!(
+            candidate(&source, None, "央视", "id:cctv1#abcd1234", url),
+            None
+        );
+    }
+
+    #[test]
     fn candidate_source_channel_exempts() {
         let mut source = source(None);
         source
             .quality_channels
             .insert("id:cctv1#abcd1234".into(), false);
         assert_eq!(
-            candidate(&source, None, "央视", "id:cctv1#abcd1234"),
+            candidate(
+                &source,
+                None,
+                "央视",
+                "id:cctv1#abcd1234",
+                "https://example/1.m3u8"
+            ),
             Some(Layer::SourceChannel)
         );
     }
@@ -464,7 +509,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            candidate(&source, Some(&target), "央视", "id:x#abcd1234"),
+            candidate(
+                &source,
+                Some(&target),
+                "央视",
+                "id:x#abcd1234",
+                "https://example/1.m3u8"
+            ),
             None
         );
     }
