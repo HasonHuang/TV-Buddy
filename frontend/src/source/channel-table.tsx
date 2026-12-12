@@ -224,8 +224,15 @@ export function ChannelTable({
 
   const qualityOf = (row: PreviewChannel): boolean | undefined => {
     const urlKey = qualityKeyOf(row);
+    const legacyUrlKey = `url:${row.url_hash}`;
     if (Object.prototype.hasOwnProperty.call(qualityChannels, urlKey)) {
       return qualityChannels[urlKey];
+    }
+    if (
+      legacyUrlKey !== urlKey &&
+      Object.prototype.hasOwnProperty.call(qualityChannels, legacyUrlKey)
+    ) {
+      return qualityChannels[legacyUrlKey];
     }
     return Object.prototype.hasOwnProperty.call(qualityChannels, row.key)
       ? qualityChannels[row.key]
@@ -244,6 +251,7 @@ export function ChannelTable({
       const row = rowByKey.get(key);
       const urlKey = row ? qualityKeyOf(row) : key;
       if (urlKey !== key) delete next[key];
+      if (row && `url:${row.url_hash}` !== urlKey) delete next[`url:${row.url_hash}`];
       next = setQualityToggle(next, urlKey, value);
     }
     if (value !== null && Object.keys(next).length > MAX_QUALITY_CHANNELS) {
@@ -267,6 +275,7 @@ export function ChannelTable({
     const urlKey = qualityKeyOf(row);
     let next = { ...qualityChannels };
     if (urlKey !== row.key) delete next[row.key];
+    if (`url:${row.url_hash}` !== urlKey) delete next[`url:${row.url_hash}`];
     next = setQualityToggle(next, urlKey, value);
     if (value !== null && Object.keys(next).length > MAX_QUALITY_CHANNELS) {
       onError(`源频道质量设置将超过 ${MAX_QUALITY_CHANNELS} 条，已取消。`);

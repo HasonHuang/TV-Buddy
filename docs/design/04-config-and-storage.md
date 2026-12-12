@@ -421,7 +421,7 @@ tv-buddy-<version>-linux-<arch>/
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `quality_groups` | `BTreeMap<String, bool>` | 上游分组名 → 参与或免检。 |
-| `quality_channels` | `BTreeMap<String, bool>` | 频道地址键 `url:<SHA-256>` → 参与或免检。旧规则键可读。 |
+| `quality_channels` | `BTreeMap<String, bool>` | 频道地址键 `url:<SHA-256>`（忽略 `$描述`）→ 参与或免检。旧规则键可读。 |
 
 取值规则：
 

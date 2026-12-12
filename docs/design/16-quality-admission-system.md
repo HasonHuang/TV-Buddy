@@ -706,7 +706,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 ### 13.3 键
 
-源频道键按地址。规范键为 `url:<完整 SHA-256>`。
+源频道键按地址。规范键为地址的 `url:<SHA-256>`，忽略 `$描述` 后缀。
 旧规则键继续可读。两者同时存在时，地址键优先。
 
 物化查找使用三键。共用一次 URL SHA-256。

@@ -141,6 +141,12 @@ pub fn url_hash(url: &str) -> String {
     hex::encode(Sha256::digest(url.trim().as_bytes()))
 }
 
+/// 地址键哈希。忽略 `$描述` 后缀。
+pub fn address_hash(url: &str) -> String {
+    let cleaned = url.split('$').next().unwrap_or(url).trim();
+    hex::encode(Sha256::digest(cleaned.as_bytes()))
+}
+
 /// URL 摘要前 8 位。
 pub fn url_suffix(url: &str) -> String {
     url_hash(url).chars().take(8).collect()
@@ -178,6 +184,7 @@ pub fn channel_rule_key(channel: &Channel) -> String {
 /// URL 键覆盖无名称且无 `tvg_id` 的上游条目。三键共用一次 URL 哈希。
 pub fn channel_quality_keys(channel: &Channel) -> (String, String, String) {
     let hash = url_hash(&channel.url);
+    let address = address_hash(&channel.url);
     let tvg_id = extra_str(channel, "tvg_id").trim().to_lowercase();
     let name = channel_upstream_name(channel).trim();
     let group = normalize_group(extra_str(channel, "group_title"));
@@ -194,11 +201,13 @@ pub fn channel_quality_keys(channel: &Channel) -> (String, String, String) {
         format!("{base}#{}", hash.chars().take(8).collect::<String>())
     };
     // 兜底键与 `RefParts::from_channel` 同形。用已算好的基键，避免二次哈希。
-    let fallback_base = if channel.source_key.trim().is_empty() {
-        base
-    } else {
-        key_base(&channel.source_key).to_string()
-    };
+    // `url:` 源键会跟随旧地址，不能用于当前地址的查找。
+    let fallback_base =
+        if channel.source_key.trim().is_empty() || channel.source_key.starts_with("url:") {
+            base
+        } else {
+            key_base(&channel.source_key).to_string()
+        };
     let fallback = if fallback_base.starts_with("url:") {
         fallback_base
     } else {
@@ -207,7 +216,7 @@ pub fn channel_quality_keys(channel: &Channel) -> (String, String, String) {
             hash.chars().take(8).collect::<String>()
         )
     };
-    (primary, fallback, format!("url:{hash}"))
+    (primary, fallback, format!("url:{address}"))
 }
 
 fn base_key_from(tvg_id: &str, name: &str, group: &str, url: &str) -> String {
@@ -1304,6 +1313,49 @@ mod tests {
         let (primary, fallback, url_key) = channel_quality_keys(&channel);
         assert_eq!(fallback, channel_rule_key(&channel));
         assert_eq!(primary, format!("id:cctv1#{}", url_suffix(&channel.url)));
-        assert_eq!(url_key, format!("url:{}", url_hash(&channel.url)));
+        assert_eq!(url_key, format!("url:{}", address_hash(&channel.url)));
+    }
+
+    #[test]
+    fn address_hash_ignores_dollar_suffix() {
+        assert_eq!(
+            address_hash("http://up/a.m3u8$高清"),
+            address_hash("http://up/a.m3u8")
+        );
+        assert_ne!(
+            url_hash("http://up/a.m3u8$高清"),
+            url_hash("http://up/a.m3u8")
+        );
+    }
+
+    #[test]
+    fn quality_url_key_ignores_dollar_suffix() {
+        let channel = Channel {
+            id: "c1".into(),
+            name: "CCTV-1".into(),
+            source_name: "CCTV-1".into(),
+            url: "http://up/a.m3u8$高清".into(),
+            source_id: "s1".into(),
+            ..Channel::default()
+        };
+        let (_, _, url_key) = channel_quality_keys(&channel);
+        assert_eq!(url_key, format!("url:{}", address_hash("http://up/a.m3u8")));
+    }
+
+    #[test]
+    fn url_source_key_does_not_keep_old_address() {
+        let old = "http://up/old.m3u8";
+        let channel = Channel {
+            id: "c1".into(),
+            url: "http://up/new.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: format!("url:{}", url_hash(old)),
+            ..Channel::default()
+        };
+        let (primary, fallback, url_key) = channel_quality_keys(&channel);
+        let old_key = format!("url:{}", url_hash(old));
+        assert_ne!(primary, old_key);
+        assert_ne!(fallback, old_key);
+        assert_ne!(url_key, old_key);
     }
 }

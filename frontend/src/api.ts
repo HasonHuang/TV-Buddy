@@ -420,6 +420,8 @@ export type PreviewChannel = {
   original_group: string;
   tvg_id: string;
   url_hash: string;
+  /** 地址键哈希。忽略 `$描述` 后缀。 */
+  address_hash: string;
   base_state: string;
   state: string;
   action: string;

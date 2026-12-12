@@ -512,6 +512,7 @@ export function SourceWorkspace({
     for (const row of allScope?.rows ?? []) {
       known.add(row.key);
       known.add(qualityKeyOf(row));
+      known.add(`url:${row.url_hash}`);
       known.add(row.key.replace(/\u001f/g, ''));
     }
     return Object.keys(draft.quality_channels ?? {}).filter(

@@ -159,9 +159,13 @@ export function setQualityToggle(
   return next;
 }
 
-/** 源频道质量键：按地址。`url_hash` 为空时回退规则键。 */
-export function qualityKeyOf(row: { key: string; url_hash: string }): string {
-  const hash = row.url_hash.trim();
+/** 源频道质量键：按地址。`address_hash` 缺失时回退完整 URL 哈希。 */
+export function qualityKeyOf(row: {
+  key: string;
+  url_hash: string;
+  address_hash?: string;
+}): string {
+  const hash = (row.address_hash ?? row.url_hash).trim();
   return hash ? `url:${hash}` : row.key;
 }
 
@@ -172,10 +176,11 @@ export function qualityKeyOf(row: { key: string; url_hash: string }): string {
  */
 export function migrateQualityKeysToUrl(
   map: Record<string, boolean>,
-  rows: { key: string; url_hash: string }[],
+  rows: { key: string; url_hash: string; address_hash?: string }[],
 ): { next: Record<string, boolean>; changed: boolean } {
   const byRule = new Map<string, string[]>();
   const byStripped = new Map<string, string[]>();
+  const byUrl = new Map<string, string[]>();
   const push = (index: Map<string, string[]>, key: string, target: string) => {
     const list = index.get(key) ?? [];
     list.push(target);
@@ -185,12 +190,14 @@ export function migrateQualityKeysToUrl(
     const target = qualityKeyOf(row);
     push(byRule, row.key, target);
     push(byStripped, row.key.replace(/\u001f/g, ''), target);
+    push(byUrl, `url:${row.url_hash}`, target);
   }
   const next = { ...map };
   let changed = false;
   for (const [key, value] of Object.entries(map)) {
-    if (key.startsWith('url:')) continue;
-    const candidates = byRule.get(key) ?? byStripped.get(key);
+    const urlTarget = byUrl.get(key);
+    if (key.startsWith('url:') && !urlTarget) continue;
+    const candidates = urlTarget ?? byRule.get(key) ?? byStripped.get(key);
     if (!candidates || new Set(candidates).size !== 1) continue;
     const target = candidates[0];
     if (target === key) continue;

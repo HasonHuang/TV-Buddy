@@ -85,9 +85,19 @@ pub fn channel_with_source(
     if let Some(source) = source {
         if !source.quality_channels.is_empty() {
             let (primary, fallback, url_key) = naming::channel_quality_keys(channel);
+            // 旧版本可能保存了带 `$描述` 的完整 URL 键。
+            let legacy_url = channel
+                .url
+                .contains('$')
+                .then(|| format!("url:{}", naming::url_hash(&channel.url)));
             let value = source
                 .quality_channels
                 .get(&url_key)
+                .or_else(|| {
+                    legacy_url
+                        .as_ref()
+                        .and_then(|key| source.quality_channels.get(key))
+                })
                 .or_else(|| source.quality_channels.get(&primary))
                 .or_else(|| source.quality_channels.get(&fallback));
             match decision(value.copied()) {
@@ -139,11 +149,19 @@ pub fn candidate(
     url: &str,
 ) -> Option<Layer> {
     if !source.quality_channels.is_empty() {
-        let url_key = format!("url:{}", naming::url_hash(url));
+        let url_key = format!("url:{}", naming::address_hash(url));
         match decision(source.quality_channels.get(&url_key).copied()) {
             Decision::Exempt => return Some(Layer::SourceChannel),
             Decision::Participate => return None,
             Decision::Inherit => {}
+        }
+        if url.contains('$') {
+            let legacy = format!("url:{}", naming::url_hash(url));
+            match decision(source.quality_channels.get(&legacy).copied()) {
+                Decision::Exempt => return Some(Layer::SourceChannel),
+                Decision::Participate => return None,
+                Decision::Inherit => {}
+            }
         }
     }
 
@@ -313,6 +331,41 @@ mod tests {
         config.groups.push(group);
         let group = &config.groups[0];
         assert_eq!(channel(&config, group, &group.channels[0]), None);
+    }
+
+    #[test]
+    fn legacy_full_url_key_with_dollar_suffix_exempts() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let mut source = source(None);
+        let mut item = build_channel("s1");
+        item.url = "https://example/1.m3u8$高清".into();
+        let full = format!("url:{}", naming::url_hash(&item.url));
+        let address = format!("url:{}", naming::address_hash(&item.url));
+        assert_ne!(full, address, "带描述的完整键与地址键不同");
+        source.quality_channels.insert(full, false);
+        config.playlist.sources.push(source);
+        let mut group = Group::default();
+        group.channels.push(item);
+        config.groups.push(group);
+        let group = &config.groups[0];
+        assert_eq!(
+            channel(&config, group, &group.channels[0]),
+            Some(Layer::SourceChannel)
+        );
+    }
+
+    #[test]
+    fn candidate_legacy_full_url_key_exempts() {
+        let mut source = source(None);
+        let url = "https://example/1.m3u8$高清";
+        source
+            .quality_channels
+            .insert(format!("url:{}", naming::url_hash(url)), false);
+        assert_eq!(
+            candidate(&source, None, "央视", "id:cctv1#abcd1234", url),
+            Some(Layer::SourceChannel)
+        );
     }
 
     #[test]

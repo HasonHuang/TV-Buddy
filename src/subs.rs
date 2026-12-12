@@ -285,6 +285,8 @@ pub struct PreviewRow {
     pub original_group: String,
     pub tvg_id: String,
     pub url_hash: String,
+    /// 地址键哈希。忽略 `$描述` 后缀。
+    pub address_hash: String,
     pub base_state: String,
     pub state: String,
     pub action: String,
@@ -674,6 +676,7 @@ pub fn preview_with_scope(
                 original_group: row.original.clone(),
                 tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
                 url_hash: crate::naming::url_hash(&row.entry.url),
+                address_hash: crate::naming::address_hash(&row.entry.url),
                 base_state: row.base_state.as_str().to_string(),
                 state: row.state().to_string(),
                 action: row.action.as_str().to_string(),
