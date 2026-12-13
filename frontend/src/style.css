@@ -102,6 +102,11 @@
   --tip-ink: #fafafa;
   --overlay: rgba(20, 20, 26, 0.45);
 
+  /* 玻璃浮层：半透明表面 + 背景模糊（频道地址气泡等）。 */
+  --glass-bg: color-mix(in srgb, var(--panel) 62%, transparent);
+  --glass-border: color-mix(in srgb, var(--line-strong) 78%, transparent);
+  --glass-shadow: 0 10px 30px -8px rgba(16, 24, 40, 0.22);
+
   /* 过渡时长：全站统一。 */
   --ease: 0.14s ease;
 
@@ -183,6 +188,11 @@
   --tip-bg: #ededef;
   --tip-ink: #111114;
   --overlay: rgba(0, 0, 0, 0.62);
+
+  /* 玻璃浮层：深色用亮一档的面 + 边框，不用投影。 */
+  --glass-bg: color-mix(in srgb, var(--panel-3) 58%, transparent);
+  --glass-border: color-mix(in srgb, var(--line-strong) 82%, transparent);
+  --glass-shadow: none;
 
   /* 强调色偏亮，勾选标记改用深色。 */
   --check-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.2 8.4l3.1 3.1 6.5-7' fill='none' stroke='%230a0e16' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -7173,53 +7183,49 @@ textarea.multiline {
   color: var(--text2);
 }
 
-/* 查看地址气泡：fixed 定位，避开表格裁切；宽度贴合内容。 */
+/* 查看地址气泡：玻璃质感、单行；fixed 定位，避开表格裁切。 */
 .url-popover {
   position: fixed;
   z-index: 60;
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   width: max-content;
   max-width: min(440px, calc(100vw - 24px));
-  max-height: calc(100vh - 24px);
-  padding: 12px 14px;
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  background: var(--panel);
-  box-shadow: 0 14px 36px rgba(16, 24, 40, 0.18), 0 4px 10px rgba(16, 24, 40, 0.12);
+  padding: 5px 5px 5px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 11px;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(160%);
+  box-shadow: var(--glass-shadow);
 }
 
-/* 深色：卡片偏暗，气泡用亮一档的表面 + 更深的投影与背景分开。 */
-:root[data-theme='dark'] .url-popover {
-  background: var(--panel-3);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.6), 0 3px 10px rgba(0, 0, 0, 0.45);
-}
-
-/* 地址文本：等宽、可换行、点一下全选；无边框，避免"框套框"。 */
+/* 地址文本：单行省略；点一下全选，便于手动复制。 */
 .url-popover-value {
-  display: block;
   min-width: 0;
-  max-height: 160px;
-  overflow-y: auto;
+  overflow: hidden;
   padding: 0;
   border: 0;
   background: transparent;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   user-select: all;
   cursor: text;
-  line-height: 1.5;
+  line-height: 1.6;
   color: var(--text);
 }
 
-.url-popover-actions {
-  display: flex;
-  justify-content: flex-end;
+/* 复制图标按钮。 */
+.url-popover-copy {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  color: var(--text2);
 }
 
-.url-popover-copy {
-  min-width: 84px;
+.url-popover-copy.is-copied {
+  color: var(--ok);
 }
 
 .channel-renamed {

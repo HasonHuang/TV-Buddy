@@ -94,7 +94,7 @@ function UrlView({
     const rect = btnRef.current?.getBoundingClientRect();
     if (!rect) return;
     const vertical =
-      window.innerHeight - rect.bottom < 240
+      window.innerHeight - rect.bottom < 56
         ? { bottom: window.innerHeight - rect.top + 6 }
         : { top: rect.bottom + 6 };
     const maxW = Math.min(440, window.innerWidth - 24);
@@ -160,18 +160,20 @@ function UrlView({
                 bottom: pos.bottom,
               }}
             >
-              <code className="mono url-popover-value">{url || '（无地址）'}</code>
-              <div className="url-popover-actions">
-                <button
-                  ref={copyRef}
-                  type="button"
-                  className="chip primary url-popover-copy"
-                  disabled={!url}
-                  onClick={copy}
-                >
-                  {copied ? '已复制' : '复制地址'}
-                </button>
-              </div>
+              <code className="mono url-popover-value" title={url || undefined}>
+                {url || '（无地址）'}
+              </code>
+              <button
+                ref={copyRef}
+                type="button"
+                className={`icon-btn url-popover-copy${copied ? ' is-copied' : ''}`}
+                aria-label={copied ? '地址已复制' : '复制地址'}
+                title={copied ? '地址已复制' : '复制地址'}
+                disabled={!url}
+                onClick={copy}
+              >
+                <Icon name={copied ? 'check' : 'copy'} size={16} />
+              </button>
               <span className="sr-only" aria-live="polite">
                 {copied ? '地址已复制' : ''}
               </span>
