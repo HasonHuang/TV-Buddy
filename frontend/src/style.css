@@ -2404,8 +2404,36 @@ button.chip.danger-text:hover:not(:disabled) {
   color: inherit;
 }
 
+/* 频道单元格：名称、频道 id 与拷贝按钮同一行。 */
+.quality-channel-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.quality-channel-cell .quality-channel-name {
+  overflow-wrap: anywhere;
+}
+
+.quality-copy-url {
+  flex: none;
+}
+
 .quality-channel-name {
   font-weight: 600;
+}
+
+/* 详情里的原 URL：长地址换行，拷贝按钮不缩。 */
+.quality-detail-url {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.quality-detail-url .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .quality-results-table .num,
@@ -2851,6 +2879,95 @@ dl > dd:last-of-type {
 
 .device-add-actions {
   margin-top: 10px;
+}
+
+/* 用户表：固定列宽，分组范围只占一行的宽度。 */
+.users-table {
+  table-layout: fixed;
+}
+
+.users-table .user-col-name {
+  width: 140px;
+}
+
+.users-table .user-col-role {
+  width: 100px;
+}
+
+.users-table .user-col-scope {
+  width: 320px;
+}
+
+.users-table .user-col-login {
+  width: 90px;
+}
+
+.users-table .user-col-created {
+  width: 140px;
+}
+
+/* 分组范围摘要：前两个名称单行省略，其余用 +N 表示。 */
+.user-scope-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.table .user-scope-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.user-scope-names {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-scope-summary:hover .user-scope-names {
+  text-decoration: underline;
+}
+
+.user-scope-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.user-scope-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--text2);
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 分组范围弹窗：名称标签换行排列。 */
+.scope-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.scope-note {
+  margin-top: 12px;
 }
 
 /* 设备表：固定列宽，长名称与长地址不挤压操作按钮。 */

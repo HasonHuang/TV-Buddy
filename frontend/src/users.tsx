@@ -150,6 +150,8 @@ export function UsersPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmRemove, setConfirmRemove] = useState<User | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<AccessToken | null>(null);
+  /** 查看某个用户的完整分组范围。 */
+  const [scopeFor, setScopeFor] = useState<User | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -358,79 +360,108 @@ export function UsersPage() {
       ) : (
         <>
       <div className="card flush">
-        <table className="table" style={{ marginTop: 0 }}>
+        <table className="table users-table" style={{ marginTop: 0 }}>
           <thead>
             <tr>
-              <th>用户名</th>
-              <th>角色</th>
-              <th>分组范围</th>
-              <th>面板登录</th>
-              <th>创建时间</th>
-              <th className="right">操作</th>
+              <th className="user-col-name">用户名</th>
+              <th className="user-col-role">角色</th>
+              <th className="user-col-scope">分组范围</th>
+              <th className="user-col-login">面板登录</th>
+              <th className="user-col-created">创建时间</th>
+              <th className="right user-col-actions">操作</th>
             </tr>
           </thead>
           <tbody>
-            {users.map((user) => (
-              <tr key={user.id}>
-                <td className="mono">{user.username}</td>
-                <td>
-                  {user.role === 'admin' ? (
-                    <Badge tone="ok">管理员</Badge>
-                  ) : (
-                    <Badge tone="muted">普通用户</Badge>
-                  )}
-                </td>
-                <td>
-                  {user.role === 'admin' ? (
-                    '全部'
-                  ) : user.allowed_group_ids.length === 0 ? (
-                    <span title="包含以后新增的分组">全部</span>
-                  ) : (
-                    user.allowed_group_ids.map(groupName).join('、')
-                  )}
-                  {user.channel_filter_enabled && (
-                    <Badge tone="info">
-                      {user.allowed_channel_ids.length} 个频道
-                    </Badge>
-                  )}
-                </td>
-                <td>{user.web_ui_access || user.role === 'admin' ? '允许' : '禁止'}</td>
-                <td className="muted">{formatDate(user.created_at_ms)}</td>
-                <td className="right">
-                  <button
-                    className="chip"
-                    title="管理这个用户的设备凭证"
-                    onClick={() => void openTokens(user)}
-                  >
-                    设备
-                  </button>
-                  <button
-                    className="chip"
-                    title="修改用户名、角色与可见范围"
-                    onClick={() => setEditing({ form: formOf(user), id: user.id })}
-                  >
-                    编辑
-                  </button>
-                  <button
-                    className="chip"
-                    title="设置新密码，旧会话会失效"
-                    onClick={() => {
-                      setPasswordFor(user);
-                      setNewPassword('');
-                    }}
-                  >
-                    重置密码
-                  </button>
-                  <button
-                    className="chip danger-text"
-                    title="删除用户，同时撤销其全部设备"
-                    onClick={() => setConfirmRemove(user)}
-                  >
-                    删除
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {users.map((user) => {
+              const names = user.allowed_group_ids.map(groupName);
+              const allNames = user.role === 'admin' || names.length === 0;
+              return (
+                <tr key={user.id}>
+                  <td className="mono">{user.username}</td>
+                  <td>
+                    {user.role === 'admin' ? (
+                      <Badge tone="ok">管理员</Badge>
+                    ) : (
+                      <Badge tone="muted">普通用户</Badge>
+                    )}
+                  </td>
+                  <td className="user-scope-cell">
+                    <div className="user-scope-wrap">
+                      {allNames ? (
+                        <span
+                          title={
+                            user.role === 'admin'
+                              ? '管理员可查看全部分组'
+                              : '包含以后新增的分组'
+                          }
+                        >
+                          全部
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="user-scope-summary"
+                          title={names.join('、')}
+                          onClick={() => setScopeFor(user)}
+                        >
+                          <span className="user-scope-names">
+                            {names.slice(0, 2).join('、')}
+                          </span>
+                          {names.length > 2 ? (
+                            <span className="user-scope-count">
+                              +{names.length - 2}
+                            </span>
+                          ) : null}
+                          <span className="sr-only">
+                            共 {names.length} 个分组，查看全部
+                          </span>
+                        </button>
+                      )}
+                      {user.channel_filter_enabled && (
+                        <Badge tone="info">
+                          {user.allowed_channel_ids.length} 个频道
+                        </Badge>
+                      )}
+                    </div>
+                  </td>
+                  <td>{user.web_ui_access || user.role === 'admin' ? '允许' : '禁止'}</td>
+                  <td className="muted">{formatDate(user.created_at_ms)}</td>
+                  <td className="right">
+                    <button
+                      className="chip"
+                      title="管理这个用户的设备凭证"
+                      onClick={() => void openTokens(user)}
+                    >
+                      设备
+                    </button>
+                    <button
+                      className="chip"
+                      title="修改用户名、角色与可见范围"
+                      onClick={() => setEditing({ form: formOf(user), id: user.id })}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      className="chip"
+                      title="设置新密码，旧会话会失效"
+                      onClick={() => {
+                        setPasswordFor(user);
+                        setNewPassword('');
+                      }}
+                    >
+                      重置密码
+                    </button>
+                    <button
+                      className="chip danger-text"
+                      title="删除用户，同时撤销其全部设备"
+                      onClick={() => setConfirmRemove(user)}
+                    >
+                      删除
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
             {users.length === 0 && (
               <tr>
                 <td colSpan={6} className="muted">
@@ -614,6 +645,45 @@ export function UsersPage() {
               }
             />
           </div>
+        </Modal>
+      )}
+
+      {scopeFor && (
+        <Modal
+          title={`分组范围 · ${scopeFor.username}`}
+          onClose={() => setScopeFor(null)}
+          footer={
+            <button className="ghost" onClick={() => setScopeFor(null)}>
+              关闭
+            </button>
+          }
+        >
+          {scopeFor.role === 'admin' ||
+          scopeFor.allowed_group_ids.length === 0 ? (
+            <p className="muted">
+              {scopeFor.role === 'admin'
+                ? '管理员可查看全部分组。'
+                : '全部分组，包含以后新增的分组。'}
+            </p>
+          ) : (
+            <>
+              <p className="muted">
+                共 {scopeFor.allowed_group_ids.length} 个分组。该用户只能观看这些分组。
+              </p>
+              <div className="scope-tags">
+                {scopeFor.allowed_group_ids.map((gid) => (
+                  <span key={gid} className="tag">
+                    {groupName(gid)}
+                  </span>
+                ))}
+              </div>
+            </>
+          )}
+          {scopeFor.channel_filter_enabled ? (
+            <p className="muted scope-note">
+              另有频道限制：只开放 {scopeFor.allowed_channel_ids.length} 个频道。
+            </p>
+          ) : null}
         </Modal>
       )}
 

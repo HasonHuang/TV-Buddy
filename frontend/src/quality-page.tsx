@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   cancelQuality,
+  copyText,
   deleteQualitySource,
   disableQualitySource,
   enableQualitySource,
@@ -1891,6 +1892,8 @@ function ResultsTab({
   const [loading, setLoading] = useState(true);
   const [groups, setGroups] = useState<{ id: string; name: string }[]>([]);
   const [sources, setSources] = useState<{ id: string; name: string }[]>([]);
+  /** 频道原 URL；键为 `gid/cid`。结果接口不返回地址，只能从配置读取。 */
+  const [channelUrls, setChannelUrls] = useState<Record<string, string>>({});
   const [detail, setDetail] = useState<QualityResult | null>(null);
   const [rerun, setRerun] = useState<QualityResult | null>(null);
   /** 免检频道键 `gid/cid`。免检频道不能手动重新校验。 */
@@ -1987,6 +1990,19 @@ function ResultsTab({
               name: String(source.name || source.id || ''),
             })),
         );
+        const urls: Record<string, string> = {};
+        for (const group of rawGroups) {
+          const gid = String(group.id ?? '');
+          const channels = Array.isArray(group.channels)
+            ? (group.channels as Cfg[])
+            : [];
+          for (const channel of channels) {
+            const cid = String(channel.id ?? '');
+            const url = String(channel.url ?? '');
+            if (gid && cid && url) urls[`${gid}/${cid}`] = url;
+          }
+        }
+        setChannelUrls(urls);
       })
       .catch(() => {
         // 过滤选项取不到不影响结果列表。
@@ -2024,6 +2040,17 @@ function ResultsTab({
 
   const sourceName = (id: string) =>
     sources.find((source) => source.id === id)?.name ?? (id || '手工');
+
+  /** 结果对应的原 URL。频道已不在配置中时为空。 */
+  const channelUrl = (item: QualityResult) =>
+    channelUrls[`${item.gid}/${item.cid}`] ?? '';
+
+  const copyChannelUrl = async (item: QualityResult) => {
+    const url = channelUrl(item);
+    if (!url) return;
+    if (await copyText(url)) ok('原 URL 已复制');
+    else err('复制失败，请手动选取');
+  };
 
   const filtered =
     filters.source_id !== '' ||
@@ -2216,10 +2243,22 @@ function ResultsTab({
                   {items.map((item) => (
                     <tr key={item.key}>
                       <td>
-                        <span className="quality-channel-name">
-                          {item.name || item.cid}
+                        <span className="quality-channel-cell">
+                          <span className="quality-channel-name">
+                            {item.name || item.cid}
+                          </span>
+                          <span className="cid">[{item.cid}]</span>
+                          <button
+                            type="button"
+                            className="icon-btn quality-copy-url"
+                            aria-label={`复制「${item.name || item.cid}」的原 URL`}
+                            title={channelUrl(item) ? '复制原 URL' : '原 URL 不可用'}
+                            disabled={!channelUrl(item)}
+                            onClick={() => void copyChannelUrl(item)}
+                          >
+                            <Icon name="copy" size={12} />
+                          </button>
                         </span>
-                        <span className="cid">[{item.cid}]</span>
                       </td>
                       <td>
                         <Badge tone={resultActionTone(item)}>
@@ -2345,6 +2384,27 @@ function ResultsTab({
             <dd>{detail.source_id ? sourceName(detail.source_id) : '手工'}</dd>
             <dt>目标分组</dt>
             <dd>{detail.target_group || '—'}</dd>
+            <dt>原 URL</dt>
+            <dd>
+              <span className="quality-detail-url">
+                {channelUrl(detail) ? (
+                  <>
+                    <span className="mono">{channelUrl(detail)}</span>
+                    <button
+                      type="button"
+                      className="icon-btn quality-copy-url"
+                      aria-label="复制原 URL"
+                      title="复制原 URL"
+                      onClick={() => void copyChannelUrl(detail)}
+                    >
+                      <Icon name="copy" size={12} />
+                    </button>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </span>
+            </dd>
             <dt>最近校验</dt>
             <dd>{timeText(detail.checked_at)}</dd>
             <dt>首次失败</dt>
