@@ -854,6 +854,7 @@ struct SourceChannelSnapshot {
     name: String,
     target_group: String,
     url_hash: String,
+    url: String,
 }
 
 /// 一个源的全部质量结果键。用于源转手工或删除时清理。
@@ -959,6 +960,7 @@ fn source_channel_snapshot(config: &Config, source_id: &str) -> Vec<SourceChanne
                     name: channel.name.clone(),
                     target_group: group.name.clone(),
                     url_hash: crate::quality::admission::url_hash_hex(&channel.url),
+                    url: channel.url.clone(),
                 });
             }
         }
@@ -1275,6 +1277,7 @@ pub async fn sync_locked(
                     name: item.name,
                     target_group: item.target_group,
                     url_hash: item.url_hash,
+                    url: item.url,
                     action: "source_removed".into(),
                     reason: "source_removed".into(),
                     ok: false,

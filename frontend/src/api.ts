@@ -163,8 +163,10 @@ export type QualityResult = {
   cid: string;
   name: string;
   target_group: string;
-  /** 地址哈希，不包含完整地址或查询令牌。 */
+  /** 地址哈希。 */
   url_hash: string;
+  /** 频道地址。结果页用于展示和复制。 */
+  url?: string;
   action: QualityAction | string;
   reason: QualityReason;
   ok: boolean;

@@ -805,6 +805,7 @@ fn result_for(
         rule_hash: crate::quality::admission::rule_hash(&candidate.rules, probe),
         run_id: String::new(),
         updated_at_ms: 0,
+        url: candidate.url.clone(),
     }
 }
 

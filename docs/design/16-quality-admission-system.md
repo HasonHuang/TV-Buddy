@@ -140,7 +140,8 @@ CREATE TABLE IF NOT EXISTS quality_results (
     first_fail_at INTEGER,
     rule_hash TEXT NOT NULL DEFAULT '',
     run_id TEXT NOT NULL DEFAULT '',
-    updated_at_ms BIGINT NOT NULL
+    updated_at_ms BIGINT NOT NULL,
+    url TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS quality_results_checked_idx
     ON quality_results (checked_at);
@@ -155,6 +156,7 @@ CREATE INDEX IF NOT EXISTS quality_results_action_idx
 - 同步源：`sync:<source_id>:<source_key>`。一个频道只保留一行，URL 变化时更新同一行。
 - 手工频道：`channel:<gid>/<cid>`。删除频道时删除对应结果行。
 - `url_hash` 作为普通列，用于判断结果是否对应当前地址。
+- `url` 保存频道地址。结果页用于展示与复制。结果接口需要面板会话。
 
 `action` 取值：
 
@@ -615,7 +617,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 - 运行状态增加 `truncated`、`remaining`、`truncate_reason`。
 - 结果行增加 `run_id`；结果列表返回 `last_run_id`，供分组页标记「上次结果」。
 - 日志字段：`run_id`、`source`、`gid`、`cid`、`reason`、`action`、`tested`、`removed`、`paused`。
-- 不记录完整地址与查询令牌。
+- 结果表保存频道地址，供管理员在结果页复制。日志不记录地址与查询令牌。
 - 结果页与来源页读取持久记录，不依赖日志。
 
 ## 12 测试策略

@@ -2424,7 +2424,7 @@ button.chip.danger-text:hover:not(:disabled) {
   font-weight: 600;
 }
 
-/* 详情里的原 URL：长地址换行，拷贝按钮不缩。 */
+/* 详情里的地址：长地址换行，拷贝按钮不缩。 */
 .quality-detail-url {
   display: flex;
   align-items: flex-start;
@@ -4772,28 +4772,6 @@ button.ov-range-btn.active {
 
 .dot.err {
   background: var(--danger);
-}
-
-/* 频道行：一条生效的检测状态。 */
-.probe-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 64px;
-  margin-top: 2px;
-  color: var(--text3);
-  font-size: 12px;
-  line-height: 20px;
-  flex: none;
-}
-
-.probe-status .dot {
-  margin-top: 0;
-}
-
-.probe-status.ok,
-.probe-status.err {
-  color: var(--text2);
 }
 
 .ch-main {
@@ -7186,55 +7164,62 @@ textarea.multiline {
   color: var(--text);
 }
 
-/* 频道 URL 检查：查看/拷贝图标与文字动作分组，有后续动作时才显示分隔线。 */
-.channel-url-actions {
-  display: inline-flex;
-  align-items: center;
-  align-self: center;
-  gap: 2px;
+/* 频道名右侧的地址查看按钮。 */
+.channel-name .channel-url-btn {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--text2);
 }
 
-.channel-url-actions:not(:last-child) {
-  padding-right: 6px;
-  margin-right: 2px;
-  border-right: 1px solid var(--line);
-}
-
-.channel-url-actions .icon-btn {
-  width: 28px;
-  height: 28px;
-}
-
-/* 查看 URL 气泡：fixed 定位，避开表格滚动容器的裁切。 */
+/* 查看地址气泡：fixed 定位，避开表格裁切；宽度贴合内容。 */
 .url-popover {
   position: fixed;
   z-index: 60;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 420px;
-  max-width: calc(100vw - 24px);
+  gap: 10px;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--panel);
-  box-shadow: var(--shadow-lg);
+  box-shadow: 0 14px 36px rgba(16, 24, 40, 0.18), 0 4px 10px rgba(16, 24, 40, 0.12);
 }
 
+/* 深色：卡片偏暗，气泡用亮一档的表面 + 更深的投影与背景分开。 */
+:root[data-theme='dark'] .url-popover {
+  background: var(--panel-3);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.6), 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+/* 地址文本：等宽、可换行、点一下全选；无边框，避免"框套框"。 */
 .url-popover-value {
-  max-height: 180px;
+  display: block;
+  min-width: 0;
+  max-height: 160px;
   overflow-y: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
-  word-break: break-all;
-  user-select: text;
+  user-select: all;
+  cursor: text;
+  line-height: 1.5;
   color: var(--text);
 }
 
 .url-popover-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
+}
+
+.url-popover-copy {
+  min-width: 84px;
 }
 
 .channel-renamed {

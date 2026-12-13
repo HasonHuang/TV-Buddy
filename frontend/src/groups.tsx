@@ -311,13 +311,12 @@ function exemptLayerLabel(layer: string): string {
 }
 
 type ProbeStatus = {
-  text: string;
   tone: 'ok' | 'err' | 'muted';
   dot: '' | 'ok' | 'err';
   tip: string;
 };
 
-/** 频道行只显示一条生效的检测状态：免检、质量或健康。 */
+/** 频道行只显示一个圆点，颜色表示一条生效的检测状态。 */
 function channelProbeStatus(
   exemptLayer: string | undefined,
   qualityEnabled: boolean | null,
@@ -328,7 +327,6 @@ function channelProbeStatus(
 ): ProbeStatus {
   if (exemptLayer) {
     return {
-      text: '免检',
       tone: 'muted',
       dot: '',
       tip: `免检频道不探测、不移出、不下线（来源：${exemptLayerLabel(exemptLayer)}）。`,
@@ -338,12 +336,11 @@ function channelProbeStatus(
     const hidden = item.hidden === true || item.action === 'hidden';
     const text = hidden ? '已隐藏' : item.ok ? '正常' : '异常';
     const tone = hidden || !item.ok ? 'err' : 'ok';
-    return { text, tone, dot: tone, tip: `质量检测：${text}。` };
+    return { tone, dot: tone, tip: `质量检测：${text}。` };
   };
   const fromHealth = (item: HealthEntry): ProbeStatus => {
     if (offline) {
       return {
-        text: '已下线',
         tone: 'err',
         dot: 'err',
         tip: '健康探测失败，已从订阅清单移除。',
@@ -351,27 +348,27 @@ function channelProbeStatus(
     }
     if (item.ok) {
       const latency = item.latency_ms ? ` · ${item.latency_ms}ms` : '';
-      return { text: '正常', tone: 'ok', dot: 'ok', tip: `健康探测成功${latency}。` };
+      return { tone: 'ok', dot: 'ok', tip: `健康探测成功${latency}。` };
     }
     const error = item.error ? `：${item.error}` : '';
-    return { text: '异常', tone: 'err', dot: 'err', tip: `健康探测失败${error}。` };
+    return { tone: 'err', dot: 'err', tip: `健康探测失败${error}。` };
   };
   if (qualityEnabled === true) {
     return result
       ? fromQuality(result)
-      : { text: '未检测', tone: 'muted', dot: '', tip: '质量检测已开启；还没有本频道结果。' };
+      : { tone: 'muted', dot: '', tip: '质量检测已开启；还没有本频道结果。' };
   }
   if (qualityEnabled === false) {
     if (!healthEnabled) {
-      return { text: '未检测', tone: 'muted', dot: '', tip: '健康探测已关闭。' };
+      return { tone: 'muted', dot: '', tip: '健康探测已关闭。' };
     }
     return health
       ? fromHealth(health)
-      : { text: '未检测', tone: 'muted', dot: '', tip: '健康探测还没有结果。' };
+      : { tone: 'muted', dot: '', tip: '健康探测还没有结果。' };
   }
   if (result) return fromQuality(result);
   if (healthEnabled && health) return fromHealth(health);
-  return { text: '未检测', tone: 'muted', dot: '', tip: '还没有检测结果。' };
+  return { tone: 'muted', dot: '', tip: '还没有检测结果。' };
 }
 
 /** 阈值来源层。 */
@@ -2111,10 +2108,12 @@ export function GroupsPage() {
                       onChange={() => toggleChannelSelected(group.id, channel.id)}
                     />
                   )}
-                  <span className={`probe-status ${probe.tone}`} title={probe.tip}>
-                    <span className={`dot ${probe.dot}`} aria-hidden="true" />
-                    {probe.text}
-                  </span>
+                  <span
+                    className={`dot ${probe.dot}`}
+                    role="img"
+                    aria-label={probe.tip}
+                    title={probe.tip}
+                  />
                   <div className="ch-main">
                     <div className="ch-name">
                       <span>{channel.name || channel.id}</span>

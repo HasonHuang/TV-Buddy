@@ -342,7 +342,7 @@ pub async fn disable_source(
         .statuses()
         .get(&id)
         .is_some_and(|status| status.syncing);
-    let removed: Vec<(String, String, String, String, String, String)> = snapshot
+    let removed: Vec<(String, String, String, String, String, String, String)> = snapshot
         .groups
         .iter()
         .flat_map(|group| {
@@ -358,6 +358,7 @@ pub async fn disable_source(
                         channel.name.clone(),
                         channel.source_key.clone(),
                         crate::quality::admission::url_hash_hex(&channel.url),
+                        channel.url.clone(),
                     )
                 })
         })
@@ -367,7 +368,7 @@ pub async fn disable_source(
     } else {
         removed
             .iter()
-            .map(|(gid, group_name, cid, name, source_key, url_hash)| {
+            .map(|(gid, group_name, cid, name, source_key, url_hash, url)| {
                 crate::quality::store::QualityResult {
                     key: format!("sync:{id}:{source_key}"),
                     scope: "sync".into(),
@@ -378,6 +379,7 @@ pub async fn disable_source(
                     name: name.clone(),
                     target_group: group_name.clone(),
                     url_hash: url_hash.clone(),
+                    url: url.clone(),
                     action: "removed".into(),
                     reason: "source_disabled".into(),
                     ok: false,
@@ -403,7 +405,7 @@ pub async fn disable_source(
         })
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     if !keep_channels {
-        for (gid, _, cid, _, _, _) in removed {
+        for (gid, _, cid, _, _, _, _) in removed {
             state.quality.forget(&gid, &cid);
         }
     }
@@ -491,7 +493,7 @@ pub async fn delete_source(
     state
         .mutate_admission_full(&[], |config| {
             let now = crate::schedule::now_epoch();
-            let channels: Vec<(String, String, String, String, String, String)> = config
+            let channels: Vec<(String, String, String, String, String, String, String)> = config
                 .groups
                 .iter()
                 .flat_map(|group| {
@@ -507,6 +509,7 @@ pub async fn delete_source(
                                 channel.name.clone(),
                                 channel.source_key.clone(),
                                 crate::quality::admission::url_hash_hex(&channel.url),
+                                channel.url.clone(),
                             )
                         })
                 })
@@ -521,7 +524,7 @@ pub async fn delete_source(
             }
             let mut results = Vec::new();
             let mut delete_keys = Vec::new();
-            for (gid, group_name, cid, name, source_key, url_hash) in channels {
+            for (gid, group_name, cid, name, source_key, url_hash, url) in channels {
                 let sync_key = format!("sync:{id}:{source_key}");
                 if to_manual {
                     delete_keys.push(sync_key);
@@ -533,6 +536,7 @@ pub async fn delete_source(
                         name,
                         target_group: group_name,
                         url_hash,
+                        url,
                         action: "kept".into(),
                         reason: "source_removed".into(),
                         ok: true,
@@ -550,6 +554,7 @@ pub async fn delete_source(
                         name,
                         target_group: group_name,
                         url_hash,
+                        url,
                         action: "source_removed".into(),
                         reason: "source_removed".into(),
                         ok: false,

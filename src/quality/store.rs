@@ -5,7 +5,7 @@ use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row, T
 
 use crate::db::SharedConn;
 
-const COLUMNS: &str = "key, scope, source_id, source_key, gid, cid, name, target_group, url_hash, action, reason, ok, delay_ms, speed_kib, width, height, http_status, checked_at, next_check_at, first_fail_at, rule_hash, run_id, updated_at_ms";
+const COLUMNS: &str = "key, scope, source_id, source_key, gid, cid, name, target_group, url_hash, action, reason, ok, delay_ms, speed_kib, width, height, http_status, checked_at, next_check_at, first_fail_at, rule_hash, run_id, updated_at_ms, url";
 
 /// 一条质量结果。前后端共享的稳定字段。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -33,6 +33,8 @@ pub struct QualityResult {
     pub rule_hash: String,
     pub run_id: String,
     pub updated_at_ms: i64,
+    /// 频道地址。用于结果页复制；被移除或拒绝的频道也能取回。
+    pub url: String,
 }
 
 /// 结果查询条件。
@@ -263,7 +265,7 @@ fn filter_sql(filter: &QualityFilter) -> (String, Vec<Value>) {
 fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> {
     conn.execute(
         &format!(
-            "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+            "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
              ON CONFLICT(key) DO UPDATE SET
                scope=excluded.scope, source_id=excluded.source_id, source_key=excluded.source_key,
                gid=excluded.gid, cid=excluded.cid, name=excluded.name, target_group=excluded.target_group,
@@ -271,7 +273,8 @@ fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> 
                delay_ms=excluded.delay_ms, speed_kib=excluded.speed_kib, width=excluded.width,
                height=excluded.height, http_status=excluded.http_status, checked_at=excluded.checked_at,
                next_check_at=excluded.next_check_at, first_fail_at=excluded.first_fail_at,
-               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms
+               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms,
+               url=excluded.url
              WHERE excluded.checked_at >= quality_results.checked_at"
         ),
         params![
@@ -298,6 +301,7 @@ fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> 
             item.rule_hash,
             item.run_id,
             crate::users::model::now_ms(),
+            item.url.clone(),
         ],
     )?;
     Ok(())
@@ -306,7 +310,7 @@ fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> 
 fn upsert_tx(tx: &Transaction<'_>, item: &QualityResult) -> Result<()> {
     tx.execute(
         &format!(
-            "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+            "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
              ON CONFLICT(key) DO UPDATE SET
                scope=excluded.scope, source_id=excluded.source_id, source_key=excluded.source_key,
                gid=excluded.gid, cid=excluded.cid, name=excluded.name, target_group=excluded.target_group,
@@ -314,7 +318,8 @@ fn upsert_tx(tx: &Transaction<'_>, item: &QualityResult) -> Result<()> {
                delay_ms=excluded.delay_ms, speed_kib=excluded.speed_kib, width=excluded.width,
                height=excluded.height, http_status=excluded.http_status, checked_at=excluded.checked_at,
                next_check_at=excluded.next_check_at, first_fail_at=excluded.first_fail_at,
-               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms
+               rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms,
+               url=excluded.url
              WHERE excluded.checked_at >= quality_results.checked_at"
         ),
         params![
@@ -341,6 +346,7 @@ fn upsert_tx(tx: &Transaction<'_>, item: &QualityResult) -> Result<()> {
             item.rule_hash,
             item.run_id,
             crate::users::model::now_ms(),
+            item.url.clone(),
         ],
     )?;
     Ok(())
@@ -389,6 +395,7 @@ fn row_to_result(row: &Row<'_>) -> rusqlite::Result<QualityResult> {
         rule_hash: row.get(20)?,
         run_id: row.get(21)?,
         updated_at_ms: row.get(22)?,
+        url: row.get(23)?,
     })
 }
 
@@ -413,11 +420,23 @@ mod tests {
             name: "CCTV-5".into(),
             target_group: "体育".into(),
             url_hash: "abc".into(),
+            url: "http://up/a.m3u8".into(),
             action: action.into(),
             reason: "pass".into(),
             checked_at,
             ..QualityResult::default()
         }
+    }
+
+    #[test]
+    fn url_roundtrips() {
+        let (store, dir) = store();
+        store
+            .upsert(&result("sync:s1:name:CCTV-5", "admitted", 1))
+            .unwrap();
+        let item = store.get("sync:s1:name:CCTV-5").unwrap().expect("结果");
+        assert_eq!(item.url, "http://up/a.m3u8");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

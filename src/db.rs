@@ -160,7 +160,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
              first_fail_at INTEGER,
              rule_hash TEXT NOT NULL DEFAULT '',
              run_id TEXT NOT NULL DEFAULT '',
-             updated_at_ms BIGINT NOT NULL
+             updated_at_ms BIGINT NOT NULL,
+             url TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS quality_results_checked_idx
              ON quality_results (checked_at);
@@ -175,6 +176,24 @@ fn init_schema(conn: &Connection) -> Result<()> {
          );",
     )
     .context("建表失败")?;
+    // 旧库补列。已有该列时跳过。
+    ensure_column(conn, "quality_results", "url", "TEXT NOT NULL DEFAULT ''")?;
+    Ok(())
+}
+
+/// 给旧表补一列。列已存在时不报错。
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column);
+    drop(statement);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+            .with_context(|| format!("补列失败: {table}.{column}"))?;
+    }
     Ok(())
 }
 

@@ -10060,6 +10060,7 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
             name: "通过频道".into(),
             target_group: "代理组".into(),
             url_hash: tv_buddy::quality::admission::url_hash_hex("http://up/a.m3u8"),
+            url: "http://up/a.m3u8".into(),
             action: "admitted".into(),
             reason: "pass".into(),
             ok: true,
@@ -10126,11 +10127,12 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
     assert_eq!(item["resolution"], "1920x1080");
     assert_eq!(item["http_status"], 200);
     assert_eq!(item["source_id"], "q-src");
-    assert!(item.get("url").is_none(), "结果不能带完整地址");
+    // 结果保存地址。结果页需要复制地址。
+    assert_eq!(item["url"], "http://up/a.m3u8");
     assert_eq!(
         item["url_hash"].as_str().map(str::len),
         Some(64),
-        "只暴露地址哈希"
+        "地址哈希保持 64 位"
     );
 
     let sources: serde_json::Value = fixture

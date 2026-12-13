@@ -42,8 +42,8 @@ const STATE_OPTIONS: { value: StateFilter; label: string; desc?: string }[] = [
   { value: 'group_filtered', label: '组内未保留' },
 ];
 
-/** 频道上游 URL 的查看气泡与一键拷贝。气泡挂到 body，fixed 定位，避开表格裁切。 */
-function UrlActions({
+/** 频道地址的查看气泡与复制。气泡挂到 body，fixed 定位，避开表格裁切。 */
+function UrlView({
   url,
   label,
   onCopied,
@@ -55,18 +55,36 @@ function UrlActions({
   onCopyError: (message: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
+  const [pos, setPos] = useState<{
+    left?: number;
+    right?: number;
+    top?: number;
+    bottom?: number;
+  } | null>(null);
+  const [copied, setCopied] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const copyRef = useRef<HTMLButtonElement>(null);
 
   const copy = async () => {
     if (!url) {
-      onCopyError('该频道没有上游 URL');
+      onCopyError('该频道没有地址');
       return;
     }
-    if (await copyText(url)) onCopied('原 URL 已复制');
-    else onCopyError('复制失败，请手动选取');
+    if (await copyText(url)) {
+      setCopied(true);
+      onCopied('地址已复制');
+    } else {
+      onCopyError('复制失败，请手动选取');
+    }
   };
+
+  // 「已复制」短暂反馈，避免只能靠远处 toast 确认。
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   const toggle = () => {
     if (open) {
@@ -75,19 +93,25 @@ function UrlActions({
     }
     const rect = btnRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const width = Math.min(420, window.innerWidth - 24);
-    const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-    // 下方空间不足时翻到按钮上方，避免气泡被视口截断。
-    setPos(
-      window.innerHeight - rect.bottom < 260
-        ? { left, bottom: window.innerHeight - rect.top + 6 }
-        : { left, top: rect.bottom + 6 },
-    );
+    const vertical =
+      window.innerHeight - rect.bottom < 240
+        ? { bottom: window.innerHeight - rect.top + 6 }
+        : { top: rect.bottom + 6 };
+    const maxW = Math.min(440, window.innerWidth - 24);
+    // 右侧空间不足时右边缘对齐按钮，气泡向左展开。
+    const horizontal =
+      rect.left + maxW > window.innerWidth - 12
+        ? { right: Math.max(12, window.innerWidth - rect.right) }
+        : { left: Math.max(12, rect.left) };
+    setPos({ ...vertical, ...horizontal });
+    setCopied(false);
     setOpen(true);
   };
 
   useEffect(() => {
     if (!open) return;
+    // 打开即聚焦复制按钮，键盘用户可直接回车复制。无地址时没有可执行动作。
+    if (url) copyRef.current?.focus();
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node;
       if (popRef.current?.contains(target) || btnRef.current?.contains(target)) return;
@@ -106,31 +130,21 @@ function UrlActions({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [open]);
+  }, [open, url]);
 
   return (
-    <div className="channel-url-actions">
+    <>
       <button
         ref={btnRef}
         type="button"
-        className="icon-btn"
-        aria-label={`查看频道 URL：${label}`}
-        title="查看频道 URL"
+        className="chip icon-only channel-url-btn"
+        aria-label={`查看频道地址：${label}`}
+        title="查看频道地址"
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={toggle}
       >
-        <Icon name="link" size={15} />
-      </button>
-      <button
-        type="button"
-        className="icon-btn"
-        aria-label={`拷贝频道 URL：${label}`}
-        title="拷贝频道 URL"
-        disabled={!url}
-        onClick={copy}
-      >
-        <Icon name="copy" size={15} />
+        <Icon name="link" size={14} />
       </button>
       {open && pos
         ? createPortal(
@@ -138,23 +152,34 @@ function UrlActions({
               ref={popRef}
               className="url-popover"
               role="dialog"
-              aria-label="频道上游 URL"
-              style={{ top: pos.top, bottom: pos.bottom, left: pos.left }}
+              aria-label="频道地址"
+              style={{
+                left: pos.left,
+                right: pos.right,
+                top: pos.top,
+                bottom: pos.bottom,
+              }}
             >
-              <code className="mono url-popover-value">{url || '（无 URL）'}</code>
+              <code className="mono url-popover-value">{url || '（无地址）'}</code>
               <div className="url-popover-actions">
-                <button type="button" className="chip" disabled={!url} onClick={copy}>
-                  拷贝
-                </button>
-                <button type="button" className="chip" onClick={() => setOpen(false)}>
-                  关闭
+                <button
+                  ref={copyRef}
+                  type="button"
+                  className="chip primary url-popover-copy"
+                  disabled={!url}
+                  onClick={copy}
+                >
+                  {copied ? '已复制' : '复制地址'}
                 </button>
               </div>
+              <span className="sr-only" aria-live="polite">
+                {copied ? '地址已复制' : ''}
+              </span>
             </div>,
             document.body,
           )
         : null}
-    </div>
+    </>
   );
 }
 
@@ -268,10 +293,6 @@ export function ChannelTable({
       selectAllRef.current.indeterminate = someSelected && !allSelected;
     }
   }, [someSelected, allSelected]);
-
-  useEffect(() => {
-    searchRef.current?.focus();
-  }, []);
 
   const toggleSelected = (key: string) => {
     setSelected((current) => {
@@ -523,6 +544,7 @@ export function ChannelTable({
       ) : null}
 
       <div className="filter-bar channel-filter">
+        {/* 不自动聚焦。预检重算会重挂载表格，抢走其他输入框的焦点。 */}
         <input
           ref={searchRef}
           type="search"
@@ -597,14 +619,6 @@ export function ChannelTable({
                 const editing = editingKey === row.key;
                 const finalGroup = displayGroups.get(row.original_group);
                 const quality = qualityOf(row);
-                const urlActions = (
-                  <UrlActions
-                    url={row.url}
-                    label={row.raw_name || row.tvg_id || row.key}
-                    onCopied={announce}
-                    onCopyError={onError}
-                  />
-                );
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -619,6 +633,12 @@ export function ChannelTable({
                     <td>
                       <div className="channel-name">
                         <span dir="auto">{row.raw_name || '（未命名）'}</span>
+                        <UrlView
+                          url={row.url}
+                          label={row.raw_name || row.tvg_id || row.key}
+                          onCopied={announce}
+                          onCopyError={onError}
+                        />
                         {row.fixed ? (
                           <span
                             className="badge muted"
@@ -699,10 +719,9 @@ export function ChannelTable({
                     <td>
                       {row.base_state === 'group_dropped' ||
                       row.base_state === 'global_excluded' ? (
-                        <div className="channel-row-actions">{urlActions}</div>
+                        <span className="muted">—</span>
                       ) : (
                         <div className="channel-row-actions">
-                          {urlActions}
                           {canKeep(view) ? (
                             <button
                               className="chip"

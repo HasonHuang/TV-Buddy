@@ -1892,7 +1892,7 @@ function ResultsTab({
   const [loading, setLoading] = useState(true);
   const [groups, setGroups] = useState<{ id: string; name: string }[]>([]);
   const [sources, setSources] = useState<{ id: string; name: string }[]>([]);
-  /** 频道原 URL；键为 `gid/cid`。结果接口不返回地址，只能从配置读取。 */
+  /** 频道地址；键为 `gid/cid`。旧结果没有地址时用它回退。 */
   const [channelUrls, setChannelUrls] = useState<Record<string, string>>({});
   const [detail, setDetail] = useState<QualityResult | null>(null);
   const [rerun, setRerun] = useState<QualityResult | null>(null);
@@ -2041,14 +2041,17 @@ function ResultsTab({
   const sourceName = (id: string) =>
     sources.find((source) => source.id === id)?.name ?? (id || '手工');
 
-  /** 结果对应的原 URL。频道已不在配置中时为空。 */
+  /** 结果地址。新结果自带地址；旧结果按 gid/cid 从配置回退。 */
   const channelUrl = (item: QualityResult) =>
-    channelUrls[`${item.gid}/${item.cid}`] ?? '';
+    item.url || channelUrls[`${item.gid}/${item.cid}`] || '';
 
   const copyChannelUrl = async (item: QualityResult) => {
     const url = channelUrl(item);
-    if (!url) return;
-    if (await copyText(url)) ok('原 URL 已复制');
+    if (!url) {
+      err('没有记录地址');
+      return;
+    }
+    if (await copyText(url)) ok('地址已复制');
     else err('复制失败，请手动选取');
   };
 
@@ -2251,9 +2254,8 @@ function ResultsTab({
                           <button
                             type="button"
                             className="icon-btn quality-copy-url"
-                            aria-label={`复制「${item.name || item.cid}」的原 URL`}
-                            title={channelUrl(item) ? '复制原 URL' : '原 URL 不可用'}
-                            disabled={!channelUrl(item)}
+                            aria-label={`复制「${item.name || item.cid}」的地址`}
+                            title="复制地址"
                             onClick={() => void copyChannelUrl(item)}
                           >
                             <Icon name="copy" size={12} />
@@ -2384,7 +2386,7 @@ function ResultsTab({
             <dd>{detail.source_id ? sourceName(detail.source_id) : '手工'}</dd>
             <dt>目标分组</dt>
             <dd>{detail.target_group || '—'}</dd>
-            <dt>原 URL</dt>
+            <dt>地址</dt>
             <dd>
               <span className="quality-detail-url">
                 {channelUrl(detail) ? (
@@ -2393,8 +2395,8 @@ function ResultsTab({
                     <button
                       type="button"
                       className="icon-btn quality-copy-url"
-                      aria-label="复制原 URL"
-                      title="复制原 URL"
+                      aria-label="复制地址"
+                      title="复制地址"
                       onClick={() => void copyChannelUrl(detail)}
                     >
                       <Icon name="copy" size={12} />
