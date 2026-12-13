@@ -677,6 +677,8 @@ export function GroupsPage() {
     gid: string;
     cid: string;
     label: string;
+    /** 打开确认框时读取的全局质量开关；`null` = 读取失败。 */
+    measureOnly: boolean | null;
   } | null>(null);
   /** 免检频道：`gid/cid` → 免检来源层。读取失败时保留上次成功数据。 */
   const [exemptions, setExemptions] = useState<Record<string, string>>({});
@@ -689,6 +691,8 @@ export function GroupsPage() {
     data: QualityEffective | null;
   } | null>(null);
   const effectiveSeq = useRef(0);
+  /** 质量开关请求序号。丢弃过期响应。 */
+  const statusSeq = useRef(0);
   const [tracks, setTracks] = useState<{ gid: string; cid: string; body: string } | null>(null);
   /** 多选：批量删除与批量导出。 */
   const [multi, setMulti] = useState(false);
@@ -842,12 +846,13 @@ export function GroupsPage() {
   useEffect(() => {
     let active = true;
     const loadStatus = () => {
+      const seq = ++statusSeq.current;
       fetchQualityStatus()
         .then((status) => {
-          if (active) setQualityEnabled(status.enabled);
+          if (active && statusSeq.current === seq) setQualityEnabled(status.enabled);
         })
         .catch(() => {
-          if (active) setQualityEnabled(null);
+          if (active && statusSeq.current === seq) setQualityEnabled(null);
         });
     };
     loadStatus();
@@ -959,6 +964,21 @@ export function GroupsPage() {
         if (effectiveSeq.current !== seq) return;
         setEffective({ key, loading: false, error: true, data: null });
       });
+  };
+
+  /** 打开确认框前刷新全局质量开关，避免用旧值描述操作后果。 */
+  const openQualityConfirm = async (gid: string, cid: string, label: string) => {
+    const seq = ++statusSeq.current;
+    let measureOnly: boolean | null = null;
+    try {
+      const status = await fetchQualityStatus();
+      measureOnly = !status.enabled;
+      if (statusSeq.current === seq) setQualityEnabled(status.enabled);
+    } catch {
+      if (statusSeq.current === seq) setQualityEnabled(null);
+    }
+    // 读取失败时保持 neutral（null），不承诺「只测量」。
+    setQualityConfirm({ gid, cid, label, measureOnly });
   };
 
   const checkQuality = async (gid: string, cid: string) => {
@@ -2196,11 +2216,11 @@ export function GroupsPage() {
                           title="立即校验这个频道。使用已保存的质量规则。"
                           disabled={checkingQuality === menuKey}
                           onClick={() => {
-                            setQualityConfirm({
-                              gid: group.id,
-                              cid: channel.id,
-                              label: channel.name || channel.id,
-                            });
+                            void openQualityConfirm(
+                              group.id,
+                              channel.id,
+                              channel.name || channel.id,
+                            );
                           }}
                         >
                           {checkingQuality === menuKey ? '已排入…' : '校验'}
@@ -3005,9 +3025,11 @@ export function GroupsPage() {
         <Confirm
           title="重新校验这个频道？"
           text={
-            qualityEnabled === false
+            qualityConfirm.measureOnly === true
               ? `将测量「${qualityConfirm.label}」。质量检测已关闭，只测量，不移出。`
-              : `将校验「${qualityConfirm.label}」。失败会立即从分组移出。`
+              : qualityConfirm.measureOnly === false
+                ? `将校验「${qualityConfirm.label}」。失败会立即从分组移出。`
+                : `将校验「${qualityConfirm.label}」。失败后是否移出取决于全局质量开关。`
           }
           confirmText="开始校验"
           onCancel={() => setQualityConfirm(null)}

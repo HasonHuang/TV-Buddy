@@ -1,7 +1,7 @@
 /** 质量校验徽章。用于分组页频道行与分组标题。
  *
- * 数据来自 Task 6 的 `GET /api/panel/quality/results`。健康探测的状态点
- * 保持原样，这里只叠加质量结果，不替代它。
+ * 数据来自 `GET /api/panel/quality/results`。分组页按全局质量开关只显示
+ * 一条生效状态：质量开启时显示这些徽章，关闭时显示健康探测状态。
  */
 
 import type { QualityReason, QualityResult } from './api';
