@@ -1,8 +1,9 @@
 /** 频道表：搜索、筛选、分页、行内改名与批量动作。 */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
-import type { ChannelOverride, PreviewChannel } from '../api';
+import { copyText, type ChannelOverride, type PreviewChannel } from '../api';
 import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
 import {
@@ -40,6 +41,122 @@ const STATE_OPTIONS: { value: StateFilter; label: string; desc?: string }[] = [
   { value: 'filtered', label: '被过滤' },
   { value: 'group_filtered', label: '组内未保留' },
 ];
+
+/** 频道上游 URL 的查看气泡与一键拷贝。气泡挂到 body，fixed 定位，避开表格裁切。 */
+function UrlActions({
+  url,
+  label,
+  onCopied,
+  onCopyError,
+}: {
+  url: string;
+  label: string;
+  onCopied: (message: string) => void;
+  onCopyError: (message: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  const copy = async () => {
+    if (!url) {
+      onCopyError('该频道没有上游 URL');
+      return;
+    }
+    if (await copyText(url)) onCopied('原 URL 已复制');
+    else onCopyError('复制失败，请手动选取');
+  };
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(420, window.innerWidth - 24);
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+    // 下方空间不足时翻到按钮上方，避免气泡被视口截断。
+    setPos(
+      window.innerHeight - rect.bottom < 260
+        ? { left, bottom: window.innerHeight - rect.top + 6 }
+        : { left, top: rect.bottom + 6 },
+    );
+    setOpen(true);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (popRef.current?.contains(target) || btnRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    // 表格滚动时气泡会脱离所在行，直接关闭。
+    const onScroll = () => setOpen(false);
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [open]);
+
+  return (
+    <div className="channel-url-actions">
+      <button
+        ref={btnRef}
+        type="button"
+        className="icon-btn"
+        aria-label={`查看频道 URL：${label}`}
+        title="查看频道 URL"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <Icon name="link" size={15} />
+      </button>
+      <button
+        type="button"
+        className="icon-btn"
+        aria-label={`拷贝频道 URL：${label}`}
+        title="拷贝频道 URL"
+        disabled={!url}
+        onClick={copy}
+      >
+        <Icon name="copy" size={15} />
+      </button>
+      {open && pos
+        ? createPortal(
+            <div
+              ref={popRef}
+              className="url-popover"
+              role="dialog"
+              aria-label="频道上游 URL"
+              style={{ top: pos.top, bottom: pos.bottom, left: pos.left }}
+            >
+              <code className="mono url-popover-value">{url || '（无 URL）'}</code>
+              <div className="url-popover-actions">
+                <button type="button" className="chip" disabled={!url} onClick={copy}>
+                  拷贝
+                </button>
+                <button type="button" className="chip" onClick={() => setOpen(false)}>
+                  关闭
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+    </div>
+  );
+}
 
 export function ChannelTable({
   rows,
@@ -480,6 +597,14 @@ export function ChannelTable({
                 const editing = editingKey === row.key;
                 const finalGroup = displayGroups.get(row.original_group);
                 const quality = qualityOf(row);
+                const urlActions = (
+                  <UrlActions
+                    url={row.url}
+                    label={row.raw_name || row.tvg_id || row.key}
+                    onCopied={announce}
+                    onCopyError={onError}
+                  />
+                );
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -574,9 +699,10 @@ export function ChannelTable({
                     <td>
                       {row.base_state === 'group_dropped' ||
                       row.base_state === 'global_excluded' ? (
-                        <span className="muted">—</span>
+                        <div className="channel-row-actions">{urlActions}</div>
                       ) : (
                         <div className="channel-row-actions">
+                          {urlActions}
                           {canKeep(view) ? (
                             <button
                               className="chip"

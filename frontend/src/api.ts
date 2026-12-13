@@ -419,6 +419,8 @@ export type PreviewChannel = {
   group: string;
   original_group: string;
   tvg_id: string;
+  /** 上游频道地址。 */
+  url: string;
   url_hash: string;
   /** 地址键哈希。忽略 `$描述` 后缀。 */
   address_hash: string;

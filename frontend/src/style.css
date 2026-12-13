@@ -7171,6 +7171,7 @@ textarea.multiline {
 .channel-row-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
   min-width: 260px;
 }
@@ -7183,6 +7184,57 @@ textarea.multiline {
   border-color: var(--accent-line);
   background: var(--accent-weak);
   color: var(--text);
+}
+
+/* 频道 URL 检查：查看/拷贝图标与文字动作分组，有后续动作时才显示分隔线。 */
+.channel-url-actions {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 2px;
+}
+
+.channel-url-actions:not(:last-child) {
+  padding-right: 6px;
+  margin-right: 2px;
+  border-right: 1px solid var(--line);
+}
+
+.channel-url-actions .icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+/* 查看 URL 气泡：fixed 定位，避开表格滚动容器的裁切。 */
+.url-popover {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+}
+
+.url-popover-value {
+  max-height: 180px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: text;
+  color: var(--text);
+}
+
+.url-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .channel-renamed {

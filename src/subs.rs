@@ -284,6 +284,8 @@ pub struct PreviewRow {
     pub group: String,
     pub original_group: String,
     pub tvg_id: String,
+    /// 上游频道地址。面板用于查看与拷贝。
+    pub url: String,
     pub url_hash: String,
     /// 地址键哈希。忽略 `$描述` 后缀。
     pub address_hash: String,
@@ -675,6 +677,7 @@ pub fn preview_with_scope(
                 group,
                 original_group: row.original.clone(),
                 tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
+                url: row.entry.url.clone(),
                 url_hash: crate::naming::url_hash(&row.entry.url),
                 address_hash: crate::naming::address_hash(&row.entry.url),
                 base_state: row.base_state.as_str().to_string(),
@@ -1899,6 +1902,7 @@ mod tests {
             .find(|row| row.raw_name == "CCTV-1")
             .expect("行存在");
         assert_eq!(row.final_name, "央视一套");
+        assert_eq!(row.url, "http://up/CCTV-1");
         assert_eq!(row.rule, Some(0));
         assert!(!row.key.is_empty());
         assert_eq!(row.key, crate::naming::rule_key(&entries[0], "远端组"));
