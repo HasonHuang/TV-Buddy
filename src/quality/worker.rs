@@ -1291,15 +1291,16 @@ fn evaluate_stop_reason(
     if ctx.yield_requested.is_cancelled() || budget.yield_requested.is_cancelled() {
         return StopReason::Yielded;
     }
+    if processed >= total {
+        return StopReason::Done;
+    }
     if budget.time_exceeded() {
         return StopReason::TimedOut;
     }
     if budget.soft_exceeded() {
         return StopReason::SoftBudget;
     }
-    if budget.byte_budget_exceeded()
-        || (max_channels > 0 && processed >= max_channels && processed < total)
-    {
+    if budget.byte_budget_exceeded() || (max_channels > 0 && processed >= max_channels) {
         return StopReason::Truncated;
     }
     StopReason::Done
@@ -1428,6 +1429,7 @@ pub async fn probe_task(
         let results = futures_util::future::join_all(futures).await;
         let batch_now = crate::schedule::now_epoch();
         let mut ledger_rows = Vec::new();
+        let mut ledger_recovery = Vec::new();
         for (index, (item, result)) in batch.iter().zip(results).enumerate() {
             match result {
                 BatchItemResult::Reused(sample) => samples.push(*sample),
@@ -1445,6 +1447,7 @@ pub async fn probe_task(
                     };
                     let outcome_label = sample_outcome(outcome.measurement.probe_error, &verdict);
                     let measurement = (class == SampleClass::ManualChannel).then(|| stored.clone());
+                    let sample_index = samples.len();
                     samples.push(SampleSummary {
                         slot: ctx.slot.clone(),
                         source_id: item.candidate.source_id.clone(),
@@ -1466,6 +1469,9 @@ pub async fn probe_task(
                         invalid: false,
                         note: None,
                     });
+                    if class != SampleClass::ManualChannel {
+                        ledger_recovery.push((sample_index, stored.clone()));
+                    }
                     if class != SampleClass::ManualChannel
                         && !item.candidate.source_id.is_empty()
                         && !ctx.incarnation.is_empty()
@@ -1493,20 +1499,32 @@ pub async fn probe_task(
                 }
             }
         }
+        let next_processed = processed + batch_len;
+        let unprobed_pending_ids: Vec<i64> = items[next_processed..]
+            .iter()
+            .filter_map(|item| item.pending_id)
+            .collect();
         let renew_due = batch_now.saturating_add(LEASE_SECS);
-        let write_result = with_conn_tx(&state, |tx| {
-            for row in &ledger_rows {
-                TaskStore::ledger_put_tx(tx, row)?;
-            }
-            if !all_pending_ids.is_empty() {
-                TaskStore::renew_lease_tx(tx, &all_pending_ids, renew_due, batch_now)?;
-            }
+        let write_result = if ledger_rows.is_empty() && unprobed_pending_ids.is_empty() {
             Ok(())
-        });
+        } else {
+            with_conn_tx(&state, |tx| {
+                for row in &ledger_rows {
+                    TaskStore::ledger_put_tx(tx, row)?;
+                }
+                if !unprobed_pending_ids.is_empty() {
+                    TaskStore::renew_lease_tx(tx, &unprobed_pending_ids, renew_due, batch_now)?;
+                }
+                Ok(())
+            })
+        };
         if let Err(error) = write_result {
             tracing::warn!(task_id = %ctx.task_id, %error, "写入探测测量失败");
+            for (sample_index, stored) in ledger_recovery {
+                samples[sample_index].measurement = Some(stored);
+            }
         }
-        processed += batch_len;
+        processed = next_processed;
         batch_index += 1;
         let post = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
         if post != StopReason::Done {
@@ -2173,6 +2191,17 @@ mod tests {
         budget: Arc<TaskGroupBudget>,
         fake: Arc<FakeProber>,
     ) -> ProbeOutcome {
+        run_probe_with_now(fixture, items, task, budget, fake, fixture.now).await
+    }
+
+    async fn run_probe_with_now(
+        fixture: &ProbeFixture,
+        items: Vec<WorkItem>,
+        task: &Task,
+        budget: Arc<TaskGroupBudget>,
+        fake: Arc<FakeProber>,
+        now: i64,
+    ) -> ProbeOutcome {
         let prober: Arc<dyn Prober> = fake;
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -2183,7 +2212,7 @@ mod tests {
                 prober,
                 fixture.state.probe_runtime.clone(),
                 budget,
-                fixture.now,
+                now,
             ),
         )
         .await
@@ -2327,6 +2356,92 @@ mod tests {
             .expect("结果计数")
         };
         assert_eq!(result_count, 0, "探测阶段不得写结果");
+    }
+
+    type LeasePairSnapshot = Option<((i64, i64), (i64, i64))>;
+
+    #[tokio::test]
+    async fn probe_task_renews_only_unprobed_pending_leases() {
+        let fixture = ProbeFixture::new(1);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let task = fixture.task();
+        let budget = fixture.budget(&task);
+        // 初始时间比当前时间早 100 秒，便于区分初始租约与续租。
+        let start_now = fixture.now - 100;
+        let snapshot_state = fixture.state.clone();
+        let snapshot: Arc<Mutex<LeasePairSnapshot>> = Arc::new(Mutex::new(None));
+        let snapshot_writer = snapshot.clone();
+        let mut fake = FakeProber::new();
+        fake.hook = Some(Arc::new(move |call| {
+            if call != 1 {
+                return;
+            }
+            let pending = snapshot_state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending");
+            let k1 = pending
+                .iter()
+                .find(|row| row.planned_key == "k1")
+                .expect("k1");
+            let k2 = pending
+                .iter()
+                .find(|row| row.planned_key == "k2")
+                .expect("k2");
+            *snapshot_writer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some(((k1.next_due, k1.updated_at), (k2.next_due, k2.updated_at)));
+        }));
+        let fake = Arc::new(fake);
+        let outcome =
+            run_probe_with_now(&fixture, items, &task, budget, fake.clone(), start_now).await;
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert_eq!(outcome.samples.len(), 2);
+
+        let ((k1_due, k1_updated), (k2_due_batch1, k2_updated_batch1)) = snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .expect("第一批后快照");
+        assert_eq!(k1_due, start_now + LEASE_SECS, "已探测行租约必须保持初始值");
+        assert_eq!(k1_updated, start_now, "已探测行 updated_at 不得刷新");
+        assert_eq!(
+            k2_due_batch1 - k2_updated_batch1,
+            LEASE_SECS,
+            "未探测行续租到期必须为当前时间 + 180 秒"
+        );
+        assert!(
+            k2_updated_batch1 >= fixture.now - 2,
+            "未探测行 updated_at 必须为当前时间"
+        );
+        assert!(
+            k2_due_batch1 > k1_due + 50,
+            "未探测行续租必须晚于已探测行的旧租约"
+        );
+
+        // 最后一批没有未探测行：k2 保持第一批续租值，不被再次刷新。
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        let k1 = pending
+            .iter()
+            .find(|row| row.planned_key == "k1")
+            .expect("k1");
+        let k2 = pending
+            .iter()
+            .find(|row| row.planned_key == "k2")
+            .expect("k2");
+        assert_eq!((k1.next_due, k1.updated_at), (k1_due, k1_updated));
+        assert_eq!(
+            (k2.next_due, k2.updated_at),
+            (k2_due_batch1, k2_updated_batch1)
+        );
     }
 
     #[tokio::test]
@@ -2546,6 +2661,29 @@ mod tests {
             assert_eq!(outcome.stop, StopReason::Truncated);
             assert_eq!(outcome.samples.len(), 1);
             assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+        }
+        // 全部处理完：即使字节预算超出，停止原因仍为 Done。
+        {
+            let fixture = ProbeFixture::new(2);
+            let rows = fixture.seed_pending(&[
+                new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+                new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut budget = TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            );
+            budget.max_bytes = 512;
+            let mut fake = FakeProber::new();
+            fake.bytes = 4096;
+            let fake = Arc::new(fake);
+            let outcome = run_probe(&fixture, items, &task, Arc::new(budget), fake.clone()).await;
+            assert_eq!(outcome.stop, StopReason::Done);
+            assert_eq!(outcome.samples.len(), 2);
+            assert!(outcome.remaining_pending_ids.is_empty());
         }
     }
 
