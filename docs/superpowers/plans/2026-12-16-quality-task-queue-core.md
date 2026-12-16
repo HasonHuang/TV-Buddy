@@ -363,7 +363,7 @@ Expected: FAIL（模块或字段不存在）。
 
 - `encode_length_prefixed`：每段写入 `(len as u64).to_le_bytes()`，再写字节。
 - `candidate_fingerprint`：按 Spec §6.2 顺序编码，前缀 `quality-ledger:v1`。
-- `plan_hash`：用 `serde_json::to_vec` 序列化私有投影结构，字段包括：`source` 的 `id`、`url`、`mode`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`group_include`、`group_prefix`、`position`、`max_channels`、`merge_into`、`merge_new`、`name_rules`、`channel_overrides`；`config.playlist` 的 `global_exclude`、`name_rules`；`config.groups` 每组的 `id`、`name`、`origin`、`source_id`、`source_group` 与频道 `[id, source_id, source_key, sync_follow, url]`。前缀 `tvb-plan-hash-v1`。不得包含 `quality*`、调度、缓存、worker 字段。
+- `plan_hash`：用 `serde_json::to_vec` 序列化私有投影结构，字段包括：`source` 的 `id`、`url`、`mode`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`group_include`、`group_prefix`、`position`、`max_channels`、`merge_into`、`merge_new`、`name_rules`、`channel_overrides`；`config.playlist` 的 `global_exclude`、`name_rules`；与该源相关的分组（含该源频道的组或 `merge_into` 引用的组）的 `id`、`name`、`origin`、`source_id`、`source_group` 与本源频道 `[id, source_id, source_key, sync_follow, url]`。其他源的频道/分组编辑不得改变本源的 `plan_hash`。前缀 `tvb-plan-hash-v1`。不得包含 `quality*`、调度、缓存、worker 字段。
 - `sanitize_error_text`：移除 `scheme://...` 形式的 URL 段，折叠空白，截断到 160 字符。
 
 `admission.rs`：`ProbeSignature::from_config` 补五个字段。`rule_hash` 用 `to_le_bytes` 写入新字段，并更新前缀。
@@ -1940,6 +1940,7 @@ pub fn flush_pending_for_source_tx(
     config: &mut Config,
     source_id: &str,
     now: i64,
+    ffprobe_ready: bool,
 ) -> anyhow::Result<Vec<QualityResult>>;
 ```
 
@@ -2469,7 +2470,7 @@ Expected: FAIL。
 
 1. 取有 pending 的源集合。对每个源：
    - 不存在/停用/非 sync → 清理 pending/ledger/state 恢复标记。
-   - 质量关闭或全部候选免检 → 取 `admission_lock`、`write_lock`，事务内调用 `hooks::flush_pending_for_source_tx`，保存修改后的配置、写结果、清 pending；不探测。
+   - 质量关闭或全部候选免检 → 取 `admission_lock`、`write_lock`，事务内调用 `hooks::flush_pending_for_source_tx(tx, config, source_id, now, ffprobe_ready)`（传入实际 ffprobe 就绪状态），保存修改后的配置、写结果、清 pending；不探测。
    - 其他 → 设置 `resync_due = now`，加入恢复队列。
 2. 恢复队列处理：对每个源调用 `subscription::sync_source(state, id)`（或等价强制同步入口）。同步前检查 `recovery_next_due`：未到则跳过等待下一轮（后台循环每 30 秒检查一次）。成功清恢复标记（`recovery_attempts=0, recovery_next_due=0, resync_due=0`）；失败 `recovery_attempts += 1`、`recovery_next_due = now + retry_backoff_secs(recovery_attempts)`，保留 pending 与 `resync_due`。
 3. 正常同步调度器 `subscription::run_due` 需把 `resync_due != 0 && resync_due <= now` 视为到期，忽略 `last_try` 与 interval。同步成功清除 `resync_due`；失败按 `recovery_*` 或现有 failures 退避。无 pending 的源不进入恢复队列，不因重启抓取。
