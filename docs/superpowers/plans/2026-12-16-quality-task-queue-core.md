@@ -421,11 +421,20 @@ fn upsert_orders_by_generation_measured_checked_action() {
     store.upsert(&result("k", 2, 150, 140, "admitted")).unwrap();
     assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "旧 checked_at 不得覆盖");
 
-    store.upsert(&result("k", 2, 150, 160, "held")).unwrap();
-    assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "结论类优先于 held");
+    store.upsert(&result("k", 2, 150, 150, "held")).unwrap();
+    assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "同时间结论类优先于 held");
 
-    store.upsert(&result("k", 2, 150, 160, "removed")).unwrap();
-    assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "同优先级不覆盖");
+    store.upsert(&result("k", 2, 150, 150, "removed")).unwrap();
+    assert_eq!(store.get("k").unwrap().unwrap().action, "removed", "同时间同优先级后写覆盖");
+
+    store.upsert(&result("k", 2, 150, 160, "held")).unwrap();
+    assert_eq!(store.get("k").unwrap().unwrap().action, "held", "较新事件覆盖旧结论");
+
+    store.upsert(&result("k", 2, 150, 160, "rejected")).unwrap();
+    assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "同时间更高优先级覆盖");
+
+    store.upsert(&result("k", 3, 10, 10, "held")).unwrap();
+    assert_eq!(store.get("k").unwrap().unwrap().action, "held", "更高代次覆盖");
 }
 
 #[test]
