@@ -68,6 +68,11 @@ pub struct ProbeSignature {
     pub sample_segments: u32,
     pub sample_bytes_kb: u64,
     pub sample_secs_bits: u64,
+    pub timeout_secs: u64,
+    pub speed_timeout_secs: u64,
+    pub max_playlist_kb: u64,
+    pub ffprobe_timeout_secs: u64,
+    pub max_ffprobe_per_run: u64,
 }
 
 impl ProbeSignature {
@@ -81,6 +86,11 @@ impl ProbeSignature {
             sample_segments: config.quality.sample_segments,
             sample_bytes_kb: config.quality.sample_bytes_kb,
             sample_secs_bits: config.quality.sample_secs.to_bits(),
+            timeout_secs: config.quality.timeout_secs,
+            speed_timeout_secs: config.quality.speed_timeout_secs,
+            max_playlist_kb: config.quality.max_playlist_kb,
+            ffprobe_timeout_secs: config.quality.ffprobe_timeout_secs,
+            max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
         }
     }
 }
@@ -88,7 +98,7 @@ impl ProbeSignature {
 /// 有效规则与探测设置的稳定哈希。只包含新引擎读取的字段。
 pub fn rule_hash(rules: &EffectiveRules, probe: &ProbeSignature) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"tvb-quality-rules-v2\0");
+    hasher.update(b"tvb-quality-rules-v3\0");
     hasher.update([u8::from(rules.enabled)]);
     hasher.update(rules.min_speed_mib.to_bits().to_le_bytes());
     hasher.update(rules.max_delay_ms.to_le_bytes());
@@ -108,6 +118,11 @@ pub fn rule_hash(rules: &EffectiveRules, probe: &ProbeSignature) -> String {
     hasher.update(probe.sample_segments.to_le_bytes());
     hasher.update(probe.sample_bytes_kb.to_le_bytes());
     hasher.update(probe.sample_secs_bits.to_le_bytes());
+    hasher.update(probe.timeout_secs.to_le_bytes());
+    hasher.update(probe.speed_timeout_secs.to_le_bytes());
+    hasher.update(probe.max_playlist_kb.to_le_bytes());
+    hasher.update(probe.ffprobe_timeout_secs.to_le_bytes());
+    hasher.update(probe.max_ffprobe_per_run.to_le_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -260,6 +275,32 @@ mod tests {
             rule_hash(&EffectiveRules::default(), &a),
             rule_hash(&EffectiveRules::default(), &b)
         );
+    }
+
+    #[test]
+    fn rule_hash_includes_all_probe_limits() {
+        let config = Config::default();
+        let base = rule_hash(
+            &EffectiveRules::default(),
+            &ProbeSignature::from_config(&config, true),
+        );
+        for mutate in [
+            Box::new(|c: &mut Config| c.quality.timeout_secs += 1) as Box<dyn Fn(&mut Config)>,
+            Box::new(|c| c.quality.speed_timeout_secs += 1),
+            Box::new(|c| c.quality.max_playlist_kb += 1),
+            Box::new(|c| c.quality.ffprobe_timeout_secs += 1),
+            Box::new(|c| c.quality.max_ffprobe_per_run += 1),
+        ] {
+            let mut changed = config.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                rule_hash(
+                    &EffectiveRules::default(),
+                    &ProbeSignature::from_config(&changed, true)
+                ),
+                base
+            );
+        }
     }
 
     #[test]

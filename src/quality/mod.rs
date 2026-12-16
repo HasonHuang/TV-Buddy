@@ -6,6 +6,7 @@ pub mod admission;
 pub mod engine;
 pub mod exempt;
 pub mod gate;
+pub mod identity;
 pub mod probe;
 pub mod rules;
 pub mod store;

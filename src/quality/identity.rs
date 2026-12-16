@@ -1,0 +1,351 @@
+//! 质量任务队列的身份指纹、计划哈希与错误文本清洗。
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::model::{ChannelOverride, Config, NameRule, PlaylistSource};
+
+/// 当前 pending 载荷版本。
+pub const PENDING_PAYLOAD_VERSION: u32 = 1;
+
+/// pending 行类型。决定身份键取计划键还是现有键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    New,
+    UrlChange,
+}
+
+impl PendingKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::UrlChange => "url_change",
+        }
+    }
+
+    /// 从存储值恢复类型。未知值按 `New`。
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "url_change" => Self::UrlChange,
+            _ => Self::New,
+        }
+    }
+}
+
+/// 候选指纹的输入字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FingerprintInput<'a> {
+    pub source_id: &'a str,
+    pub incarnation: &'a str,
+    pub identity_key: &'a str,
+    pub canonical_url: &'a str,
+    pub headers_digest: &'a str,
+    pub proxy_digest: &'a str,
+    pub rule_hash: &'a str,
+    pub probe_fingerprint: &'a str,
+}
+
+/// 按给定顺序编码多段字节。每段写 u64 小端长度，再写内容。
+pub fn encode_length_prefixed(fields: &[&[u8]]) -> Vec<u8> {
+    let capacity = fields.iter().map(|field| 8 + field.len()).sum();
+    let mut encoded = Vec::with_capacity(capacity);
+    for field in fields {
+        encoded.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(field);
+    }
+    encoded
+}
+
+/// 计算 SHA-256，返回小写十六进制。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// 计算候选指纹。顺序见 Spec §6.2。
+pub fn candidate_fingerprint(input: &FingerprintInput<'_>) -> String {
+    let fields = encode_length_prefixed(&[
+        input.source_id.as_bytes(),
+        input.incarnation.as_bytes(),
+        input.identity_key.as_bytes(),
+        input.canonical_url.as_bytes(),
+        input.headers_digest.as_bytes(),
+        input.proxy_digest.as_bytes(),
+        input.rule_hash.as_bytes(),
+        input.probe_fingerprint.as_bytes(),
+    ]);
+    let mut payload = b"quality-ledger:v1".to_vec();
+    payload.extend_from_slice(&fields);
+    sha256_hex(&payload)
+}
+
+/// 按 pending 类型选择身份键。判定前身份保持稳定。
+pub fn identity_key<'a>(kind: PendingKind, planned_key: &'a str, existing_key: &'a str) -> &'a str {
+    match kind {
+        PendingKind::New => planned_key,
+        PendingKind::UrlChange => existing_key,
+    }
+}
+
+#[derive(Serialize)]
+struct PlanProjection<'a> {
+    source: SourceProjection<'a>,
+    playlist: PlaylistProjection<'a>,
+    groups: Vec<GroupProjection<'a>>,
+}
+
+#[derive(Serialize)]
+struct SourceProjection<'a> {
+    id: &'a str,
+    url: &'a str,
+    mode: &'a str,
+    group_map: &'a BTreeMap<String, String>,
+    group_mode: &'a str,
+    merge_group: &'a str,
+    unlisted_groups: &'a str,
+    include: &'a [String],
+    exclude: &'a [String],
+    group_include: &'a BTreeMap<String, Vec<String>>,
+    group_prefix: &'a str,
+    position: &'a str,
+    max_channels: u64,
+    merge_into: &'a BTreeMap<String, String>,
+    merge_new: &'a BTreeMap<String, String>,
+    name_rules: &'a [NameRule],
+    channel_overrides: &'a BTreeMap<String, ChannelOverride>,
+}
+
+#[derive(Serialize)]
+struct PlaylistProjection<'a> {
+    global_exclude: &'a [String],
+    name_rules: &'a [NameRule],
+}
+
+#[derive(Serialize)]
+struct GroupProjection<'a> {
+    id: &'a str,
+    name: &'a str,
+    origin: &'a str,
+    source_id: &'a str,
+    source_group: &'a str,
+    channels: Vec<ChannelProjection<'a>>,
+}
+
+#[derive(Serialize)]
+struct ChannelProjection<'a> {
+    id: &'a str,
+    source_id: &'a str,
+    source_key: &'a str,
+    sync_follow: bool,
+    url: &'a str,
+}
+
+/// 计算规划相关配置的指纹。不含质量、调度、缓存与 worker 字段。
+pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
+    let projection = PlanProjection {
+        source: SourceProjection {
+            id: &source.id,
+            url: &source.url,
+            mode: &source.mode,
+            group_map: &source.group_map,
+            group_mode: &source.group_mode,
+            merge_group: &source.merge_group,
+            unlisted_groups: &source.unlisted_groups,
+            include: &source.include,
+            exclude: &source.exclude,
+            group_include: &source.group_include,
+            group_prefix: &source.group_prefix,
+            position: &source.position,
+            max_channels: source.max_channels,
+            merge_into: &source.merge_into,
+            merge_new: &source.merge_new,
+            name_rules: &source.name_rules,
+            channel_overrides: &source.channel_overrides,
+        },
+        playlist: PlaylistProjection {
+            global_exclude: &config.playlist.global_exclude,
+            name_rules: &config.playlist.name_rules,
+        },
+        groups: config
+            .groups
+            .iter()
+            .map(|group| GroupProjection {
+                id: &group.id,
+                name: &group.name,
+                origin: &group.origin,
+                source_id: &group.source_id,
+                source_group: &group.source_group,
+                channels: group
+                    .channels
+                    .iter()
+                    .map(|channel| ChannelProjection {
+                        id: &channel.id,
+                        source_id: &channel.source_id,
+                        source_key: &channel.source_key,
+                        sync_follow: channel.sync_follow,
+                        url: &channel.url,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let body = serde_json::to_vec(&projection).expect("规划投影序列化不会失败");
+    let mut payload = b"tvb-plan-hash-v1".to_vec();
+    payload.extend_from_slice(&encode_length_prefixed(&[&body]));
+    sha256_hex(&payload)
+}
+
+/// 返回 URL 段的结束位置。不是 URL 时返回 `None`。
+fn url_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if !bytes.get(index).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    index += 1;
+    while let Some(&byte) = bytes.get(index) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if !bytes
+        .get(index..)
+        .is_some_and(|rest| rest.starts_with(b"://"))
+    {
+        return None;
+    }
+    index += 3;
+    while let Some(&byte) = bytes.get(index) {
+        if byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'<' | b'>') {
+            break;
+        }
+        index += 1;
+    }
+    Some(index)
+}
+
+/// 移除 URL 段，折叠空白，截断到 160 字符。
+pub fn sanitize_error_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = url_end(bytes, index) {
+            index = end;
+            continue;
+        }
+        let ch = text[index..].chars().next().expect("合法 UTF-8");
+        cleaned.push(ch);
+        index += ch.len_utf8();
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(160).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{Config, PlaylistSource};
+
+    #[test]
+    fn fingerprint_uses_length_prefix_boundaries() {
+        let mk = |source_id: &'static str, incarnation: &'static str| FingerprintInput {
+            source_id,
+            incarnation,
+            identity_key: "k",
+            canonical_url: "http://a/1",
+            headers_digest: "",
+            proxy_digest: "",
+            rule_hash: "r",
+            probe_fingerprint: "p",
+        };
+        assert_ne!(
+            candidate_fingerprint(&mk("ab", "c")),
+            candidate_fingerprint(&mk("a", "bc"))
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_with_every_field() {
+        let fp = |v: [&str; 8]| {
+            candidate_fingerprint(&FingerprintInput {
+                source_id: v[0],
+                incarnation: v[1],
+                identity_key: v[2],
+                canonical_url: v[3],
+                headers_digest: v[4],
+                proxy_digest: v[5],
+                rule_hash: v[6],
+                probe_fingerprint: v[7],
+            })
+        };
+        let base = ["s", "i", "k", "u", "h", "p", "r", "f"];
+        let first = fp(base);
+        for index in 0..8 {
+            let mut changed = base;
+            changed[index] = "changed";
+            assert_ne!(fp(changed), first, "字段 {index} 未进入指纹");
+        }
+    }
+
+    #[test]
+    fn identity_key_selects_by_kind() {
+        assert_eq!(
+            identity_key(PendingKind::New, "planned", "existing"),
+            "planned"
+        );
+        assert_eq!(
+            identity_key(PendingKind::UrlChange, "planned", "existing"),
+            "existing"
+        );
+    }
+
+    #[test]
+    fn plan_hash_tracks_planning_fields_only() {
+        let config = Config::default();
+        let source = PlaylistSource {
+            id: "s1".into(),
+            url: "http://up/list.m3u".into(),
+            ..PlaylistSource::default()
+        };
+        let base = plan_hash(&config, &source);
+        let mut quality_only = config.clone();
+        quality_only.quality.rules.min_speed_mib = 9.0;
+        quality_only.quality.interval_hours = 12;
+        assert_eq!(plan_hash(&quality_only, &source), base);
+        let mut url = source.clone();
+        url.url = "http://up/other.m3u".into();
+        assert_ne!(plan_hash(&config, &url), base);
+        let mut mapped = source.clone();
+        mapped.group_map.insert("新闻".into(), "资讯".into());
+        assert_ne!(plan_hash(&config, &mapped), base);
+    }
+
+    #[test]
+    fn error_text_is_redacted_and_bounded() {
+        let clean = sanitize_error_text("connect http://user:secret@host/a?token=abc timeout");
+        assert!(!clean.contains("user:secret"));
+        assert!(!clean.contains("token=abc"));
+        assert!(clean.chars().count() <= 160);
+    }
+
+    #[test]
+    fn pending_kind_round_trips() {
+        for kind in [PendingKind::New, PendingKind::UrlChange] {
+            assert_eq!(PendingKind::parse(kind.as_str()), kind);
+        }
+        assert_eq!(PendingKind::parse("未知"), PendingKind::New);
+    }
+
+    #[test]
+    fn error_text_collapses_whitespace_and_truncates() {
+        let long = format!("  first\n\tsecond {}  ", "长".repeat(200));
+        let clean = sanitize_error_text(&long);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\t'));
+        assert_eq!(clean.chars().count(), 160);
+        assert_eq!(sanitize_error_text("  a \n b  "), "a b");
+    }
+}
