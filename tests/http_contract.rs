@@ -3069,6 +3069,7 @@ fn seed_quality_guard_trip(fixture: &Fixture, at: i64) {
 const SYNC_GUARD_EXTRA: &str = r#"{
     "quality": {
         "enabled": true,
+        "queue_enabled": false,
         "probe_mode": "playlist",
         "max_channels_per_run": 10,
         "guard_enabled": true,
@@ -6206,7 +6207,7 @@ async fn aggregate_output_applies_name_rules_and_channel_exclude() {
 #[tokio::test]
 async fn sync_output_exclude_keeps_membership_and_quality_scope() {
     let extra = r#"{
-        "quality": { "enabled": true, "probe_mode": "playlist", "max_channels_per_run": 10 },
+        "quality": { "enabled": true, "queue_enabled": false, "probe_mode": "playlist", "max_channels_per_run": 10 },
         "playlist": { "sources": [{
             "id": "gate",
             "name": "门控源",
@@ -9510,7 +9511,7 @@ async fn deleting_last_epg_source_clears_output() {
 #[tokio::test]
 async fn sync_aborts_when_config_changes_during_gate() {
     let extra = r#"{
-        "quality": { "enabled": true, "probe_mode": "reachability" },
+        "quality": { "enabled": true, "queue_enabled": false, "probe_mode": "reachability" },
         "playlist": { "sources": [{
             "id": "slow", "name": "慢门控源", "mode": "sync", "enabled": true,
             "url": "{upstream}/slow-gate-source.m3u8"
@@ -9557,7 +9558,7 @@ async fn sync_aborts_when_config_changes_during_gate() {
 #[tokio::test]
 async fn sync_gate_admits_only_passing_channels() {
     let extra = r#"{
-        "quality": { "enabled": true, "probe_mode": "playlist", "max_channels_per_run": 10 },
+        "quality": { "enabled": true, "queue_enabled": false, "probe_mode": "playlist", "max_channels_per_run": 10 },
         "playlist": { "sources": [{
             "id": "gate",
             "name": "门控源",
@@ -9653,6 +9654,7 @@ async fn host_cache_still_checks_each_url_reachability() {
     let extra = r#"{
         "quality": {
             "enabled": true,
+            "queue_enabled": false,
             "probe_mode": "speed",
             "max_channels_per_run": 10,
             "rules": { "host_cache": true }
@@ -9735,7 +9737,7 @@ async fn engine_runs_resolver_script_before_probe() {
 #[tokio::test]
 async fn gate_url_change_keeps_removed_result_reason() {
     let extra = r#"{
-        "quality": { "enabled": true, "probe_mode": "playlist", "max_channels_per_run": 10 },
+        "quality": { "enabled": true, "queue_enabled": false, "probe_mode": "playlist", "max_channels_per_run": 10 },
         "playlist": { "sources": [{
             "id": "gate", "name": "门控源", "mode": "sync", "enabled": true,
             "url": "{upstream}/sync.m3u8"

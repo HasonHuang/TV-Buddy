@@ -892,7 +892,7 @@ mod tests {
     fn quality_runtime_defaults_and_bounds() {
         let config = crate::config::model::Config::default();
         assert_eq!(config.quality.worker_count, 2);
-        assert!(!config.quality.queue_enabled);
+        assert!(config.quality.queue_enabled);
         let mut bad = config.clone();
         bad.quality.worker_count = 0;
         assert!(crate::config::validate(&bad).is_err());

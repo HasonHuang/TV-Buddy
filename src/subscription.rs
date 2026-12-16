@@ -20,8 +20,15 @@ use crate::{
     config::model::{Channel, Config, Group, PlaylistCfg, PlaylistSource, QualityOverride},
     m3u::{self, Entry},
     quality::{
+        admission::url_hash_hex,
         gate::{filter_plan, select_targets, GateOutcome},
+        identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
+        queue::{SlotKey, Task},
         store::QualityResult,
+        task_store::{
+            GuardScope, NewPending, PendingPayload, PendingRow, PendingState, SourceState,
+            TaskStore, LEASE_SECS,
+        },
     },
     state::AppState,
     subs::{self, PreviewSource, SourceStatus},
@@ -208,6 +215,31 @@ pub struct SyncReport {
     pub gate_rejected: usize,
     pub gate_removed: usize,
     pub gate_truncated: bool,
+}
+
+/// 队列同步的分割输入。
+///
+/// `plan` 为待分割的完整计划；`plan_hash` 为当前配置的源级规划指纹。
+#[derive(Debug, Clone)]
+pub struct SplitContext<'a> {
+    pub config: &'a Config,
+    pub source: &'a PlaylistSource,
+    pub plan: &'a Plan,
+    pub state: &'a SourceState,
+    pub plan_hash: &'a str,
+    pub ffprobe_ready: bool,
+    pub now: i64,
+}
+
+/// 队列同步的分割结果。
+#[derive(Debug, Clone)]
+pub struct SplitOutcome {
+    pub plan: Plan,
+    pub hold: HoldSet,
+    pub pending: Vec<NewPending>,
+    /// 由 `sync_commit` 在事务内与旧 pending 行比较后回填。
+    pub pending_changed: bool,
+    pub replacements: ReplacementMap,
 }
 
 /// 由源配置生成预检参数。
@@ -1141,6 +1173,292 @@ pub fn match_replacements(
     map
 }
 
+/// 按源键定位本源已物化频道。
+fn locate_source_channel<'a>(
+    config: &'a Config,
+    source_id: &str,
+    key: &str,
+) -> Option<(&'a Group, &'a Channel)> {
+    if key.is_empty() {
+        return None;
+    }
+    config.groups.iter().find_map(|group| {
+        group
+            .channels
+            .iter()
+            .find(|channel| channel.source_id == source_id && channel.source_key == key)
+            .map(|channel| (group, channel))
+    })
+}
+
+/// 按分组 id 与频道 id 定位本源已物化频道。
+fn locate_source_channel_by_ids<'a>(
+    config: &'a Config,
+    source_id: &str,
+    gid: &str,
+    cid: &str,
+) -> Option<(&'a Group, &'a Channel)> {
+    if gid.is_empty() || cid.is_empty() {
+        return None;
+    }
+    let group = config.groups.iter().find(|group| group.id == gid)?;
+    let channel = group
+        .channels
+        .iter()
+        .find(|channel| channel.id == cid && channel.source_id == source_id)?;
+    Some((group, channel))
+}
+
+/// 向 hold 加入现有频道身份。重复身份只保留一次。
+fn push_hold_existing(hold: &mut HoldSet, gid: &str, cid: &str, key: &str) {
+    if gid.is_empty() && cid.is_empty() && key.is_empty() {
+        return;
+    }
+    if !hold.contains_existing(gid, cid, key) {
+        hold.existing.push(HoldIdentity {
+            gid: gid.to_string(),
+            cid: cid.to_string(),
+            key: key.to_string(),
+        });
+    }
+}
+
+/// 对 `new` 或 `url_change` 候选构造 pending 行。
+///
+/// 指纹复用 worker 读取 pending 时的同一套输入，避免写入与执行指纹不一致。
+#[allow(clippy::too_many_arguments)]
+fn build_new_pending(
+    ctx: &SplitContext<'_>,
+    kind: PendingKind,
+    planned: &PlannedChannel,
+    planned_group: &PlannedGroup,
+    existing_gid: &str,
+    existing_cid: &str,
+    existing_key: &str,
+    existing_url_hash: &str,
+) -> anyhow::Result<NewPending> {
+    let payload = PendingPayload {
+        channel: planned.clone(),
+        group: planned_group.clone(),
+    };
+    let payload_text = serde_json::to_string(&payload)?;
+    let next_due = ctx.now.saturating_add(LEASE_SECS);
+    let temp_row = PendingRow {
+        id: 0,
+        source_id: ctx.source.id.clone(),
+        incarnation: ctx.state.incarnation.clone(),
+        generation: ctx.state.generation,
+        kind,
+        existing_gid: existing_gid.to_string(),
+        existing_cid: existing_cid.to_string(),
+        existing_key: existing_key.to_string(),
+        existing_url_hash: existing_url_hash.to_string(),
+        planned_key: planned.key.clone(),
+        candidate_fingerprint: String::new(),
+        payload_version: PENDING_PAYLOAD_VERSION,
+        payload: payload_text.clone(),
+        plan_hash: ctx.plan_hash.to_string(),
+        state: PendingState::AwaitingProbe,
+        attempts: 0,
+        guard_scope: GuardScope::Source,
+        next_due,
+        updated_at: ctx.now,
+    };
+    let fingerprint =
+        identity::pending_candidate_fingerprint(ctx.config, &temp_row, &payload, ctx.ffprobe_ready);
+    if fingerprint.is_empty() {
+        bail!("无法计算候选指纹: {}", planned.key);
+    }
+    Ok(NewPending {
+        source_id: ctx.source.id.clone(),
+        incarnation: ctx.state.incarnation.clone(),
+        generation: ctx.state.generation,
+        kind,
+        existing_gid: existing_gid.to_string(),
+        existing_cid: existing_cid.to_string(),
+        existing_key: existing_key.to_string(),
+        existing_url_hash: existing_url_hash.to_string(),
+        planned_key: planned.key.clone(),
+        candidate_fingerprint: fingerprint,
+        payload_version: PENDING_PAYLOAD_VERSION,
+        payload: payload_text,
+        plan_hash: ctx.plan_hash.to_string(),
+        state: PendingState::AwaitingProbe,
+        attempts: 0,
+        guard_scope: GuardScope::Source,
+        next_due,
+    })
+}
+
+fn pending_sort_key(row: &NewPending) -> (String, String, String, String, String) {
+    (
+        row.kind.as_str().to_string(),
+        row.existing_gid.clone(),
+        row.existing_cid.clone(),
+        row.existing_key.clone(),
+        row.planned_key.clone(),
+    )
+}
+
+/// 旧 pending 行与新 pending 列表的集合是否不同。
+///
+/// 对比按 `(kind, existing_gid, existing_cid, existing_key, planned_key)` 排序后的集合并比较指纹。
+fn pending_set_changed(old: &[PendingRow], new: &[NewPending]) -> bool {
+    let mut before: Vec<(String, String, String, String, String, String, String)> = old
+        .iter()
+        .map(|row| {
+            (
+                row.kind.as_str().to_string(),
+                row.existing_gid.clone(),
+                row.existing_cid.clone(),
+                row.existing_key.clone(),
+                row.planned_key.clone(),
+                row.candidate_fingerprint.clone(),
+                row.payload_version.to_string(),
+            )
+        })
+        .collect();
+    let mut after: Vec<(String, String, String, String, String, String, String)> = new
+        .iter()
+        .map(|row| {
+            (
+                row.kind.as_str().to_string(),
+                row.existing_gid.clone(),
+                row.existing_cid.clone(),
+                row.existing_key.clone(),
+                row.planned_key.clone(),
+                row.candidate_fingerprint.clone(),
+                row.payload_version.to_string(),
+            )
+        })
+        .collect();
+    before.sort();
+    after.sort();
+    before != after
+}
+
+/// 把计划拆成立即应用部分与延迟准入候选。
+///
+/// 延迟集合包含门控选中的新候选与 URL 变化候选。替换映射把改名等新候选
+/// 改写为 URL 变化，并把旧频道身份加入 hold。
+pub fn split_plan(
+    ctx: &SplitContext<'_>,
+    paired: &[Option<(&Group, &Channel)>],
+) -> anyhow::Result<SplitOutcome> {
+    let plan = ctx.plan;
+    let targets = select_targets(ctx.config, ctx.source, plan, None, 0);
+    let replacements = match_replacements(ctx.config, ctx.source, plan, paired);
+    let planned_index: HashMap<&str, usize> = plan
+        .channels
+        .iter()
+        .enumerate()
+        .map(|(index, channel)| (channel.key.as_str(), index))
+        .collect();
+    let planned_group_for = |planned: &PlannedChannel| -> anyhow::Result<&PlannedGroup> {
+        plan.groups
+            .iter()
+            .find(|group| group.target == planned.target)
+            .ok_or_else(|| anyhow::anyhow!("计划缺少目标分组: {}", planned.target))
+    };
+
+    let mut pending: Vec<NewPending> = Vec::new();
+    let mut hold = HoldSet::default();
+
+    // 正常配对的 URL 变化频道。
+    for candidate in &targets.url_changed {
+        let Some(&index) = planned_index.get(candidate.key.as_str()) else {
+            bail!("URL 变化候选不在计划中: {}", candidate.key);
+        };
+        let planned = &plan.channels[index];
+        let planned_group = planned_group_for(planned)?;
+        let existing = paired
+            .get(index)
+            .and_then(|item| *item)
+            .or_else(|| {
+                locate_source_channel_by_ids(
+                    ctx.config,
+                    &ctx.source.id,
+                    &candidate.gid,
+                    &candidate.cid,
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("URL 变化候选缺少现有频道: {}", planned.key))?;
+        let (group, channel) = existing;
+        let existing_url_hash = url_hash_hex(&channel.url);
+        pending.push(build_new_pending(
+            ctx,
+            PendingKind::UrlChange,
+            planned,
+            planned_group,
+            &group.id,
+            &channel.id,
+            &channel.source_key,
+            &existing_url_hash,
+        )?);
+        push_hold_existing(&mut hold, &group.id, &channel.id, &channel.source_key);
+        hold.planned_keys.insert(planned.key.clone());
+    }
+
+    // 未配对的新候选。替换映射命中的候选改写为 URL 变化。
+    for candidate in &targets.new {
+        let Some(&index) = planned_index.get(candidate.key.as_str()) else {
+            bail!("新候选不在计划中: {}", candidate.key);
+        };
+        let planned = &plan.channels[index];
+        let planned_group = planned_group_for(planned)?;
+        hold.planned_keys.insert(planned.key.clone());
+        if let Some(reference) = replacements.url_changes.get(&planned.key) {
+            pending.push(build_new_pending(
+                ctx,
+                PendingKind::UrlChange,
+                planned,
+                planned_group,
+                &reference.gid,
+                &reference.cid,
+                &reference.source_key,
+                &reference.url_hash,
+            )?);
+            push_hold_existing(
+                &mut hold,
+                &reference.gid,
+                &reference.cid,
+                &reference.source_key,
+            );
+        } else {
+            pending.push(build_new_pending(
+                ctx,
+                PendingKind::New,
+                planned,
+                planned_group,
+                "",
+                "",
+                "",
+                "",
+            )?);
+        }
+    }
+
+    // 歧义或位置无法确认的旧频道保守保留。
+    for key in &replacements.protected_existing {
+        if let Some((group, channel)) = locate_source_channel(ctx.config, &ctx.source.id, key) {
+            push_hold_existing(&mut hold, &group.id, &channel.id, &channel.source_key);
+        }
+    }
+
+    pending.sort_by_key(pending_sort_key);
+    hold.existing.sort_by(|left, right| {
+        (&left.gid, &left.cid, &left.key).cmp(&(&right.gid, &right.cid, &right.key))
+    });
+
+    Ok(SplitOutcome {
+        plan: plan.clone(),
+        hold,
+        pending,
+        pending_changed: false,
+        replacements,
+    })
+}
+
 /// 清理指定目标下已空的同步分组。手工分组与其他源的组保留。
 pub fn cleanup_empty_groups(config: &mut Config, source_id: &str, target: &str) {
     if target.is_empty() {
@@ -1611,6 +1929,392 @@ fn source_channel_survived(
         .any(|(from, to)| from == key && after.contains(to))
 }
 
+/// 队列同步提交的抓取快照。
+struct SyncFetch {
+    /// 抓取完成后的规划配置快照。
+    config: Config,
+    source: PlaylistSource,
+    entries: Vec<Entry>,
+    plan: Plan,
+    body: Option<String>,
+    /// 抓取实际使用的源地址。地址变化时必须返回冲突。
+    fetched_url: String,
+    now: i64,
+}
+
+/// 队列同步事务结果。
+#[derive(Debug, Clone)]
+struct SyncCommitOutcome {
+    stats: ApplyStats,
+    pending_count: usize,
+    pending_changed: bool,
+    generation: u64,
+    incarnation: String,
+    source_removed: usize,
+}
+
+/// 在调用方已持 `admission_lock` 时提交队列同步。
+///
+/// 自行取 `write_lock` 与连接锁并开事务。不调用外部配置钩子入口。
+async fn sync_commit(
+    state: &Arc<AppState>,
+    id: &str,
+    fetched: SyncFetch,
+) -> anyhow::Result<SyncCommitOutcome> {
+    let ffprobe_ready = state.ffprobe_ready().await;
+    let SyncFetch {
+        config: fetched_config,
+        source: fetched_source,
+        entries,
+        plan: fetched_plan,
+        body,
+        fetched_url,
+        now,
+    } = fetched;
+    let fetched_plan_hash = identity::plan_hash(&fetched_config, &fetched_source);
+    drop(fetched_config);
+    drop(fetched_source);
+
+    let outcome = state.commit_quality_config_tx(
+        |tx, config| -> anyhow::Result<(SyncCommitOutcome, bool)> {
+            let Some(current_source) = config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| source.id == id)
+                .cloned()
+            else {
+                bail!("源已删除");
+            };
+            if !config.quality.enabled || !config.quality.queue_enabled {
+                bail!("配置已变更，下一轮重试");
+            }
+            if current_source.mode != "sync" || !current_source.enabled {
+                bail!("源配置已变更，下一轮重试");
+            }
+            if current_source.url.trim() != fetched_url.trim() {
+                bail!("源配置已变更，下一轮重试");
+            }
+            let current_plan_hash = identity::plan_hash(config, &current_source);
+            let plan = if current_plan_hash != fetched_plan_hash {
+                plan(config, &current_source, &entries)
+            } else {
+                fetched_plan
+            };
+            let paired = pair_source_channels(config, id, &plan);
+            let (state_row, is_new_state) = match TaskStore::source_state_tx(tx, id)? {
+                Some(existing) => (existing, false),
+                None => (
+                    SourceState {
+                        source_id: id.to_string(),
+                        incarnation: uuid::Uuid::new_v4().to_string(),
+                        generation: 1,
+                        plan_hash: current_plan_hash.clone(),
+                        resync_due: 0,
+                        recovery_attempts: 0,
+                        recovery_next_due: 0,
+                        updated_at: now,
+                    },
+                    true,
+                ),
+            };
+            let ctx = SplitContext {
+                config,
+                source: &current_source,
+                plan: &plan,
+                state: &state_row,
+                plan_hash: &current_plan_hash,
+                ffprobe_ready,
+                now,
+            };
+            let mut split = split_plan(&ctx, &paired)?;
+            let old_pending = TaskStore::all_pending_tx(tx, Some(id))?;
+            split.pending_changed = pending_set_changed(&old_pending, &split.pending);
+            let final_generation = if is_new_state {
+                1
+            } else if split.pending_changed || state_row.plan_hash != current_plan_hash {
+                state_row.generation.saturating_add(1)
+            } else {
+                state_row.generation
+            };
+            for row in &mut split.pending {
+                row.generation = final_generation;
+            }
+
+            let before = source_channel_snapshot(config, id);
+            let stats = apply(config, &current_source, &split.plan, &split.hold);
+            // 立即应用会改变相关分组与频道，源级规划指纹按提交后的配置重算。
+            let final_plan_hash = identity::plan_hash(config, &current_source);
+            for row in &mut split.pending {
+                row.plan_hash = final_plan_hash.clone();
+            }
+            let after = source_channel_keys(config, id);
+            let protected = |item: &SourceChannelSnapshot| {
+                split
+                    .hold
+                    .contains_existing(&item.gid, &item.cid, &item.key)
+                    || split.hold.holds_planned(&item.key)
+                    || split.pending.iter().any(|row| {
+                        row.kind == PendingKind::UrlChange
+                            && ((!row.existing_gid.is_empty()
+                                && row.existing_gid == item.gid
+                                && row.existing_cid == item.cid)
+                                || (!row.existing_key.is_empty() && row.existing_key == item.key))
+                    })
+            };
+            let mut results = Vec::new();
+            let mut source_removed = 0usize;
+            for item in before {
+                if protected(&item) {
+                    continue;
+                }
+                if source_channel_survived(&item.key, &after, &stats.migrations) {
+                    continue;
+                }
+                let key = format!("sync:{id}:{}", item.key);
+                if results
+                    .iter()
+                    .any(|result: &QualityResult| result.key == key)
+                {
+                    continue;
+                }
+                results.push(QualityResult {
+                    key,
+                    scope: "sync".into(),
+                    source_id: id.to_string(),
+                    source_key: item.key,
+                    gid: item.gid,
+                    cid: item.cid,
+                    name: item.name,
+                    target_group: item.target_group,
+                    url_hash: item.url_hash,
+                    url: item.url,
+                    action: "source_removed".into(),
+                    reason: "source_removed".into(),
+                    ok: false,
+                    checked_at: now,
+                    measured_at: now,
+                    cached: false,
+                    source_generation: final_generation,
+                    attempts: 0,
+                    guard_scope: "source".into(),
+                    ..QualityResult::default()
+                });
+                source_removed += 1;
+            }
+
+            if !results.is_empty() {
+                state.quality_store.upsert_many_tx(tx, &results)?;
+            }
+            TaskStore::replace_source_pending_tx(tx, id, &split.pending)?;
+            let saved_state = SourceState {
+                source_id: id.to_string(),
+                incarnation: state_row.incarnation.clone(),
+                generation: final_generation,
+                plan_hash: final_plan_hash,
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: now,
+            };
+            TaskStore::put_source_state_tx(tx, &saved_state)?;
+            Ok((
+                SyncCommitOutcome {
+                    stats,
+                    pending_count: split.pending.len(),
+                    pending_changed: split.pending_changed,
+                    generation: final_generation,
+                    incarnation: state_row.incarnation,
+                    source_removed,
+                },
+                true,
+            ))
+        },
+    )?;
+
+    // 键迁移后把旧结果行搬到新键，与既有同步逻辑一致。
+    for (old, new) in &outcome.stats.migrations {
+        let new_key = format!("sync:{id}:{new}");
+        let old_key = format!("sync:{id}:{old}");
+        if let Err(error) = migrate_result_key(&state.quality_store, &old_key, &new_key, new) {
+            tracing::warn!(source = id, %error, "迁移结果失败");
+        }
+    }
+    // 提交后仍持 admission_lock：替换或取消该源槽的任务。
+    if outcome.pending_count > 0 {
+        let task = Task::admission_sync(
+            SlotKey::Source(id.to_string()),
+            id,
+            &outcome.incarnation,
+            outcome.generation,
+            body,
+            false,
+            now,
+        );
+        state.quality_queue.enqueue(task, now);
+        state.sources.set_gate_phase(id, "queued", now);
+    } else {
+        state.quality_queue.cancel_source(id);
+        state.sources.set_gate_phase(id, "done", now);
+    }
+    Ok(outcome)
+}
+
+/// 队列同步路径。抓取、解析与上限拦截在锁外，提交在 `admission_lock` 内。
+#[allow(clippy::too_many_arguments)]
+async fn sync_queue_path(
+    state: &Arc<AppState>,
+    id: &str,
+    force: bool,
+    config: Arc<Config>,
+    fetched_source: &PlaylistSource,
+    text: String,
+    entries: Vec<Entry>,
+    started: Instant,
+) -> anyhow::Result<SyncReport> {
+    let Some(source) = config
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == id)
+        .cloned()
+    else {
+        finish_error(state, id, "源已删除".into());
+        bail!("源已删除");
+    };
+    if source.url.trim() != fetched_source.url.trim() || source.mode != "sync" {
+        let message = "源配置已变更，下一轮重试".to_string();
+        finish_error(state, id, message.clone());
+        bail!("{message}");
+    }
+    let plan = plan(&config, &source, &entries);
+    let existing = count_source_channels(&config, id);
+    let max_channels = if source.max_channels > 0 {
+        source.max_channels
+    } else {
+        config.playlist.sync_max_channels
+    };
+    if max_channels > 0 && plan.channels.len() as u64 > max_channels {
+        let message = format!("计划 {} 条，超过上限 {max_channels}", plan.channels.len());
+        finish_error(state, id, message.clone());
+        bail!("{message}");
+    }
+    if plan.channels.is_empty() && existing > 0 && !config.playlist.sync_allow_empty && !force {
+        state.sources.update_status(id, |status| {
+            status.syncing = false;
+            status.needs_review = true;
+            status.zero_blocked = true;
+            status.error = None;
+            status.duration_ms = started.elapsed().as_millis() as u64;
+        });
+        return Ok(SyncReport {
+            blocked: true,
+            ..SyncReport::default()
+        });
+    }
+
+    let now = crate::schedule::now_epoch();
+    let fetched = SyncFetch {
+        config: (*config).clone(),
+        source: source.clone(),
+        entries,
+        plan,
+        body: Some(text),
+        fetched_url: fetched_source.url.clone(),
+        now,
+    };
+    let result = {
+        let _admission = state.admission_lock.lock().await;
+        sync_commit(state, id, fetched).await
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let message = format!("{error:#}");
+            finish_error(state, id, message);
+            return Err(error);
+        }
+    };
+    let shrink_permille = if existing == 0 {
+        0
+    } else {
+        (outcome.stats.removed as u64).saturating_mul(1000) / existing as u64
+    };
+    let finished = now_secs();
+    let snapshot = state.snapshot();
+    let next_sync = snapshot
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == id)
+        .map(|source| {
+            next_run_at(
+                &snapshot.playlist,
+                source,
+                finished,
+                snapshot.server.timezone_offset_hours,
+            )
+        })
+        .unwrap_or(0);
+    let pending = outcome.pending_count > 0;
+    state.sources.update_status(id, |status| {
+        status.syncing = false;
+        status.mode = "sync".into();
+        status.channels = outcome.stats.channels;
+        status.groups = outcome.stats.groups;
+        status.last_try = finished;
+        status.last_ok = finished;
+        status.last_sync = finished;
+        status.added = outcome.stats.added;
+        status.updated = outcome.stats.updated;
+        status.removed = outcome.stats.removed;
+        status.skipped_removals = outcome.stats.skipped_removals;
+        status.needs_review = false;
+        status.zero_blocked = false;
+        status.shrink_permille = shrink_permille;
+        status.duration_ms = started.elapsed().as_millis() as u64;
+        status.error = None;
+        status.next_sync = next_sync;
+        if pending {
+            // 保留 queued/gating 等队列进度，不用同步结果覆盖。
+            return;
+        }
+        status.gate_phase = "done".into();
+        status.gate_tested = 0;
+        status.gate_admitted = 0;
+        status.gate_rejected = 0;
+        status.gate_removed = 0;
+        status.gate_paused = false;
+        status.gate_pause_reason.clear();
+        status.gate_truncated = false;
+        status.gate_cursor.clear();
+        status.gate_remaining = 0;
+        status.gate_last_at = finished;
+    });
+    tracing::info!(
+        source = id,
+        added = outcome.stats.added,
+        updated = outcome.stats.updated,
+        removed = outcome.stats.removed,
+        skipped = outcome.stats.skipped_removals,
+        pending = outcome.pending_count,
+        pending_changed = outcome.pending_changed,
+        generation = outcome.generation,
+        source_removed = outcome.source_removed,
+        "订阅同步完成（队列模式）"
+    );
+    Ok(SyncReport {
+        blocked: false,
+        stats: outcome.stats,
+        shrink_permille,
+        gate_paused: false,
+        gate_admitted: 0,
+        gate_rejected: 0,
+        gate_removed: 0,
+        gate_truncated: false,
+    })
+}
+
 /// 同步一个源。调用方应已持有全局同步锁。
 pub async fn sync_locked(
     state: &Arc<AppState>,
@@ -1654,6 +2358,19 @@ pub async fn sync_locked(
     // 门控探测是网络 I/O，不持 admission_lock，避免阻塞质量校验。
     // 应用前再取锁，并用 revision 复核。
     let config = state.snapshot();
+    if config.quality.queue_enabled && config.quality.enabled {
+        return sync_queue_path(
+            state,
+            id,
+            force,
+            config,
+            &initial_source,
+            text,
+            entries,
+            started,
+        )
+        .await;
+    }
     let Some(source) = config
         .playlist
         .sources
@@ -5075,5 +5792,783 @@ mod tests {
         assert!(ids.contains(&"g2"), "有频道的组不应删除");
         assert!(ids.contains(&"manual"), "手工组不应删除");
         assert!(ids.contains(&"g3"), "其他源的组不应删除");
+    }
+
+    fn queue_config() -> Config {
+        let mut config = config_with_source();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = true;
+        config.quality.probe_mode = "reachability".into();
+        config
+    }
+
+    async fn queue_state_with(config: Config) -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tvb-sub-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(
+            dir.join("tvb.db"),
+            config,
+            Arc::new(crate::logging::RingBuffer::default()),
+        )
+        .expect("state");
+        *state.ffprobe_ready.write().await = Some(false);
+        (Arc::new(state), dir)
+    }
+
+    fn source_state_for(
+        config: &Config,
+        source: &PlaylistSource,
+        generation: u64,
+        now: i64,
+    ) -> SourceState {
+        SourceState {
+            source_id: source.id.clone(),
+            incarnation: "inc-1".into(),
+            generation,
+            plan_hash: identity::plan_hash(config, source),
+            resync_due: 0,
+            recovery_attempts: 0,
+            recovery_next_due: 0,
+            updated_at: now,
+        }
+    }
+
+    fn fetched_snapshot(
+        state: &AppState,
+        id: &str,
+        entries: &[Entry],
+        body: Option<String>,
+        now: i64,
+    ) -> SyncFetch {
+        let config = state.snapshot().as_ref().clone();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == id)
+            .expect("源应存在")
+            .clone();
+        let fetched_url = source.url.clone();
+        let planned = plan(&config, &source, entries);
+        SyncFetch {
+            config,
+            source,
+            entries: entries.to_vec(),
+            plan: planned,
+            body,
+            fetched_url,
+            now,
+        }
+    }
+
+    async fn commit_fetched(
+        state: &Arc<AppState>,
+        id: &str,
+        fetched: SyncFetch,
+    ) -> anyhow::Result<SyncCommitOutcome> {
+        let _admission = state.admission_lock.lock().await;
+        sync_commit(state, id, fetched).await
+    }
+
+    async fn commit_snapshot(
+        state: &Arc<AppState>,
+        id: &str,
+        entries: &[Entry],
+        body: Option<String>,
+        now: i64,
+    ) -> anyhow::Result<SyncCommitOutcome> {
+        let fetched = fetched_snapshot(state, id, entries, body, now);
+        commit_fetched(state, id, fetched).await
+    }
+
+    #[test]
+    fn split_defers_new_and_url_change_but_not_exempt_or_fixed() {
+        let mut config = config_with_source();
+        config.quality.enabled = true;
+        let mut source = source();
+        source.quality_groups.insert("免检".into(), false);
+        config.playlist.sources[0] = source.clone();
+        let old_entries = vec![
+            entry("B", "组", "b", "http://up/b-old.m3u8"),
+            entry("D", "组", "d", "http://up/d.m3u8"),
+        ];
+        run(&mut config, &source, &old_entries);
+        for group in &mut config.groups {
+            for channel in &mut group.channels {
+                if channel.name == "D" {
+                    channel.sync_follow = false;
+                }
+            }
+        }
+        let new_entries = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("B", "组", "b", "http://up/b-new.m3u8"),
+            entry("C", "免检", "c", "http://up/c.m3u8"),
+            entry("D", "组", "d", "http://up/d.m3u8"),
+        ];
+        let planned = plan(&config, &source, &new_entries);
+        let paired = pair_source_channels(&config, &source.id, &planned);
+        let plan_hash = identity::plan_hash(&config, &source);
+        let now = 10_000i64;
+        let source_state = source_state_for(&config, &source, 3, now);
+        let ctx = SplitContext {
+            config: &config,
+            source: &source,
+            plan: &planned,
+            state: &source_state,
+            plan_hash: &plan_hash,
+            ffprobe_ready: false,
+            now,
+        };
+        let outcome = split_plan(&ctx, &paired).expect("split 应成功");
+
+        let key_of = |name: &str| {
+            planned
+                .channels
+                .iter()
+                .find(|channel| channel.name == name)
+                .expect("计划频道应存在")
+                .key
+                .clone()
+        };
+        let a_key = key_of("A");
+        let b_key = key_of("B");
+        let c_key = key_of("C");
+        let d_key = key_of("D");
+        assert_eq!(outcome.pending.len(), 2, "{:?}", outcome.pending);
+        assert_eq!(outcome.plan.channels.len(), planned.channels.len());
+
+        let item_a = outcome
+            .pending
+            .iter()
+            .find(|row| row.planned_key == a_key)
+            .expect("A 应延迟");
+        assert_eq!(item_a.kind, PendingKind::New);
+        assert!(item_a.existing_gid.is_empty());
+        assert!(item_a.existing_cid.is_empty());
+        assert!(item_a.existing_key.is_empty());
+        assert_eq!(item_a.state, PendingState::AwaitingProbe);
+        assert_eq!(item_a.next_due, now + LEASE_SECS);
+        assert_eq!(item_a.attempts, 0);
+        assert_eq!(item_a.guard_scope, GuardScope::Source);
+        assert_eq!(item_a.generation, 3);
+        assert_eq!(item_a.plan_hash, plan_hash);
+        assert_eq!(item_a.payload_version, 1);
+        assert_eq!(item_a.candidate_fingerprint.len(), 64);
+        let payload_a: PendingPayload =
+            serde_json::from_str(&item_a.payload).expect("A 载荷应合法");
+        assert_eq!(payload_a.channel.key, a_key);
+
+        let old_b = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter().map(move |channel| (group, channel)))
+            .find(|(_, channel)| channel.name == "B")
+            .expect("旧 B 应存在");
+        let item_b = outcome
+            .pending
+            .iter()
+            .find(|row| row.planned_key == b_key)
+            .expect("B 应延迟");
+        assert_eq!(item_b.kind, PendingKind::UrlChange);
+        assert_eq!(item_b.existing_gid, old_b.0.id);
+        assert_eq!(item_b.existing_cid, old_b.1.id);
+        assert_eq!(item_b.existing_key, old_b.1.source_key);
+        assert_eq!(
+            item_b.existing_url_hash,
+            crate::quality::admission::url_hash_hex(&old_b.1.url)
+        );
+        assert_eq!(item_b.state, PendingState::AwaitingProbe);
+        assert_eq!(item_b.next_due, now + LEASE_SECS);
+        assert_eq!(item_b.attempts, 0);
+        assert_eq!(item_b.generation, 3);
+        assert_eq!(item_b.plan_hash, plan_hash);
+        assert_eq!(item_b.payload_version, 1);
+
+        assert!(outcome.pending.iter().all(|row| row.planned_key != c_key));
+        assert!(outcome.pending.iter().all(|row| row.planned_key != d_key));
+        assert!(outcome.hold.holds_planned(&a_key));
+        assert!(outcome.hold.holds_planned(&b_key));
+        assert!(!outcome.hold.holds_planned(&c_key));
+        assert!(!outcome.hold.holds_planned(&d_key));
+        assert!(outcome
+            .hold
+            .contains_existing(&old_b.0.id, &old_b.1.id, &old_b.1.source_key));
+        let old_d = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter().map(move |channel| (group, channel)))
+            .find(|(_, channel)| channel.name == "D")
+            .expect("旧 D 应存在");
+        assert!(!outcome
+            .hold
+            .contains_existing(&old_d.0.id, &old_d.1.id, &old_d.1.source_key));
+    }
+
+    #[test]
+    fn split_replacement_map_turns_rename_into_url_change_and_holds_old() {
+        let mut config = config_with_source();
+        config.quality.enabled = true;
+        let source = source();
+        let old_entries = vec![Entry {
+            name: "旧名".into(),
+            url: "http://up/old.m3u8".into(),
+            group_title: Some("组".into()),
+            ..Entry::default()
+        }];
+        run(&mut config, &source, &old_entries);
+        let old_group_id = config.groups[0].id.clone();
+        let old_cid = config.groups[0].channels[0].id.clone();
+        let old_key = config.groups[0].channels[0].source_key.clone();
+        let new_entries = vec![Entry {
+            name: "新名".into(),
+            url: "http://up/new.m3u8".into(),
+            group_title: Some("组".into()),
+            ..Entry::default()
+        }];
+        let planned = plan(&config, &source, &new_entries);
+        let paired = pair_source_channels(&config, &source.id, &planned);
+        assert!(paired.iter().all(Option::is_none), "改名候选不应配对");
+        let plan_hash = identity::plan_hash(&config, &source);
+        let now = 20_000i64;
+        let source_state = source_state_for(&config, &source, 2, now);
+        let ctx = SplitContext {
+            config: &config,
+            source: &source,
+            plan: &planned,
+            state: &source_state,
+            plan_hash: &plan_hash,
+            ffprobe_ready: false,
+            now,
+        };
+        let outcome = split_plan(&ctx, &paired).expect("split 应成功");
+
+        assert_eq!(outcome.pending.len(), 1);
+        let planned_key = planned.channels[0].key.clone();
+        let row = &outcome.pending[0];
+        assert_eq!(row.kind, PendingKind::UrlChange);
+        assert_eq!(row.existing_gid, old_group_id);
+        assert_eq!(row.existing_cid, old_cid);
+        assert_eq!(row.existing_key, old_key);
+        assert_eq!(
+            row.existing_url_hash,
+            crate::quality::admission::url_hash_hex("http://up/old.m3u8")
+        );
+        assert_eq!(row.planned_key, planned_key);
+        assert!(outcome
+            .hold
+            .contains_existing(&old_group_id, &old_cid, &old_key));
+        assert!(outcome.hold.holds_planned(&planned_key));
+        assert_eq!(
+            outcome
+                .replacements
+                .url_changes
+                .get(&planned_key)
+                .map(|reference| reference.source_key.as_str()),
+            Some(old_key.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_commit_generation_bumps_only_when_pending_changes() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let now = 30_000i64;
+        let entries_a = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        let first = commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now)
+            .await
+            .expect("首次同步");
+        assert_eq!(first.generation, 1);
+        assert!(first.pending_changed);
+        let state_row = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态应创建");
+        assert_eq!(state_row.generation, 1);
+        assert_eq!(
+            state_row.plan_hash,
+            identity::plan_hash(&state.snapshot(), &state.snapshot().playlist.sources[0])
+        );
+        assert!(!state_row.incarnation.is_empty());
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 1);
+
+        let second = commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now + 10)
+            .await
+            .expect("同内容再同步");
+        assert_eq!(second.generation, 1);
+        assert!(!second.pending_changed);
+        let state_row = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态");
+        assert_eq!(state_row.generation, 1);
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 1);
+
+        let entries_ab = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("B", "组", "b", "http://up/b.m3u8"),
+        ];
+        let third = commit_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 20)
+            .await
+            .expect("新增频道同步");
+        assert_eq!(third.generation, 2);
+        assert!(third.pending_changed);
+        let state_row = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态");
+        assert_eq!(state_row.generation, 2);
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.generation == 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_immediate_apply_applies_only_non_deferred() {
+        let mut config = queue_config();
+        config
+            .playlist
+            .sources
+            .iter_mut()
+            .find(|source| source.id == "s1")
+            .unwrap()
+            .quality_groups
+            .insert("免检".into(), false);
+        let source = config.playlist.sources[0].clone();
+        let old_entries = vec![
+            entry("U", "组", "u", "http://up/u.m3u8"),
+            entry("B", "组", "b", "http://up/b-old.m3u8"),
+            entry("R", "组", "r", "http://up/r.m3u8"),
+        ];
+        run(&mut config, &source, &old_entries);
+        let old_b = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter().map(move |channel| (group, channel)))
+            .find(|(_, channel)| channel.name == "B")
+            .map(|(group, channel)| {
+                (
+                    group.id.clone(),
+                    channel.id.clone(),
+                    channel.source_key.clone(),
+                )
+            })
+            .expect("旧 B 应存在");
+        let old_r = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter().map(move |channel| (group, channel)))
+            .find(|(_, channel)| channel.name == "R")
+            .map(|(_, channel)| channel.source_key.clone())
+            .expect("旧 R 应存在");
+        let (state, dir) = queue_state_with(config).await;
+        let new_entries = vec![
+            entry("U", "组", "u", "http://up/u.m3u8"),
+            entry("B", "组", "b", "http://up/b-new.m3u8"),
+            entry("E", "免检", "e", "http://up/e.m3u8"),
+            entry("A", "延迟", "a", "http://up/a.m3u8"),
+        ];
+        let body = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"u\" group-title=\"组\",U\nhttp://up/u.m3u8\n",
+            "#EXTINF:-1 tvg-id=\"b\" group-title=\"组\",B\nhttp://up/b-new.m3u8\n",
+            "#EXTINF:-1 tvg-id=\"e\" group-title=\"免检\",E\nhttp://up/e.m3u8\n",
+            "#EXTINF:-1 tvg-id=\"a\" group-title=\"延迟\",A\nhttp://up/a.m3u8\n",
+        )
+        .to_string();
+        let now = 40_000i64;
+        let outcome = commit_snapshot(&state, "s1", &new_entries, Some(body.clone()), now)
+            .await
+            .expect("同步");
+        assert_eq!(outcome.pending_count, 2);
+        assert_eq!(outcome.source_removed, 1);
+
+        let snapshot = state.snapshot();
+        let current_hash = identity::plan_hash(&snapshot, &snapshot.playlist.sources[0]);
+        assert_eq!(
+            state
+                .task_store
+                .source_state("s1")
+                .unwrap()
+                .unwrap()
+                .plan_hash,
+            current_hash,
+            "源状态规划指纹必须等于提交后的配置"
+        );
+        assert!(
+            state
+                .task_store
+                .pending_for_source("s1")
+                .unwrap()
+                .iter()
+                .all(|row| row.plan_hash == current_hash),
+            "pending 规划指纹必须等于提交后的配置"
+        );
+        let channels: Vec<&Channel> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .filter(|channel| channel.source_id == "s1")
+            .collect();
+        assert!(channels.iter().any(|channel| channel.name == "U"));
+        assert!(channels.iter().any(|channel| channel.name == "E"));
+        assert!(!channels.iter().any(|channel| channel.name == "A"));
+        let channel_b = channels
+            .iter()
+            .find(|channel| channel.name == "B")
+            .expect("B 应保留");
+        assert_eq!(channel_b.url, "http://up/b-old.m3u8");
+        assert_eq!(channel_b.source_key, old_b.2);
+        assert!(!channels.iter().any(|channel| channel.name == "R"));
+
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.kind == PendingKind::New));
+        assert!(rows.iter().any(|row| row.kind == PendingKind::UrlChange));
+        let work = crate::quality::worker::build_admission_work(
+            &snapshot,
+            &snapshot.playlist.sources[0],
+            &rows,
+            Some(&body),
+            false,
+        )
+        .expect("构造准入工作");
+        match work {
+            crate::quality::worker::AdmissionWork::Items(items) => {
+                assert_eq!(items.len(), 2, "提交后正文应仍能构造准入工作项")
+            }
+            crate::quality::worker::AdmissionWork::NeedsResync => {
+                panic!("提交后正文不应要求重新同步")
+            }
+        }
+
+        let removed = state
+            .quality_store
+            .get(&format!("sync:s1:{old_r}"))
+            .unwrap()
+            .expect("R 应写 source_removed");
+        assert_eq!(removed.action, "source_removed");
+        assert_eq!(removed.source_generation, outcome.generation);
+        assert_eq!(removed.measured_at, now);
+        assert!(state
+            .quality_store
+            .get(&format!("sync:s1:{}", old_b.2))
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_repeated_after_immediate_apply_keeps_generation() {
+        let mut config = queue_config();
+        config
+            .playlist
+            .sources
+            .iter_mut()
+            .find(|source| source.id == "s1")
+            .unwrap()
+            .quality_groups
+            .insert("免检".into(), false);
+        let (state, dir) = queue_state_with(config).await;
+        let new_entries = vec![
+            entry("E", "免检", "e", "http://up/e.m3u8"),
+            entry("A", "延迟", "a", "http://up/a.m3u8"),
+        ];
+        let now = 45_000i64;
+        let first = commit_snapshot(&state, "s1", &new_entries, Some("body".into()), now)
+            .await
+            .expect("首次同步");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.pending_count, 1);
+        let second = commit_snapshot(&state, "s1", &new_entries, Some("body".into()), now + 10)
+            .await
+            .expect("重复同步");
+        assert_eq!(second.pending_count, 1);
+        assert!(
+            !second.pending_changed,
+            "立即应用后重复同步 pending 集合不应变化"
+        );
+        assert_eq!(second.generation, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_replans_with_latest_config_or_returns_conflict() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let now = 50_000i64;
+        let entries_a = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now)
+            .await
+            .expect("首次同步");
+        let entries_ab = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("B", "组", "b", "http://up/b.m3u8"),
+        ];
+        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 5);
+        let original_url = fetched.fetched_url.clone();
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sources[0].url = "http://up/changed.m3u8".into();
+                Ok(((), true))
+            })
+            .unwrap();
+        let before_db = serde_json::to_string(&state.config_store.load().unwrap()).unwrap();
+        let before_snapshot = serde_json::to_string(&*state.snapshot()).unwrap();
+        let before_pending = state.task_store.pending_for_source("s1").unwrap();
+        let before_state = state.task_store.source_state("s1").unwrap();
+        let error = commit_fetched(&state, "s1", fetched)
+            .await
+            .expect_err("URL 变化应返回冲突");
+        assert!(error.to_string().contains("源配置已变更"));
+        assert_eq!(
+            serde_json::to_string(&state.config_store.load().unwrap()).unwrap(),
+            before_db
+        );
+        assert_eq!(
+            serde_json::to_string(&*state.snapshot()).unwrap(),
+            before_snapshot
+        );
+        assert_eq!(
+            state.task_store.pending_for_source("s1").unwrap(),
+            before_pending
+        );
+        assert_eq!(state.task_store.source_state("s1").unwrap(), before_state);
+
+        // 恢复 URL，只改非规划字段 schedule：用最新配置提交。
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sources[0].url = original_url;
+                config.playlist.sources[0].schedule = "daily".into();
+                Ok(((), true))
+            })
+            .unwrap();
+        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 10);
+        let outcome = commit_fetched(&state, "s1", fetched)
+            .await
+            .expect("非规划字段变更应提交");
+        assert_eq!(outcome.generation, 2);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.playlist.sources[0].schedule, "daily");
+        assert_eq!(
+            state.config_store.load().unwrap().unwrap().playlist.sources[0].schedule,
+            "daily"
+        );
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_replans_planning_fields_from_latest_config() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let now = 52_000i64;
+        let entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()), now);
+        assert_eq!(fetched.plan.groups[0].name, "组");
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sources[0].group_prefix = "前缀".into();
+                Ok(((), true))
+            })
+            .unwrap();
+        commit_fetched(&state, "s1", fetched)
+            .await
+            .expect("规划字段变化应重新规划");
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        let payload: PendingPayload = serde_json::from_str(&rows[0].payload).expect("载荷应合法");
+        assert_eq!(payload.group.name, "前缀组");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_enqueues_admission_sync_with_generation_and_body() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let now = 60_000i64;
+        let entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        let body = "#EXTM3U\n#EXTINF:-1,A\nhttp://up/a.m3u8\n".to_string();
+        let outcome = commit_snapshot(&state, "s1", &entries, Some(body.clone()), now)
+            .await
+            .expect("同步");
+        let slot = SlotKey::Source("s1".into());
+        let queue_snapshot = state.quality_queue.snapshot(now);
+        assert_eq!(queue_snapshot.queued, 1);
+        assert_eq!(queue_snapshot.slots.len(), 1);
+        assert_eq!(queue_snapshot.slots[0].slot, slot);
+        assert_eq!(
+            queue_snapshot.slots[0].queued_kinds,
+            vec![crate::quality::queue::TaskKind::AdmissionSync]
+        );
+        let state_row = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态");
+        assert_eq!(
+            state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|s| s.gate_phase.as_str()),
+            Some("queued")
+        );
+        let dispatched = state.quality_queue.try_dispatch(now).expect("应派发任务");
+        let task = &dispatched.task;
+        assert_eq!(task.kind, crate::quality::queue::TaskKind::AdmissionSync);
+        assert_eq!(
+            task.key,
+            crate::quality::queue::TaskKey::AdmissionSync(slot.clone())
+        );
+        assert_eq!(task.source_id.as_deref(), Some("s1"));
+        assert_eq!(task.incarnation, state_row.incarnation);
+        assert_eq!(task.generation, outcome.generation);
+        assert_eq!(task.body.as_deref(), Some(body.as_str()));
+        assert!(!task.body_lazy);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 正文超过队列预算时由队列置为 lazy。
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let oversized = "x".repeat(crate::quality::queue::MAX_QUEUED_BODY_BYTES.saturating_add(1));
+        let outcome = commit_snapshot(&state, "s1", &entries, Some(oversized), now)
+            .await
+            .expect("同步");
+        assert_eq!(outcome.pending_count, 1);
+        let dispatched = state.quality_queue.try_dispatch(now).expect("应派发任务");
+        assert!(dispatched.task.body.is_none());
+        assert!(dispatched.task.body_lazy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_with_no_pending_does_not_enqueue_admission_task() {
+        let mut config = queue_config();
+        let source = config.playlist.sources[0].clone();
+        let entries = vec![entry("O", "组", "o", "http://up/o.m3u8")];
+        run(&mut config, &source, &entries);
+        let (state, dir) = queue_state_with(config).await;
+        let now = 70_000i64;
+        let slot = SlotKey::Source("s1".into());
+        state.quality_queue.enqueue(
+            Task::admission_sync(slot, "s1", "old", 9, Some("old".into()), false, now),
+            now,
+        );
+        assert_eq!(state.quality_queue.snapshot(now).queued, 1);
+        let outcome = commit_snapshot(&state, "s1", &entries, Some("body".into()), now)
+            .await
+            .expect("同步");
+        assert_eq!(outcome.pending_count, 0);
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        let snapshot = state.quality_queue.snapshot(now);
+        assert_eq!(snapshot.queued, 0);
+        assert_eq!(snapshot.running, 0);
+        assert_eq!(
+            state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|s| s.gate_phase.as_str()),
+            Some("done")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn serve_queue_playlist() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let list_body =
+            format!("#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"组\",A\n{base}/media.m3u8\n");
+        let app = axum::Router::new()
+            .route(
+                "/list.m3u8",
+                axum::routing::get(move || {
+                    let body = list_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/media.m3u8",
+                axum::routing::get(|| async { "#EXTM3U\n#EXT-X-ENDLIST\n" }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn queue_enabled_default_is_true_and_false_uses_legacy_gate() {
+        assert!(Config::default().quality.queue_enabled);
+        let base = serve_queue_playlist().await;
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = false;
+        config.quality.probe_mode = "reachability".into();
+        let mut source = source();
+        source.url = format!("{base}/list.m3u8");
+        config.playlist.sources.push(source);
+        let (state, dir) = queue_state_with(config).await;
+        let report = sync_source(&state, "s1", false).await.expect("同步");
+        assert!(!report.blocked);
+        assert_eq!(report.gate_admitted, 1, "{report:?}");
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        let now = crate::schedule::now_epoch();
+        assert_eq!(state.quality_queue.snapshot(now).queued, 0);
+        let snapshot = state.snapshot();
+        let channel = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.name == "A")
+            .expect("旧门控应立即写入频道");
+        assert_eq!(channel.url, format!("{base}/media.m3u8"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_source_queue_mode_enqueues_pending_and_body() {
+        let base = serve_queue_playlist().await;
+        let mut config = queue_config();
+        config.playlist.sources[0].url = format!("{base}/list.m3u8");
+        let (state, dir) = queue_state_with(config).await;
+        let report = sync_source(&state, "s1", false).await.expect("同步");
+        assert!(!report.blocked);
+        assert_eq!(report.gate_admitted, 0);
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, PendingKind::New);
+        let snapshot = state.snapshot();
+        assert!(snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.source_id != "s1"));
+        let now = crate::schedule::now_epoch();
+        assert_eq!(state.quality_queue.snapshot(now).queued, 1);
+        assert_eq!(
+            state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|s| s.gate_phase.as_str()),
+            Some("queued")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
