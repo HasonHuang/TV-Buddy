@@ -1806,13 +1806,16 @@ mod tests {
             Ok(value)
         }
 
+        /// 绕过配置联动钩子直接改内存与库内配置。
+        ///
+        /// 提交复核测试需要构造「钩子未处理」的配置漂移场景，
+        /// 否则 Task 13 钩子会先清理 pending/账本，无法验证提交阶段复核。
         async fn update_config(&self, change: impl FnOnce(&mut Config)) {
             self.state
-                .mutate_admission(&[], |config| {
+                .commit_quality_config_tx(|_tx, config| {
                     change(config);
-                    Ok(Vec::new())
+                    Ok(((), true))
                 })
-                .await
                 .expect("更新配置");
         }
 

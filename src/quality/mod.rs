@@ -7,6 +7,7 @@ pub mod commit;
 pub mod engine;
 pub mod exempt;
 pub mod gate;
+pub mod hooks;
 pub mod identity;
 pub mod probe;
 pub mod queue;

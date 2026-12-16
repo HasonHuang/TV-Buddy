@@ -6,6 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::model::{ChannelOverride, Config, NameRule, PlaylistSource};
+use crate::quality::task_store::{PendingPayload, PendingRow};
 
 /// 当前 pending 载荷版本。
 pub const PENDING_PAYLOAD_VERSION: u32 = 1;
@@ -79,6 +80,39 @@ pub fn candidate_fingerprint(input: &FingerprintInput<'_>) -> String {
     let mut payload = b"quality-ledger:v1".to_vec();
     payload.extend_from_slice(&fields);
     sha256_hex(&payload)
+}
+
+/// 按当前配置重新计算 pending 候选指纹。
+///
+/// 源不存在、载荷缺少 URL 变化旧频道或构造失败时返回空串。
+pub fn pending_candidate_fingerprint(
+    config: &Config,
+    pending: &PendingRow,
+    payload: &PendingPayload,
+    ffprobe_ready: bool,
+) -> String {
+    let Some(source) = config
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == pending.source_id)
+    else {
+        return String::new();
+    };
+    let Ok(Some(candidate)) =
+        crate::quality::worker::pending_candidate(config, source, pending, payload)
+    else {
+        return String::new();
+    };
+    let key = identity_key(pending.kind, &pending.planned_key, &pending.existing_key);
+    crate::quality::worker::candidate_fingerprint_for(
+        &pending.source_id,
+        &pending.incarnation,
+        key,
+        &candidate,
+        config,
+        ffprobe_ready,
+    )
 }
 
 /// 按 pending 类型选择身份键。判定前身份保持稳定。

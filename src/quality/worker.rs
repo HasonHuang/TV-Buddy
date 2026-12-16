@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    config::model::{Config, PlaylistSource, ProxyCfg},
+    config::model::{Config, Group, PlaylistSource, ProxyCfg},
     http::routes::stream as stream_headers,
     m3u,
     quality::{
@@ -1151,13 +1151,35 @@ fn group_matches_without_quality(
         && planned.count == stored.count
 }
 
-pub(crate) fn work_item_from_payload(
+/// 定位 pending 的目标分组。缺少同步标记时退回显式 id 或同来源同名分组。
+fn pending_target_group<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+    planned: &subscription::PlannedGroup,
+) -> Option<&'a Group> {
+    if let Some(index) = subscription::find_target_group(&config.groups, source, planned) {
+        return Some(&config.groups[index]);
+    }
+    if !planned.merge_id.is_empty() {
+        if let Some(group) = config.group(&planned.merge_id) {
+            return Some(group);
+        }
+    }
+    config.groups.iter().find(|group| {
+        group.origin == "sync"
+            && group.source_id == source.id
+            && (group.name == planned.name
+                || (!planned.original.is_empty() && group.source_group == planned.original))
+    })
+}
+
+/// 由 pending 载荷构造当前配置下的候选。缺少 URL 变化旧频道时返回 `None`。
+pub(crate) fn pending_candidate(
     config: &Config,
     source: &PlaylistSource,
     row: &PendingRow,
-    payload: PendingPayload,
-    ffprobe_ready: bool,
-) -> anyhow::Result<Option<WorkItem>> {
+    payload: &PendingPayload,
+) -> anyhow::Result<Option<Candidate>> {
     let planned = &payload.channel;
     let planned_group = &payload.group;
     let existing = if row.kind == PendingKind::UrlChange {
@@ -1168,8 +1190,7 @@ pub(crate) fn work_item_from_payload(
     } else {
         None
     };
-    let target = subscription::find_target_group(&config.groups, source, planned_group)
-        .map(|index| &config.groups[index]);
+    let target = pending_target_group(config, source, planned_group);
     let mut rules = candidate_rules(config, source, existing, target);
     if row.kind == PendingKind::UrlChange {
         if let Some((group, channel)) = existing {
@@ -1206,7 +1227,7 @@ pub(crate) fn work_item_from_payload(
         ),
         None => header_pairs(&planned.headers),
     };
-    let candidate = Candidate {
+    Ok(Some(Candidate {
         key: row.planned_key.clone(),
         scope: CandidateScope::Sync,
         source_id: source.id.clone(),
@@ -1231,6 +1252,18 @@ pub(crate) fn work_item_from_payload(
             .is_some_and(|(group, channel)| config.offline_on_fail_for(&group.id, &channel.id)),
         interval_secs: config.quality.interval_hours.saturating_mul(3_600),
         previous_first_fail_at: None,
+    }))
+}
+
+pub(crate) fn work_item_from_payload(
+    config: &Config,
+    source: &PlaylistSource,
+    row: &PendingRow,
+    payload: PendingPayload,
+    ffprobe_ready: bool,
+) -> anyhow::Result<Option<WorkItem>> {
+    let Some(candidate) = pending_candidate(config, source, row, &payload)? else {
+        return Ok(None);
     };
     let identity_key =
         identity::identity_key(row.kind, &row.planned_key, &row.existing_key).to_string();

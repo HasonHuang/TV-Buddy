@@ -375,10 +375,19 @@ impl AppState {
         let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut out = MutationOutput::default();
-        // 钩子调用点（Task 13）：以 `mode` 对比 `old` 与 `next`，
-        // 调用 quality::hooks::apply_config_effects 并合并副作用到 `out`。
-        // 钩子可以修改 `next`（flush）。
-        let _ = (&old, &mut next, mode, ffprobe_ready, &mut out);
+        let now = crate::schedule::now_epoch();
+        let mut effects = crate::quality::hooks::apply_config_effects(
+            &tx,
+            crate::quality::hooks::HookContext {
+                old: &old,
+                new: &mut next,
+                mode,
+                now,
+                ffprobe_ready,
+            },
+        )?;
+        out.results.append(&mut effects.results);
+        out.delete_keys.append(&mut effects.delete_keys);
         for key in &out.delete_keys {
             self.quality_store.delete_tx(&tx, key)?;
         }
@@ -392,10 +401,7 @@ impl AppState {
         drop(_write);
         // 先替换快照，再执行提交后守卫回调。
         self.replace(next.clone());
-        // 提交后守卫回调调用点（Task 13）：事务已提交、连接锁与写锁已释放、
-        // 快照已替换且仍持有 admission_lock 时，调用
-        // quality::hooks::apply_post_commit(self, &effects, &next)。
-        let _ = &next;
+        crate::quality::hooks::apply_post_commit(self, &effects, &next);
         Ok(true)
     }
 
@@ -678,10 +684,20 @@ impl AppState {
         };
         let mut next = old.clone();
         let mut out = change(&mut next)?;
-        // 钩子调用点（Task 13）：保存前以 `old`、`next`、`mode`、`ffprobe_ready`
-        // 调用 quality::hooks::apply_config_effects，合并副作用到 `out`。
-        // `next` 可能被钩子修改（flush），保存必须发生在钩子之后。
-        let _ = (&old, mode, ffprobe_ready, &mut out);
+        // 钩子在事务内对比 `old` 与 `next`，更新 pending/账本/源状态并返回结果。
+        let now = crate::schedule::now_epoch();
+        let mut effects = crate::quality::hooks::apply_config_effects(
+            &tx,
+            crate::quality::hooks::HookContext {
+                old: &old,
+                new: &mut next,
+                mode,
+                now,
+                ffprobe_ready,
+            },
+        )?;
+        out.results.append(&mut effects.results);
+        out.delete_keys.append(&mut effects.delete_keys);
         // 落库只归一化一次。用实际保存的配置替换快照，避免内存与数据库不一致。
         let (new_revision, saved) = self.config_store.save_tx(&tx, &next)?;
         for key in &out.delete_keys {
@@ -697,10 +713,9 @@ impl AppState {
         drop(write_guard);
         // 先替换快照，再执行提交后守卫回调。
         self.replace(saved.clone());
-        // 提交后守卫回调调用点（Task 13）：事务已提交、连接锁与写锁已释放、
-        // 快照已替换且仍持有 admission_lock 时，调用
-        // quality::hooks::apply_post_commit(self, &effects, &saved)。
-        // `saved` 保留到回调之后，供 Task 13 传入已保存配置。
+        // 事务已提交、连接锁与写锁已释放、快照已替换且仍持有 admission_lock。
+        crate::quality::hooks::apply_post_commit(self, &effects, &saved);
+        // `saved` 保留到回调之后，供注入回调观察已保存配置。
         post_commit(&saved);
         Ok((new_revision, out.results))
     }
@@ -1314,6 +1329,20 @@ mod tests {
                 ..QualityResult::default()
             })
             .unwrap();
+        let queued_at = crate::schedule::now_epoch();
+        let task = crate::quality::queue::Task::admission_sync(
+            crate::quality::queue::SlotKey::Source("s1".into()),
+            "s1",
+            "inc",
+            1,
+            None,
+            false,
+            queued_at,
+        );
+        assert_eq!(
+            state.quality_queue.enqueue(task, queued_at),
+            crate::quality::queue::EnqueueOutcome::Queued
+        );
         let mut next = before.clone();
         next.server.bind = "127.0.0.1:1".into();
         let stale = state
@@ -1331,6 +1360,356 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].planned_key, "k1");
         assert!(state.quality_store.get("sync:s1:k1").unwrap().is_some());
+        assert_eq!(
+            state.quality_queue.snapshot(queued_at).queued,
+            1,
+            "版本冲突不得运行提交后取消"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn hook_test_config() -> Config {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config
+            .playlist
+            .sources
+            .push(crate::config::model::PlaylistSource {
+                id: "s1".into(),
+                name: "s1".into(),
+                url: "http://up/list.m3u".into(),
+                enabled: true,
+                mode: "sync".into(),
+                ..crate::config::model::PlaylistSource::default()
+            });
+        config
+            .playlist
+            .sources
+            .push(crate::config::model::PlaylistSource {
+                id: "s2".into(),
+                name: "s2".into(),
+                url: "http://up/list2.m3u".into(),
+                enabled: true,
+                mode: "sync".into(),
+                ..crate::config::model::PlaylistSource::default()
+            });
+        config
+    }
+
+    fn hook_test_pending(now: i64) -> crate::quality::task_store::NewPending {
+        use crate::quality::identity::PENDING_PAYLOAD_VERSION;
+        let payload = crate::quality::task_store::PendingPayload {
+            channel: crate::subscription::PlannedChannel {
+                key: "k1".into(),
+                id_base: "id-k1".into(),
+                name: "频道k1".into(),
+                source_name: "频道k1".into(),
+                rule_key: format!("url:{}", crate::naming::address_hash("http://up/k1.m3u8")),
+                output_hidden: false,
+                url: "http://up/k1.m3u8".into(),
+                source_group: "新组".into(),
+                target: "group:新组".into(),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo: None,
+                headers: Vec::new(),
+                dash: false,
+            },
+            group: crate::subscription::PlannedGroup {
+                original: "新组".into(),
+                target: "group:新组".into(),
+                name: "新组".into(),
+                merge_id: String::new(),
+                count: 1,
+                quality: None,
+            },
+        };
+        crate::quality::task_store::NewPending {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: crate::quality::identity::PendingKind::New,
+            existing_gid: String::new(),
+            existing_cid: String::new(),
+            existing_key: String::new(),
+            existing_url_hash: String::new(),
+            planned_key: "k1".into(),
+            candidate_fingerprint: "fp".into(),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).unwrap(),
+            plan_hash: "plan".into(),
+            state: crate::quality::task_store::PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: crate::quality::task_store::GuardScope::Source,
+            next_due: now,
+        }
+    }
+
+    fn seed_hook_state(state: &AppState, inc: &str, generation: u64) {
+        let config = state.snapshot();
+        let now = crate::schedule::now_epoch();
+        let mut conn = state.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        let source = config.playlist.sources[0].clone();
+        let plan_hash = crate::quality::identity::plan_hash(&config, &source);
+        crate::quality::task_store::TaskStore::put_source_state_tx(
+            &tx,
+            &crate::quality::task_store::SourceState {
+                source_id: "s1".into(),
+                incarnation: inc.into(),
+                generation,
+                plan_hash,
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+        crate::quality::task_store::TaskStore::replace_source_pending_tx(
+            &tx,
+            "s1",
+            &[hook_test_pending(now)],
+        )
+        .unwrap();
+        crate::quality::task_store::TaskStore::ledger_put_tx(
+            &tx,
+            &crate::quality::task_store::LedgerRow {
+                source_id: "s1".into(),
+                incarnation: inc.into(),
+                candidate_fingerprint: "fp".into(),
+                source_key: "k1".into(),
+                url_hash: "url".into(),
+                rule_hash: "rule".into(),
+                probe_fingerprint: "probe".into(),
+                status: crate::quality::task_store::LedgerStatus::Measured,
+                attempts: 0,
+                checked_at: now,
+                next_check_at: 0,
+                measurement: "{}".into(),
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn enqueue_source_task(state: &AppState, source_id: &str) {
+        let now = crate::schedule::now_epoch();
+        let task = crate::quality::queue::Task::admission_sync(
+            crate::quality::queue::SlotKey::Source(source_id.into()),
+            source_id,
+            "inc",
+            1,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(
+            state.quality_queue.enqueue(task, now),
+            crate::quality::queue::EnqueueOutcome::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn quality_disable_hook_flushes_pending_and_persists_results() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        enqueue_source_task(&state, "s1");
+        let before = crate::schedule::now_epoch();
+        state
+            .mutate(|config| {
+                config.quality.enabled = false;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let snapshot = state.snapshot();
+        assert!(!snapshot.quality.enabled);
+        let added = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.source_id == "s1" && channel.source_key == "k1")
+            .expect("flush 候选写入配置快照");
+        assert!(!added.id.is_empty());
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(saved
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k1"));
+        let result = state
+            .quality_store
+            .get("sync:s1:k1")
+            .unwrap()
+            .expect("flush 结果落库");
+        assert_eq!(result.action, "admitted");
+        assert!(result.ok);
+        assert!(result.measured_at >= before);
+        assert!(!result.cached);
+        assert_eq!(result.attempts, 0);
+        assert_eq!(result.guard_scope, "source");
+        let after_state = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态");
+        assert_eq!(after_state.generation, 2);
+        assert_eq!(result.source_generation, 2);
+        assert!(state.task_store.all_pending().unwrap().is_empty());
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_none());
+        assert_eq!(state.quality_queue.snapshot(before).queued, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn url_replacement_cancels_only_affected_source_tasks_after_commit() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        enqueue_source_task(&state, "s1");
+        enqueue_source_task(&state, "s2");
+        state
+            .mutate(|config| {
+                config.playlist.sources[0].url = "http://up/other.m3u".into();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_ne!(after.incarnation, "inc");
+        assert_eq!(after.generation, 1);
+        assert!(after.resync_due > 0);
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_none());
+        let snapshot = state.quality_queue.snapshot(crate::schedule::now_epoch());
+        assert_eq!(snapshot.slots.len(), 1, "只保留未受影响源的排队任务");
+        assert_eq!(
+            snapshot.slots[0].slot,
+            crate::quality::queue::SlotKey::Source("s2".into())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_config_write_rolls_back_hook_state_and_keeps_queue() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        enqueue_source_task(&state, "s1");
+        let error = state
+            .mutate(|config| {
+                config.playlist.sources[0].url = "http://up/other.m3u".into();
+                config.server.bind = String::new();
+                Ok(())
+            })
+            .await
+            .expect_err("无效配置必须回滚");
+        assert!(!error.to_string().is_empty());
+        assert_eq!(
+            state.snapshot().playlist.sources[0].url,
+            "http://up/list.m3u"
+        );
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_eq!(after.incarnation, "inc");
+        assert_eq!(after.generation, 1);
+        assert_eq!(state.task_store.pending_for_source("s1").unwrap().len(), 1);
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state
+                .quality_queue
+                .snapshot(crate::schedule::now_epoch())
+                .queued,
+            1,
+            "事务回滚不得运行提交后取消"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reload_from_db_applies_config_hook_effects() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        let mut external = (*state.snapshot()).clone();
+        external.playlist.sources[0].url = "http://up/external.m3u".into();
+        state.config_store.save(&external).unwrap();
+        assert!(state.reload_from_db().await.unwrap());
+        assert_eq!(
+            state.snapshot().playlist.sources[0].url,
+            "http://up/external.m3u"
+        );
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_ne!(after.incarnation, "inc");
+        assert_eq!(after.generation, 1);
+        assert!(after.resync_due > 0);
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
