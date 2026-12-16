@@ -369,6 +369,7 @@ pub async fn disable_source(
         removed
             .iter()
             .map(|(gid, group_name, cid, name, source_key, url_hash, url)| {
+                let checked_at = crate::schedule::now_epoch();
                 crate::quality::store::QualityResult {
                     key: format!("sync:{id}:{source_key}"),
                     scope: "sync".into(),
@@ -383,7 +384,12 @@ pub async fn disable_source(
                     action: "removed".into(),
                     reason: "source_disabled".into(),
                     ok: false,
-                    checked_at: crate::schedule::now_epoch(),
+                    checked_at,
+                    measured_at: checked_at,
+                    cached: false,
+                    source_generation: 0,
+                    attempts: 0,
+                    guard_scope: "source".into(),
                     ..Default::default()
                 }
             })
@@ -541,6 +547,11 @@ pub async fn delete_source(
                         reason: "source_removed".into(),
                         ok: true,
                         checked_at: now,
+                        measured_at: now,
+                        cached: false,
+                        source_generation: 0,
+                        attempts: 0,
+                        guard_scope: "source".into(),
                         ..Default::default()
                     });
                 } else {
@@ -559,6 +570,11 @@ pub async fn delete_source(
                         reason: "source_removed".into(),
                         ok: false,
                         checked_at: now,
+                        measured_at: now,
+                        cached: false,
+                        source_generation: 0,
+                        attempts: 0,
+                        guard_scope: "source".into(),
                         ..Default::default()
                     });
                 }

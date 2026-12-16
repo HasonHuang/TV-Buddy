@@ -1267,6 +1267,7 @@ pub async fn sync_locked(
                     // 同键覆盖会丢失真实原因与指标。
                     continue;
                 }
+                let checked_at = now_secs() as i64;
                 results.push(QualityResult {
                     key,
                     scope: "sync".into(),
@@ -1281,7 +1282,12 @@ pub async fn sync_locked(
                     action: "source_removed".into(),
                     reason: "source_removed".into(),
                     ok: false,
-                    checked_at: now_secs() as i64,
+                    checked_at,
+                    measured_at: checked_at,
+                    cached: false,
+                    source_generation: 0,
+                    attempts: 0,
+                    guard_scope: "source".into(),
                     ..QualityResult::default()
                 });
                 gate_stats.source_removed += 1;

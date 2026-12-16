@@ -806,6 +806,11 @@ fn result_for(
         run_id: String::new(),
         updated_at_ms: 0,
         url: candidate.url.clone(),
+        measured_at: now,
+        cached: false,
+        source_generation: 0,
+        attempts: 0,
+        guard_scope: "source".into(),
     }
 }
 
@@ -1613,6 +1618,7 @@ mod tests {
                     action: "removal_paused".into(),
                     next_check_at: next,
                     checked_at: 1,
+                    measured_at: 1,
                     rule_hash: rule_hash(&rules, &probe),
                     ..QualityResult::default()
                 })
@@ -1636,6 +1642,7 @@ mod tests {
                 action: "removal_paused".into(),
                 next_check_at: 200,
                 checked_at: 2,
+                measured_at: 2,
                 rule_hash: rule_hash(&rules, &probe),
                 ..QualityResult::default()
             })

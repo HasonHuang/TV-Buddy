@@ -435,6 +435,11 @@ fn result_for(
         run_id: String::new(),
         updated_at_ms: 0,
         url: candidate.url.clone(),
+        measured_at: now,
+        cached: false,
+        source_generation: 0,
+        attempts: 0,
+        guard_scope: "source".into(),
     }
 }
 
