@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::model::{ChannelOverride, Config, NameRule, PlaylistSource};
+use crate::config::model::{Channel, ChannelOverride, Config, Group, NameRule, PlaylistSource};
 use crate::quality::task_store::{PendingPayload, PendingRow};
+use crate::subscription::PlannedGroup;
 
 /// 当前 pending 载荷版本。
 pub const PENDING_PAYLOAD_VERSION: u32 = 1;
@@ -176,7 +177,84 @@ struct ChannelProjection<'a> {
     url: &'a str,
 }
 
+/// 分组是否与源规划相关：归属该源、包含该源频道或被 `merge_into` 引用。
+pub(crate) fn related_group(group: &Group, source: &PlaylistSource) -> bool {
+    group.source_id == source.id
+        || group
+            .channels
+            .iter()
+            .any(|channel| channel.source_id == source.id)
+        || source
+            .merge_into
+            .values()
+            .any(|group_id| group_id == &group.id)
+}
+
+/// 定位 pending 的目标分组。缺少同步标记时退回显式 id 或同来源同名分组。
+pub(crate) fn pending_target_group<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+    planned: &PlannedGroup,
+) -> Option<&'a Group> {
+    if let Some(index) = crate::subscription::find_target_group(&config.groups, source, planned) {
+        return Some(&config.groups[index]);
+    }
+    if !planned.merge_id.is_empty() {
+        if let Some(group) = config.group(&planned.merge_id) {
+            return Some(group);
+        }
+    }
+    config.groups.iter().find(|group| {
+        group.origin == "sync"
+            && group.source_id == source.id
+            && (group.name == planned.name
+                || (!planned.original.is_empty() && group.source_group == planned.original))
+    })
+}
+
+/// 定位 URL 变化 pending 对应的现有频道。优先按 id，再按源内稳定键。
+pub(crate) fn locate_existing_channel<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+    row: &PendingRow,
+) -> Option<(&'a Group, &'a Channel)> {
+    if let Some(group) = config
+        .groups
+        .iter()
+        .find(|group| group.id == row.existing_gid)
+    {
+        if let Some(channel) = group
+            .channels
+            .iter()
+            .find(|channel| channel.id == row.existing_cid)
+        {
+            if (channel.source_id.is_empty() || channel.source_id == source.id)
+                && (row.existing_key.is_empty()
+                    || channel.source_key.is_empty()
+                    || channel.source_key == row.existing_key)
+            {
+                return Some((group, channel));
+            }
+        }
+    }
+    if !row.existing_key.is_empty() {
+        for group in &config.groups {
+            if let Some(channel) = group.channels.iter().find(|channel| {
+                !channel.source_id.is_empty()
+                    && channel.source_id == source.id
+                    && !channel.source_key.is_empty()
+                    && channel.source_key == row.existing_key
+            }) {
+                return Some((group, channel));
+            }
+        }
+    }
+    None
+}
+
 /// 计算规划相关配置的指纹。不含质量、调度、缓存与 worker 字段。
+///
+/// 只纳入该源自身的规划字段、全局过滤/名称规则与相关分组及该源频道。
 pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
     let projection = PlanProjection {
         source: SourceProjection {
@@ -205,6 +283,7 @@ pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
         groups: config
             .groups
             .iter()
+            .filter(|group| related_group(group, source))
             .map(|group| GroupProjection {
                 id: &group.id,
                 name: &group.name,
@@ -214,6 +293,7 @@ pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
                 channels: group
                     .channels
                     .iter()
+                    .filter(|channel| channel.source_id == source.id)
                     .map(|channel| ChannelProjection {
                         id: &channel.id,
                         source_id: &channel.source_id,
@@ -356,6 +436,76 @@ mod tests {
         let mut mapped = source.clone();
         mapped.group_map.insert("新闻".into(), "资讯".into());
         assert_ne!(plan_hash(&config, &mapped), base);
+    }
+
+    #[test]
+    fn plan_hash_is_scoped_to_source_groups_and_channels() {
+        use crate::config::model::{Channel, Group};
+        let mk_source = |id: &str| PlaylistSource {
+            id: id.into(),
+            url: format!("http://up/{id}.m3u"),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        };
+        let mk_channel = |source_id: &str, id: &str, url: &str| Channel {
+            id: id.into(),
+            source_id: source_id.into(),
+            source_key: format!("key-{id}"),
+            url: url.into(),
+            sync_follow: true,
+            ..Channel::default()
+        };
+        let mut config = Config::default();
+        let s1 = mk_source("s1");
+        let s2 = mk_source("s2");
+        config.playlist.sources.push(s1.clone());
+        config.playlist.sources.push(s2.clone());
+        config.groups.push(Group {
+            id: "g1".into(),
+            source_id: "s1".into(),
+            channels: vec![mk_channel("s1", "c1", "http://up/1.m3u8")],
+            ..Group::default()
+        });
+        config.groups.push(Group {
+            id: "g2".into(),
+            source_id: "s2".into(),
+            channels: vec![mk_channel("s2", "c2", "http://up/2.m3u8")],
+            ..Group::default()
+        });
+        config.groups.push(Group {
+            id: "manual".into(),
+            channels: vec![Channel {
+                id: "mc".into(),
+                url: "http://up/m.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let s1_hash = plan_hash(&config, &s1);
+        let s2_hash = plan_hash(&config, &s2);
+
+        let mut changed_s2 = config.clone();
+        changed_s2.groups[1].channels[0].url = "http://up/2-new.m3u8".into();
+        assert_eq!(plan_hash(&changed_s2, &s1), s1_hash);
+        assert_ne!(plan_hash(&changed_s2, &s2), s2_hash);
+
+        let mut changed_manual = config.clone();
+        changed_manual.groups[2].channels[0].url = "http://up/m-new.m3u8".into();
+        assert_eq!(plan_hash(&changed_manual, &s1), s1_hash);
+
+        let mut merged = config.clone();
+        merged.playlist.sources[0]
+            .merge_into
+            .insert("体育".into(), "g2".into());
+        let merged_hash = plan_hash(&merged, &merged.playlist.sources[0]);
+        assert_ne!(merged_hash, s1_hash);
+        let mut renamed_ref = merged.clone();
+        renamed_ref.groups[1].name = "改名".into();
+        assert_ne!(
+            plan_hash(&renamed_ref, &renamed_ref.playlist.sources[0]),
+            merged_hash,
+            "merge_into 引用的分组纳入本源规划哈希"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    config::model::{Config, Group, PlaylistSource, ProxyCfg},
+    config::model::{Config, PlaylistSource, ProxyCfg},
     http::routes::stream as stream_headers,
     m3u,
     quality::{
@@ -1112,34 +1112,6 @@ fn header_pairs(headers: &[serde_json::Value]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn locate_existing<'a>(
-    config: &'a Config,
-    source: &PlaylistSource,
-    row: &PendingRow,
-) -> Option<(
-    &'a crate::config::model::Group,
-    &'a crate::config::model::Channel,
-)> {
-    let group = config
-        .groups
-        .iter()
-        .find(|group| group.id == row.existing_gid)?;
-    let channel = group
-        .channels
-        .iter()
-        .find(|channel| channel.id == row.existing_cid)?;
-    if !channel.source_id.is_empty() && channel.source_id != source.id {
-        return None;
-    }
-    if !row.existing_key.is_empty()
-        && !channel.source_key.is_empty()
-        && channel.source_key != row.existing_key
-    {
-        return None;
-    }
-    Some((group, channel))
-}
-
 fn group_matches_without_quality(
     planned: &subscription::PlannedGroup,
     stored: &subscription::PlannedGroup,
@@ -1149,28 +1121,6 @@ fn group_matches_without_quality(
         && planned.name == stored.name
         && planned.merge_id == stored.merge_id
         && planned.count == stored.count
-}
-
-/// 定位 pending 的目标分组。缺少同步标记时退回显式 id 或同来源同名分组。
-fn pending_target_group<'a>(
-    config: &'a Config,
-    source: &PlaylistSource,
-    planned: &subscription::PlannedGroup,
-) -> Option<&'a Group> {
-    if let Some(index) = subscription::find_target_group(&config.groups, source, planned) {
-        return Some(&config.groups[index]);
-    }
-    if !planned.merge_id.is_empty() {
-        if let Some(group) = config.group(&planned.merge_id) {
-            return Some(group);
-        }
-    }
-    config.groups.iter().find(|group| {
-        group.origin == "sync"
-            && group.source_id == source.id
-            && (group.name == planned.name
-                || (!planned.original.is_empty() && group.source_group == planned.original))
-    })
 }
 
 /// 由 pending 载荷构造当前配置下的候选。缺少 URL 变化旧频道时返回 `None`。
@@ -1183,14 +1133,14 @@ pub(crate) fn pending_candidate(
     let planned = &payload.channel;
     let planned_group = &payload.group;
     let existing = if row.kind == PendingKind::UrlChange {
-        match locate_existing(config, source, row) {
+        match identity::locate_existing_channel(config, source, row) {
             Some(found) => Some(found),
             None => return Ok(None),
         }
     } else {
         None
     };
-    let target = pending_target_group(config, source, planned_group);
+    let target = identity::pending_target_group(config, source, planned_group);
     let mut rules = candidate_rules(config, source, existing, target);
     if row.kind == PendingKind::UrlChange {
         if let Some((group, channel)) = existing {

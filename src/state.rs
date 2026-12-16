@@ -368,8 +368,10 @@ impl AppState {
         let Some(mut next) = self.config_store.load()? else {
             return Ok(false);
         };
-        // 保持旧语义：签名开启但密钥为空时在内存补密钥。不写配置行。
+        // 保持旧语义：签名开启但密钥为空时在内存补密钥。
+        // 钩子未修改配置时不写配置行；flush 修改了配置时在同一事务内保存。
         crate::sign::ensure_secret(&mut next);
+        let before_hook = next.clone();
         let old = (*self.snapshot()).clone();
         let mode = ConfigWriteMode::Edit;
         let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
@@ -395,13 +397,20 @@ impl AppState {
         for (key, value) in &out.meta {
             self.quality_store.meta_set_tx(&tx, key, value)?;
         }
+        let saved = if crate::quality::hooks::config_equal(&before_hook, &next) {
+            None
+        } else {
+            let (_, saved) = self.config_store.save_tx(&tx, &next)?;
+            Some(saved)
+        };
         tx.commit()?;
         // 先释放连接锁与写锁，只保留 admission_lock。
         drop(conn);
         drop(_write);
+        let saved = saved.unwrap_or(next);
         // 先替换快照，再执行提交后守卫回调。
-        self.replace(next.clone());
-        crate::quality::hooks::apply_post_commit(self, &effects, &next);
+        self.replace(saved.clone());
+        crate::quality::hooks::apply_post_commit(self, &effects, &saved);
         Ok(true)
     }
 
@@ -1687,10 +1696,16 @@ mod tests {
         let mut external = (*state.snapshot()).clone();
         external.playlist.sources[0].url = "http://up/external.m3u".into();
         state.config_store.save(&external).unwrap();
+        let revision = state.config_store.load().unwrap().unwrap().revision;
         assert!(state.reload_from_db().await.unwrap());
         assert_eq!(
             state.snapshot().playlist.sources[0].url,
             "http://up/external.m3u"
+        );
+        assert_eq!(
+            state.config_store.load().unwrap().unwrap().revision,
+            revision,
+            "钩子未修改配置时 reload 不写配置行"
         );
         let after = state
             .task_store
@@ -1710,6 +1725,71 @@ mod tests {
             .ledger_get("s1", "inc", "fp")
             .unwrap()
             .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reload_quality_disabled_flushes_pending_and_saves_config() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        let mut external = (*state.snapshot()).clone();
+        external.quality.enabled = false;
+        state.config_store.save(&external).unwrap();
+        let before = state.config_store.load().unwrap().unwrap().revision;
+
+        assert!(state.reload_from_db().await.unwrap());
+
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(!saved.quality.enabled);
+        assert!(saved
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_id == "s1" && channel.source_key == "k1"));
+        assert!(
+            saved.revision > before,
+            "flush 修改配置时必须落库并递增版本"
+        );
+        assert!(state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k1"));
+        let result = state
+            .quality_store
+            .get("sync:s1:k1")
+            .unwrap()
+            .expect("flush 结果写入");
+        assert_eq!(result.action, "admitted");
+        assert!(result.ok);
+        assert!(!result.cached);
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_none());
+
+        let saved_revision = saved.revision;
+        assert!(state.reload_from_db().await.unwrap());
+        let loaded = state.config_store.load().unwrap().expect("库内配置");
+        assert_eq!(
+            loaded.revision, saved_revision,
+            "无变更 reload 不得再次写配置"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -4,15 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::Context;
 use rusqlite::Transaction;
 
 use crate::{
-    config::model::{Channel, Config, Group, PlaylistSource, QualityOverride},
+    config::model::{Config, PlaylistSource, QualityOverride},
     quality::{
         admission::{candidate_rules, rule_hash, url_hash_hex, ProbeSignature},
         exempt,
-        identity::{self, PendingKind},
+        identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
         rules::{effective_rules, EffectiveRules},
         store::QualityResult,
         task_store::{GuardScope, PendingPayload, PendingRow, SourceState, TaskStore},
@@ -42,6 +41,14 @@ pub struct HookEffects {
     pub reconfigure_runtime: bool,
     /// Plan 2 使用。
     pub cache_epoch_bump: bool,
+}
+
+/// 两份配置的序列化内容是否一致。用于快速跳过无变更编辑。
+pub(crate) fn config_equal(left: &Config, right: &Config) -> bool {
+    match (serde_json::to_vec(left), serde_json::to_vec(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// 源级变更分类。判断顺序与 Spec §12.2 表格一致。
@@ -79,6 +86,9 @@ pub fn apply_config_effects(
     ctx: HookContext<'_>,
 ) -> anyhow::Result<HookEffects> {
     let now = ctx.now;
+    if ctx.mode == ConfigWriteMode::Edit && config_equal(ctx.old, ctx.new) {
+        return Ok(HookEffects::default());
+    }
     let probe_changed = ProbeSignature::from_config(ctx.old, ctx.ffprobe_ready)
         != ProbeSignature::from_config(ctx.new, ctx.ffprobe_ready);
     let mut effects = HookEffects {
@@ -236,6 +246,7 @@ pub fn apply_config_effects(
                 let state = fresh_state(&plan.source_id, &plan_hash, now, now);
                 TaskStore::put_source_state_tx(tx, &state)?;
                 bumped.insert(plan.source_id.clone());
+                effects.cache_epoch_bump = true;
                 push_cancelled(&mut effects.cancelled_sources, &plan.source_id);
             }
             BaseKind::Planning => {
@@ -256,29 +267,42 @@ pub fn apply_config_effects(
                 if plan.rules_changed {
                     apply_bump_tx(tx, &plan.source_id, &plan_hash, false, now, &mut bumped)?;
                     if !plan.pending_rows.is_empty() {
-                        let fingerprints: Vec<(i64, String)> = plan
-                            .pending_rows
-                            .iter()
-                            .map(|row| {
-                                let fingerprint = match pending_payload(row) {
-                                    Some(payload) => {
-                                        let value = identity::pending_candidate_fingerprint(
-                                            ctx.new,
-                                            row,
-                                            &payload,
-                                            ctx.ffprobe_ready,
-                                        );
-                                        if value.is_empty() {
-                                            row.candidate_fingerprint.clone()
-                                        } else {
-                                            value
-                                        }
-                                    }
-                                    None => row.candidate_fingerprint.clone(),
-                                };
-                                (row.id, fingerprint)
-                            })
-                            .collect();
+                        let mut fingerprints: Vec<(i64, String)> = Vec::new();
+                        for row in &plan.pending_rows {
+                            if row.payload_version != PENDING_PAYLOAD_VERSION {
+                                tracing::warn!(
+                                    pending_id = row.id,
+                                    source_id = %plan.source_id,
+                                    version = row.payload_version,
+                                    "pending 载荷版本不受支持；删除并标记重新同步"
+                                );
+                                TaskStore::delete_pending_tx(tx, row.id)?;
+                                set_resync_due_tx(tx, &plan.source_id, now)?;
+                                continue;
+                            }
+                            let Some(payload) = pending_payload(row) else {
+                                tracing::warn!(
+                                    pending_id = row.id,
+                                    source_id = %plan.source_id,
+                                    "pending 载荷损坏；删除并标记重新同步"
+                                );
+                                TaskStore::delete_pending_tx(tx, row.id)?;
+                                set_resync_due_tx(tx, &plan.source_id, now)?;
+                                continue;
+                            };
+                            let value = identity::pending_candidate_fingerprint(
+                                ctx.new,
+                                row,
+                                &payload,
+                                ctx.ffprobe_ready,
+                            );
+                            let fingerprint = if value.is_empty() {
+                                row.candidate_fingerprint.clone()
+                            } else {
+                                value
+                            };
+                            fingerprints.push((row.id, fingerprint));
+                        }
                         TaskStore::reset_pending_for_reprobe_tx(
                             tx,
                             &plan.source_id,
@@ -302,6 +326,7 @@ pub fn apply_config_effects(
                             &plan.source_id,
                             &plan.exempt.becoming_rows,
                             now,
+                            ctx.ffprobe_ready,
                             true,
                         )?;
                         effects.results.extend(results);
@@ -323,6 +348,7 @@ pub fn apply_config_effects(
             tx,
             ctx.new,
             now,
+            ctx.ffprobe_ready,
             quality_disabled,
             &mut bumped,
             &mut effects,
@@ -361,7 +387,9 @@ pub fn apply_post_commit(state: &AppState, effects: &HookEffects, config: &Confi
             "质量 worker 数在控制循环中按新配置调整"
         );
     }
-    state.probe_runtime.reconfigure(config);
+    if effects.reconfigure_runtime {
+        state.probe_runtime.reconfigure(config);
+    }
 }
 
 /// 无探测 flush 指定源的 pending。启动恢复与免检变化共用。
@@ -372,9 +400,17 @@ pub fn flush_pending_for_source_tx(
     config: &mut Config,
     source_id: &str,
     now: i64,
+    ffprobe_ready: bool,
 ) -> anyhow::Result<Vec<QualityResult>> {
     let rows = TaskStore::all_pending_tx(tx, Some(source_id))?;
-    let (results, _) = flush_rows_tx(tx, config, source_id, &rows, now, true)?;
+    let (results, delete_keys) =
+        flush_rows_tx(tx, config, source_id, &rows, now, ffprobe_ready, true)?;
+    for key in delete_keys {
+        tx.execute(
+            "DELETE FROM quality_results WHERE key = ?1",
+            rusqlite::params![key],
+        )?;
+    }
     Ok(results)
 }
 
@@ -564,19 +600,14 @@ fn enabled_part(quality: Option<&QualityOverride>) -> Option<bool> {
     quality.and_then(|quality| quality.enabled)
 }
 
-fn related_group(group: &Group, source_id: &str) -> bool {
-    group.source_id == source_id
-        || group
-            .channels
-            .iter()
-            .any(|channel| channel.source_id == source_id)
-}
-
-fn group_rules_map<'a>(config: &'a Config, source_id: &str) -> HashMap<&'a str, RulePart<'a>> {
+fn group_rules_map<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+) -> HashMap<&'a str, RulePart<'a>> {
     config
         .groups
         .iter()
-        .filter(|group| related_group(group, source_id))
+        .filter(|group| identity::related_group(group, source))
         .map(|group| (group.id.as_str(), rule_part(group.quality.as_ref())))
         .collect()
 }
@@ -603,11 +634,14 @@ fn channel_rules_map<'a>(
         .collect()
 }
 
-fn group_enabled_map<'a>(config: &'a Config, source_id: &str) -> HashMap<&'a str, Option<bool>> {
+fn group_enabled_map<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+) -> HashMap<&'a str, Option<bool>> {
     config
         .groups
         .iter()
-        .filter(|group| related_group(group, source_id))
+        .filter(|group| identity::related_group(group, source))
         .map(|group| (group.id.as_str(), enabled_part(group.quality.as_ref())))
         .collect()
 }
@@ -634,95 +668,13 @@ fn channel_enabled_map<'a>(
         .collect()
 }
 
-#[derive(PartialEq, Eq)]
-struct GroupPlan {
-    id: String,
-    name: String,
-    origin: String,
-    source_id: String,
-    source_group: String,
-}
-
-#[derive(PartialEq, Eq)]
-struct ChannelPlan {
-    group_id: String,
-    id: String,
-    source_key: String,
-    sync_follow: bool,
-    url: String,
-}
-
-#[derive(PartialEq, Eq)]
-struct SourcePlanSnapshot {
-    groups: Vec<GroupPlan>,
-    channels: Vec<ChannelPlan>,
-}
-
-fn source_plan_snapshot(config: &Config, source_id: &str) -> SourcePlanSnapshot {
-    let mut groups = Vec::new();
-    let mut channels = Vec::new();
-    for group in &config.groups {
-        if !related_group(group, source_id) {
-            continue;
-        }
-        groups.push(GroupPlan {
-            id: group.id.clone(),
-            name: group.name.clone(),
-            origin: group.origin.clone(),
-            source_id: group.source_id.clone(),
-            source_group: group.source_group.clone(),
-        });
-        for channel in &group.channels {
-            if channel.source_id == source_id {
-                channels.push(ChannelPlan {
-                    group_id: group.id.clone(),
-                    id: channel.id.clone(),
-                    source_key: channel.source_key.clone(),
-                    sync_follow: channel.sync_follow,
-                    url: channel.url.clone(),
-                });
-            }
-        }
-    }
-    groups.sort_by(|left, right| left.id.cmp(&right.id));
-    channels.sort_by(|left, right| {
-        (left.group_id.as_str(), left.id.as_str())
-            .cmp(&(right.group_id.as_str(), right.id.as_str()))
-    });
-    SourcePlanSnapshot { groups, channels }
-}
-
 fn source_planning_changed(
     old: &Config,
     new: &Config,
     old_source: &PlaylistSource,
     new_source: &PlaylistSource,
 ) -> bool {
-    if old_source.url != new_source.url
-        || old_source.mode != new_source.mode
-        || old_source.group_map != new_source.group_map
-        || old_source.group_mode != new_source.group_mode
-        || old_source.merge_group != new_source.merge_group
-        || old_source.unlisted_groups != new_source.unlisted_groups
-        || old_source.include != new_source.include
-        || old_source.exclude != new_source.exclude
-        || old_source.group_include != new_source.group_include
-        || old_source.group_prefix != new_source.group_prefix
-        || old_source.position != new_source.position
-        || old_source.max_channels != new_source.max_channels
-        || old_source.merge_into != new_source.merge_into
-        || old_source.merge_new != new_source.merge_new
-        || old_source.name_rules != new_source.name_rules
-        || old_source.channel_overrides != new_source.channel_overrides
-    {
-        return true;
-    }
-    if old.playlist.global_exclude != new.playlist.global_exclude
-        || old.playlist.name_rules != new.playlist.name_rules
-    {
-        return true;
-    }
-    source_plan_snapshot(old, &old_source.id) != source_plan_snapshot(new, &new_source.id)
+    identity::plan_hash(old, old_source) != identity::plan_hash(new, new_source)
 }
 
 fn source_local_rules_changed(
@@ -735,7 +687,7 @@ fn source_local_rules_changed(
     if rule_part(old_source.quality.as_ref()) != rule_part(new_source.quality.as_ref()) {
         return true;
     }
-    if group_rules_map(old, source_id) != group_rules_map(new, source_id) {
+    if group_rules_map(old, old_source) != group_rules_map(new, new_source) {
         return true;
     }
     channel_rules_map(old, source_id) != channel_rules_map(new, source_id)
@@ -756,7 +708,7 @@ fn source_exempt_config_changed(
     {
         return true;
     }
-    if group_enabled_map(old, source_id) != group_enabled_map(new, source_id) {
+    if group_enabled_map(old, old_source) != group_enabled_map(new, new_source) {
         return true;
     }
     channel_enabled_map(old, source_id) != channel_enabled_map(new, source_id)
@@ -795,8 +747,8 @@ fn exempt_raw_becoming(
             return true;
         }
     }
-    let old_groups = group_enabled_map(old, source_id);
-    let new_groups = group_enabled_map(new, source_id);
+    let old_groups = group_enabled_map(old, old_source);
+    let new_groups = group_enabled_map(new, new_source);
     for (gid, new_value) in &new_groups {
         let old_value = old_groups.get(gid).copied().flatten();
         if to_false(old_value, *new_value) {
@@ -826,7 +778,7 @@ fn pending_is_exempt(
 ) -> bool {
     match row.kind {
         PendingKind::New => {
-            let target = pending_target_group(config, source, &payload.group);
+            let target = identity::pending_target_group(config, source, &payload.group);
             exempt::candidate(
                 source,
                 target,
@@ -837,66 +789,12 @@ fn pending_is_exempt(
             .is_some()
         }
         PendingKind::UrlChange => {
-            let located = locate_existing_channel(config, source, row);
+            let located = identity::locate_existing_channel(config, source, row);
             located.is_some_and(|(group, channel)| {
                 exempt::channel_with_source(Some(source), group, channel).is_some()
             })
         }
     }
-}
-
-/// 定位 pending 的目标分组。缺少同步标记时退回同名/同来源分组。
-fn pending_target_group<'a>(
-    config: &'a Config,
-    source: &PlaylistSource,
-    planned: &subscription::PlannedGroup,
-) -> Option<&'a Group> {
-    if let Some(index) = subscription::find_target_group(&config.groups, source, planned) {
-        return Some(&config.groups[index]);
-    }
-    if !planned.merge_id.is_empty() {
-        if let Some(group) = config.group(&planned.merge_id) {
-            return Some(group);
-        }
-    }
-    config.groups.iter().find(|group| {
-        group.origin == "sync"
-            && group.source_id == source.id
-            && (group.name == planned.name
-                || (!planned.original.is_empty() && group.source_group == planned.original))
-    })
-}
-
-fn locate_existing_channel<'a>(
-    config: &'a Config,
-    source: &PlaylistSource,
-    row: &PendingRow,
-) -> Option<(&'a Group, &'a Channel)> {
-    if let Some(group) = config
-        .groups
-        .iter()
-        .find(|group| group.id == row.existing_gid)
-    {
-        if let Some(channel) = group
-            .channels
-            .iter()
-            .find(|channel| channel.id == row.existing_cid)
-        {
-            if channel.source_id == source.id || channel.source_key == row.existing_key {
-                return Some((group, channel));
-            }
-        }
-    }
-    if !row.existing_key.is_empty() {
-        for group in &config.groups {
-            if let Some(channel) = group.channels.iter().find(|channel| {
-                channel.source_id == source.id && channel.source_key == row.existing_key
-            }) {
-                return Some((group, channel));
-            }
-        }
-    }
-    None
 }
 
 fn compute_channel_exempt_delta(old: &Config, new: &Config, source_id: &str) -> (bool, bool) {
@@ -1044,6 +942,7 @@ fn flush_rows_tx(
     source_id: &str,
     rows: &[PendingRow],
     now: i64,
+    ffprobe_ready: bool,
     clear_ledger: bool,
 ) -> anyhow::Result<(Vec<QualityResult>, Vec<String>)> {
     let mut results = Vec::new();
@@ -1068,10 +967,33 @@ fn flush_rows_tx(
         .unwrap_or(0);
     let interval_secs =
         i64::try_from(config.quality.interval_hours.saturating_mul(3_600)).unwrap_or(i64::MAX);
-    let probe = ProbeSignature::from_config(config, false);
+    let probe = ProbeSignature::from_config(config, ffprobe_ready);
     for row in rows {
-        let payload: PendingPayload = serde_json::from_str(&row.payload)
-            .with_context(|| format!("解析 pending 载荷失败: {}", row.id))?;
+        if row.payload_version != PENDING_PAYLOAD_VERSION {
+            tracing::warn!(
+                pending_id = row.id,
+                source_id,
+                version = row.payload_version,
+                "pending 载荷版本不受支持；删除并标记重新同步"
+            );
+            TaskStore::delete_pending_tx(tx, row.id)?;
+            set_resync_due_tx(tx, source_id, now)?;
+            continue;
+        }
+        let payload: PendingPayload = match serde_json::from_str(&row.payload) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(
+                    pending_id = row.id,
+                    source_id,
+                    %error,
+                    "pending 载荷损坏；删除并标记重新同步"
+                );
+                TaskStore::delete_pending_tx(tx, row.id)?;
+                set_resync_due_tx(tx, source_id, now)?;
+                continue;
+            }
+        };
         let planned = &payload.channel;
         let applied = match row.kind {
             PendingKind::New => {
@@ -1152,6 +1074,7 @@ fn flush_all_pending_tx(
     tx: &Transaction<'_>,
     config: &mut Config,
     now: i64,
+    ffprobe_ready: bool,
     bump_all: bool,
     bumped: &mut HashSet<String>,
     effects: &mut HookEffects,
@@ -1191,7 +1114,7 @@ fn flush_all_pending_tx(
         }
         if let Some(rows) = by_source.get(&source_id) {
             let (results, mut delete_keys) =
-                flush_rows_tx(tx, config, &source_id, rows, now, true)?;
+                flush_rows_tx(tx, config, &source_id, rows, now, ffprobe_ready, true)?;
             effects.results.extend(results);
             effects.delete_keys.append(&mut delete_keys);
         } else if bump_all {
@@ -1234,16 +1157,18 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::model::{Channel, Config, Group, PlaylistSource, QualityOverride},
+        config::model::{Channel, Config, Group, NameRule, PlaylistSource, QualityOverride},
         db::{self, SharedConn},
         quality::{
-            admission::url_hash_hex,
+            admission::{rule_hash, url_hash_hex, ProbeSignature},
             identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
+            rules::effective_rules,
             store::{QualityResult, QualityStore},
             task_store::{
                 GuardScope, LedgerRow, LedgerStatus, NewPending, PendingPayload, PendingRow,
                 PendingState, SourceState, TaskStore,
             },
+            worker::{self, AdmissionWork},
         },
         subscription::{PlannedChannel, PlannedGroup},
     };
@@ -1699,15 +1624,24 @@ mod tests {
     fn source_url_replacement_rebuilds_incarnation_and_clears_rows() {
         let old = base_config();
         let old_s1 = old.playlist.sources[0].clone();
+        let old_s2 = old.playlist.sources[1].clone();
         let old_plan = identity::plan_hash(&old, &old_s1);
+        let old_plan_s2 = identity::plan_hash(&old, &old_s2);
         let fixture = Fixture::new();
         let state = state_row("s1", "inc-old", 3, &old_plan);
+        let state_s2 = state_row("s2", "inc-s2", 5, &old_plan_s2);
         fixture.seed_state(&state);
+        fixture.seed_state(&state_s2);
         fixture.seed_pending(
             "s1",
             &[pending_new(&state, "k1", "http://up/k1.m3u8", "体育", 3)],
         );
+        fixture.seed_pending(
+            "s2",
+            &[pending_new(&state_s2, "k2", "http://up/k2.m3u8", "新闻", 5)],
+        );
         fixture.seed_ledger(&ledger_row("s1", "inc-old", "fp-s1"));
+        fixture.seed_ledger(&ledger_row("s2", "inc-s2", "fp-s2"));
         fixture.seed_result(&admitted_result("sync:s1:k1"));
 
         let mut new = old.clone();
@@ -1725,8 +1659,19 @@ mod tests {
         );
         assert!(fixture.pending("s1").is_empty());
         assert!(fixture.ledger("s1", "inc-old", "fp-s1").is_none());
+        assert!(effects.cache_epoch_bump, "URL 替换递增缓存代次");
         assert!(effects.cancelled_sources.contains(&"s1".to_string()));
         assert!(fixture.results.get("sync:s1:k1").unwrap().is_some());
+
+        // 同批编辑中的其他源隔离：状态、pending、账本均保持不变。
+        let s2 = fixture.state("s2").expect("s2 状态");
+        assert_eq!(s2, state_s2, "其他源状态不变");
+        assert_eq!(fixture.pending("s2").len(), 1, "其他源 pending 保留");
+        assert!(
+            fixture.ledger("s2", "inc-s2", "fp-s2").is_some(),
+            "其他源账本保留"
+        );
+        assert!(!effects.cancelled_sources.contains(&"s2".to_string()));
     }
 
     #[test]
@@ -2344,7 +2289,7 @@ mod tests {
         fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
         let mut config = old.clone();
         let results = fixture
-            .tx(|tx| flush_pending_for_source_tx(tx, &mut config, "s1", NOW))
+            .tx(|tx| flush_pending_for_source_tx(tx, &mut config, "s1", NOW, false))
             .expect("flush 指定源");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].key, "sync:s1:k1");
@@ -2441,5 +2386,292 @@ mod tests {
         assert!(fixture.pending("s1").is_empty());
         assert!(fixture.all_ledger_rows().is_empty());
         assert!(effects.cancelled_sources.contains(&"s1".to_string()));
+    }
+
+    #[test]
+    fn flush_pending_for_source_tx_uses_probe_readiness_in_rule_hash() {
+        let mut old = base_config();
+        old.quality.ffprobe = true;
+        let old_s1 = old.playlist.sources[0].clone();
+        let state = state_row("s1", "inc-s1", 4, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_state(&state);
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "新组", 4)],
+        );
+        fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
+        let mut config = old.clone();
+
+        let results = fixture
+            .tx(|tx| flush_pending_for_source_tx(tx, &mut config, "s1", NOW, true))
+            .expect("flush 指定源");
+        assert_eq!(results.len(), 1);
+        let group = config
+            .groups
+            .iter()
+            .find(|group| {
+                group
+                    .channels
+                    .iter()
+                    .any(|channel| channel.source_id == "s1" && channel.source_key == "k1")
+            })
+            .expect("flush 目标分组");
+        let channel = group
+            .channels
+            .iter()
+            .find(|channel| channel.source_id == "s1" && channel.source_key == "k1")
+            .expect("flush 频道");
+        let rules = effective_rules(&config, group, channel);
+        let ready_hash = rule_hash(&rules, &ProbeSignature::from_config(&config, true));
+        let stale_hash = rule_hash(&rules, &ProbeSignature::from_config(&config, false));
+        assert_ne!(ready_hash, stale_hash, "ffprobe 就绪状态必须进入规则哈希");
+        assert_eq!(results[0].rule_hash, ready_hash, "flush 使用实际就绪状态");
+    }
+
+    #[test]
+    fn flush_exported_helper_cleans_migrated_result_keys() {
+        let old = base_config();
+        let old_s1 = old.playlist.sources[0].clone();
+        let state = state_row("s1", "inc-s1", 4, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_state(&state);
+        fixture.seed_pending(
+            "s1",
+            &[pending_url_change(
+                &state,
+                "g1",
+                "c1",
+                "oldkey",
+                "http://up/old.m3u8",
+                "newkey",
+                "http://up/new.m3u8",
+                "体育",
+                4,
+            )],
+        );
+        fixture.seed_result(&admitted_result("sync:s1:oldkey"));
+        let mut config = old.clone();
+        let results = fixture
+            .tx(|tx| flush_pending_for_source_tx(tx, &mut config, "s1", NOW, false))
+            .expect("flush URL 变化");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].key, "sync:s1:newkey");
+        assert!(fixture.results.get("sync:s1:oldkey").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_or_unsupported_pending_does_not_block_config_write() {
+        let old = base_config();
+        let old_s1 = old.playlist.sources[0].clone();
+        let state = state_row("s1", "inc-s1", 3, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_state(&state);
+        let valid = pending_new(&state, "k1", "http://up/k1.m3u8", "新组", 3);
+        let mut malformed = pending_new(&state, "k2", "http://up/k2.m3u8", "坏组", 3);
+        malformed.payload = "{bad json".into();
+        let mut unsupported = pending_new(&state, "k3", "http://up/k3.m3u8", "旧版组", 3);
+        unsupported.payload_version = PENDING_PAYLOAD_VERSION + 1;
+        fixture.seed_pending("s1", &[valid, malformed, unsupported]);
+        fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
+
+        let mut new = old.clone();
+        new.quality.enabled = false;
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        assert_eq!(effects.results.len(), 1, "仅有效候选写入结果");
+        assert_eq!(effects.results[0].key, "sync:s1:k1");
+        assert!(channel_keys(&new, "s1").contains(&"k1".to_string()));
+        assert!(!channel_keys(&new, "s1").contains(&"k2".to_string()));
+        assert!(!channel_keys(&new, "s1").contains(&"k3".to_string()));
+        assert!(fixture.task_store.all_pending().unwrap().is_empty());
+        assert!(fixture.all_ledger_rows().is_empty());
+        assert_eq!(
+            fixture.state("s1").unwrap().resync_due,
+            NOW,
+            "坏行或旧版本行标记重新同步"
+        );
+    }
+
+    #[test]
+    fn planning_changes_cover_channel_edits_and_source_filters() {
+        for scenario in [
+            "channel_url",
+            "channel_delete",
+            "channel_move",
+            "sync_follow",
+            "include",
+            "exclude",
+            "name_rules",
+            "playlist_name_rules",
+        ] {
+            let mut old = base_config();
+            if scenario == "channel_move" {
+                old.groups.push(sync_group("g2", "s1", "资讯", Vec::new()));
+            }
+            let old_s1 = old.playlist.sources[0].clone();
+            let old_plan = identity::plan_hash(&old, &old_s1);
+            let state = state_row("s1", "inc-s1", 3, &old_plan);
+            let fixture = Fixture::new();
+            fixture.seed_state(&state);
+            fixture.seed_pending(
+                "s1",
+                &[pending_new(&state, "k1", "http://up/k1.m3u8", "体育", 3)],
+            );
+            fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
+            let mut new = old.clone();
+            match scenario {
+                "channel_url" => {
+                    new.groups[0].channels[0].url = "http://up/changed.m3u8".into();
+                }
+                "channel_delete" => {
+                    new.groups[0].channels.clear();
+                }
+                "channel_move" => {
+                    let moved = new.groups[0].channels.remove(0);
+                    new.groups[1].channels.push(moved);
+                }
+                "sync_follow" => {
+                    new.groups[0].channels[0].sync_follow = false;
+                }
+                "include" => {
+                    new.playlist.sources[0].include.push("体育".into());
+                }
+                "exclude" => {
+                    new.playlist.sources[0].exclude.push("广告".into());
+                }
+                "name_rules" => {
+                    new.playlist.sources[0].name_rules.push(NameRule {
+                        kind: "contains".into(),
+                        pattern: "HD".into(),
+                        replacement: "高清".into(),
+                    });
+                }
+                _ => {
+                    new.playlist.name_rules.push(NameRule {
+                        kind: "contains".into(),
+                        pattern: "CCTV".into(),
+                        replacement: "央视".into(),
+                    });
+                }
+            }
+
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+            let after = fixture.state("s1").expect("s1 状态");
+            assert_eq!(after.generation, 4, "{scenario}: 规划变化代次加一");
+            assert_eq!(after.resync_due, NOW, "{scenario}: 触发重新同步");
+            assert_eq!(
+                after.plan_hash,
+                identity::plan_hash(&new, &new.playlist.sources[0]),
+                "{scenario}: plan_hash 更新"
+            );
+            assert!(fixture.pending("s1").is_empty(), "{scenario}: pending 删除");
+            assert!(
+                fixture.ledger("s1", "inc-s1", "fp-s1").is_some(),
+                "{scenario}: 账本保留"
+            );
+            assert!(effects.cancelled_sources.contains(&"s1".to_string()));
+            assert!(effects.results.is_empty());
+        }
+    }
+
+    #[test]
+    fn source_scoped_plan_hash_keeps_other_source_pending_valid() {
+        let mut old = base_config();
+        old.groups.push(sync_group(
+            "g2",
+            "s2",
+            "新闻",
+            vec![sync_channel(
+                "s2",
+                "c2",
+                "k2",
+                "http://up/2.m3u8",
+                "频道2",
+                "新闻",
+            )],
+        ));
+        let old_s1 = old.playlist.sources[0].clone();
+        let old_s2 = old.playlist.sources[1].clone();
+        let plan_s1 = identity::plan_hash(&old, &old_s1);
+        let plan_s2 = identity::plan_hash(&old, &old_s2);
+        let state_s1 = state_row("s1", "inc-s1", 3, &plan_s1);
+        let state_s2 = state_row("s2", "inc-s2", 3, &plan_s2);
+        let fixture = Fixture::new();
+        fixture.seed_state(&state_s1);
+        fixture.seed_state(&state_s2);
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(&state_s1, "k1", "http://up/k1.m3u8", "体育", 3)],
+        );
+        fixture.seed_pending(
+            "s2",
+            &[pending_new(&state_s2, "k3", "http://up/k3.m3u8", "新闻", 3)],
+        );
+        fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
+        fixture.seed_ledger(&ledger_row("s2", "inc-s2", "fp-s2"));
+
+        let mut new = old.clone();
+        new.groups
+            .iter_mut()
+            .find(|group| group.id == "g2")
+            .unwrap()
+            .channels[0]
+            .url = "http://up/2-new.m3u8".into();
+        let new_s1 = new.playlist.sources[0].clone();
+
+        assert_eq!(
+            identity::plan_hash(&new, &new_s1),
+            plan_s1,
+            "其他源频道编辑不改变本源 plan_hash"
+        );
+        assert_ne!(identity::plan_hash(&new, &new.playlist.sources[1]), plan_s2);
+
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        assert_eq!(fixture.state("s1").unwrap(), state_s1, "s1 状态不变");
+        let pending_s1 = fixture.pending("s1");
+        assert_eq!(pending_s1.len(), 1, "s1 pending 保留");
+        assert_eq!(pending_s1[0].plan_hash, plan_s1);
+        assert!(!effects.cancelled_sources.contains(&"s1".to_string()));
+        assert!(fixture.ledger("s1", "inc-s1", "fp-s1").is_some());
+
+        let s2 = fixture.state("s2").unwrap();
+        assert_eq!(s2.generation, 4, "s2 规划变化代次加一");
+        assert_eq!(s2.resync_due, NOW);
+        assert!(fixture.pending("s2").is_empty());
+        assert!(effects.cancelled_sources.contains(&"s2".to_string()));
+        assert!(fixture.ledger("s2", "inc-s2", "fp-s2").is_some());
+
+        let work = worker::build_admission_work(&new, &new_s1, &pending_s1, None, false)
+            .expect("构造准入工作项");
+        match work {
+            AdmissionWork::Items(items) => assert_eq!(items.len(), 1),
+            AdmissionWork::NeedsResync => panic!("无关源编辑不应导致 NeedsResync"),
+        }
+    }
+
+    #[test]
+    fn identical_edit_is_noop() {
+        let old = base_config();
+        let old_s1 = old.playlist.sources[0].clone();
+        let state = state_row("s1", "inc-s1", 3, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_state(&state);
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "体育", 3)],
+        );
+        fixture.seed_ledger(&ledger_row("s1", "inc-s1", "fp-s1"));
+        let before_pending = fixture.pending("s1");
+        let mut new = old.clone();
+
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        assert!(is_clean_effects(&effects));
+        assert_eq!(fixture.state("s1").unwrap(), state);
+        assert_eq!(fixture.pending("s1"), before_pending);
+        assert!(fixture.ledger("s1", "inc-s1", "fp-s1").is_some());
     }
 }
