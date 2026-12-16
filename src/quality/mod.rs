@@ -8,6 +8,7 @@ pub mod exempt;
 pub mod gate;
 pub mod identity;
 pub mod probe;
+pub mod queue;
 pub mod rules;
 pub mod store;
 
