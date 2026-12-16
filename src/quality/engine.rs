@@ -1,6 +1,7 @@
 //! 周期与手动准入引擎：探测、判定、移出与结果提交。
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,10 +13,12 @@ use crate::{
     quality::{
         admission::{rule_hash, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
         gate::{probe_candidate, CandidateOutcome, Guard, RunMemo},
+        identity::PendingKind,
         probe::ProbeGates,
         rules::{effective_rules, Reason},
         state::{Entry, RunScope, FLAG_OK, FLAG_REACHABLE},
         store::{QualityResult, QualityStore},
+        task_store::TaskStore,
     },
     state::AppState,
 };
@@ -99,6 +102,7 @@ pub struct DueTargets {
 pub fn due_targets(
     config: &Config,
     results: &QualityStore,
+    pending: &TaskStore,
     scope: &RunScope,
     now: i64,
     limit: usize,
@@ -106,6 +110,18 @@ pub fn due_targets(
     include_not_due: bool,
     probe: &ProbeSignature,
 ) -> Result<DueTargets> {
+    let pending_rows = pending.all_pending()?;
+    let url_changes: HashSet<(&str, &str, &str)> = pending_rows
+        .iter()
+        .filter(|row| row.kind == PendingKind::UrlChange)
+        .map(|row| {
+            (
+                row.source_id.as_str(),
+                row.existing_gid.as_str(),
+                row.existing_cid.as_str(),
+            )
+        })
+        .collect();
     let mut items = Vec::new();
     let mut order = 0usize;
     for group in &config.groups {
@@ -114,6 +130,14 @@ pub fn due_targets(
         }
         for channel in &group.channels {
             if channel.url.trim().is_empty() || !scope_matches(scope, group, channel) {
+                continue;
+            }
+            // 同源地址变更尚未落地时，旧频道不得被周期校验重新判定。
+            if url_changes.contains(&(
+                channel.source_id.as_str(),
+                group.id.as_str(),
+                channel.id.as_str(),
+            )) {
                 continue;
             }
             if group.effective_mode(channel) == "passthrough" && !config.quality.probe_passthrough {
@@ -366,7 +390,6 @@ pub fn decide(
 }
 
 pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
-    let _admission = state.admission_lock.lock().await;
     let config = (*state.snapshot()).clone();
     let measure_only = spec.measure_only || !config.quality.enabled;
     let now = crate::schedule::now_epoch();
@@ -391,6 +414,7 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
     let due = due_targets(
         &config,
         &state.quality_store,
+        &state.task_store,
         &spec.scope,
         now,
         limit,
@@ -466,6 +490,8 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
     });
 
     let mut decision = decide(&outcomes, measure_only, &guard, &probe);
+    // 探测阶段不持准入锁。只在最终提交阶段持有，避免阻塞同步门控。
+    let _admission = state.admission_lock.lock().await;
     for result in &mut decision.results {
         if result.scope == "sync" {
             result.source_generation = state.task_store.source_generation_for(&result.source_id);
@@ -827,7 +853,9 @@ mod tests {
         quality::{
             admission::{rule_hash, Candidate, CandidateScope, ProbeSignature},
             gate::CandidateOutcome,
+            identity::PENDING_PAYLOAD_VERSION,
             rules::{Measurement, Verdict},
+            task_store::{GuardScope, NewPending, PendingState, TaskStore},
         },
     };
     use serde_json::json;
@@ -884,6 +912,11 @@ mod tests {
         ProbeSignature::from_config(&Config::default(), false)
     }
 
+    fn test_stores(dir: &std::path::Path) -> (QualityStore, TaskStore) {
+        let conn = crate::db::connect(&dir.join("tvb.db")).expect("db");
+        (QualityStore::new(conn.clone()), TaskStore::new(conn))
+    }
+
     fn config_with_sync_channel() -> Config {
         let mut config = Config::default();
         config.quality.enabled = true;
@@ -906,6 +939,165 @@ mod tests {
             ..Group::default()
         });
         config
+    }
+
+    /// 延迟 200ms 才返回 200 的本地源。
+    async fn delayed_source() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        format!("http://{addr}/live.m3u8")
+    }
+
+    #[tokio::test]
+    async fn engine_does_not_hold_admission_lock_while_probing() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let url = delayed_source().await;
+        let mut config = Config::default();
+        config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+        config.quality.enabled = true;
+        config.quality.probe_mode = "reachability".into();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            channels: vec![Channel {
+                id: "c".into(),
+                name: "c".into(),
+                url,
+                source_id: "s1".into(),
+                source_key: "c".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        *state.ffprobe_ready.write().await = Some(false);
+        assert!(state.quality.try_start_run("q-test", "manual", 0, false));
+
+        let admission = state.admission_lock.lock().await;
+        let run_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                &run_state,
+                RunSpec {
+                    run_id: "q-test".into(),
+                    trigger: RunTrigger::Manual,
+                    scope: RunScope::All,
+                    measure_only: false,
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_probing = false;
+        while Instant::now() < deadline {
+            if state
+                .quality
+                .run_status()
+                .is_some_and(|run| run.phase == "probing")
+            {
+                saw_probing = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(admission);
+        let result = handle.await.expect("任务结束");
+        assert!(saw_probing, "探测期间不得持有 admission_lock");
+        let summary = result.expect("运行");
+        assert_eq!(summary.tested, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn due_targets_skips_materialized_channel_with_pending_url_change() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let conn = crate::db::connect(&dir.join("tvb.db")).expect("db");
+        let store = QualityStore::new(conn.clone());
+        let tasks = TaskStore::new(conn.clone());
+        let mut config = config_with_sync_channel();
+        config.groups[0].channels[0].source_key = "k1".into();
+        config.groups[0].channels.push(Channel {
+            id: "c2".into(),
+            url: "http://up/other.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "k2".into(),
+            ..Channel::default()
+        });
+        {
+            let mut guard = conn.lock().unwrap_or_else(|error| error.into_inner());
+            let tx = guard.transaction().expect("tx");
+            TaskStore::replace_source_pending_tx(
+                &tx,
+                "s1",
+                &[NewPending {
+                    source_id: "s1".into(),
+                    incarnation: "i1".into(),
+                    generation: 1,
+                    kind: crate::quality::identity::PendingKind::UrlChange,
+                    existing_gid: "g".into(),
+                    existing_cid: "c".into(),
+                    existing_key: "k1".into(),
+                    existing_url_hash: url_hash_hex("http://up/live.m3u8"),
+                    planned_key: "sync:s1:k1-new".into(),
+                    candidate_fingerprint: "fp".into(),
+                    payload_version: PENDING_PAYLOAD_VERSION,
+                    payload: "{}".into(),
+                    plan_hash: "plan".into(),
+                    state: PendingState::AwaitingProbe,
+                    attempts: 0,
+                    guard_scope: GuardScope::Source,
+                    next_due: 100,
+                }],
+            )
+            .expect("写 pending");
+            tx.commit().expect("提交");
+        }
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            false,
+            &ProbeSignature::from_config(&config, false),
+        )
+        .expect("到期目标")
+        .items;
+        assert_eq!(due.len(), 1, "只跳过有 pending 地址变更的频道");
+        assert_eq!(due[0].cid, "c2");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1042,7 +1234,7 @@ mod tests {
     #[test]
     fn periodic_probe_uses_source_proxy() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         config.playlist.sources[0].proxy = Some(crate::config::model::ProxyCfg {
             addr: "127.0.0.1:9".into(),
@@ -1051,6 +1243,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1072,7 +1265,7 @@ mod tests {
     #[test]
     fn group_participate_overrides_source_exempt() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         config.playlist.sources[0].quality = Some(crate::config::model::QualityOverride {
             enabled: Some(false),
@@ -1085,6 +1278,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1356,7 +1550,7 @@ mod tests {
     #[test]
     fn paused_url_change_is_not_probed_on_old_url() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         store
             .upsert(&QualityResult {
                 key: "sync:s1:c".into(),
@@ -1375,6 +1569,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1391,7 +1586,7 @@ mod tests {
     #[test]
     fn manual_run_includes_not_due_results() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let config = config_with_sync_channel();
         let probe = ProbeSignature::from_config(&config, false);
         let rules = effective_rules(&config, &config.groups[0], &config.groups[0].channels[0]);
@@ -1413,6 +1608,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1423,9 +1619,19 @@ mod tests {
         .expect("到期目标")
         .items;
         assert!(due.is_empty(), "未到期不进入周期校验");
-        let forced = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标")
-            .items;
+        let forced = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标")
+        .items;
         assert_eq!(forced.len(), 1, "手动校验忽略下次检查时间");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1433,7 +1639,7 @@ mod tests {
     #[test]
     fn stale_rule_hash_makes_channel_due() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         store
             .upsert(&QualityResult {
                 key: "sync:s1:c".into(),
@@ -1454,6 +1660,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1470,7 +1677,7 @@ mod tests {
     #[test]
     fn matching_rule_hash_keeps_channel_not_due() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let config = config_with_sync_channel();
         let probe = ProbeSignature::from_config(&config, false);
         let rules = effective_rules(&config, &config.groups[0], &config.groups[0].channels[0]);
@@ -1492,6 +1699,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1508,7 +1716,7 @@ mod tests {
     #[test]
     fn manual_run_ignores_rule_hash() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         store
             .upsert(&QualityResult {
                 key: "sync:s1:c".into(),
@@ -1526,9 +1734,19 @@ mod tests {
             .expect("写结果");
         let config = config_with_sync_channel();
         let probe = ProbeSignature::from_config(&config, false);
-        let due = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标")
-            .items;
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标")
+        .items;
         assert_eq!(due.len(), 1, "手动运行忽略到期与哈希");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1536,7 +1754,7 @@ mod tests {
     #[test]
     fn manual_run_retests_paused_channels_first() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         config.groups[0].channels.push(Channel {
             id: "c2".into(),
@@ -1579,9 +1797,19 @@ mod tests {
                 ..QualityResult::default()
             })
             .expect("写结果");
-        let due = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标")
-            .items;
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标")
+        .items;
         assert_eq!(due.len(), 2, "手动全量包含全部频道");
         assert_eq!(due[0].key, "sync:s1:c", "上次暂停移出的频道先重测");
         let _ = std::fs::remove_dir_all(dir);
@@ -1600,7 +1828,7 @@ mod tests {
     #[test]
     fn manual_run_rotates_paused_channels_by_next_check() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
         let probe = ProbeSignature::from_config(&config, false);
@@ -1628,9 +1856,19 @@ mod tests {
                 })
                 .expect("写结果");
         }
-        let first = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标")
-            .items;
+        let first = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标")
+        .items;
         assert_eq!(first[0].key, "sync:s1:c", "更久未测的暂停频道先测");
 
         // 模拟 c 刚被重测，next_check_at 推到更晚。
@@ -1650,9 +1888,19 @@ mod tests {
                 ..QualityResult::default()
             })
             .expect("写结果");
-        let second = due_targets(&config, &store, &RunScope::All, 100, 0, false, true, &probe)
-            .expect("手动目标")
-            .items;
+        let second = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标")
+        .items;
         assert_eq!(second[0].key, "sync:s1:c2", "刚测过的暂停频道让位");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1660,13 +1908,23 @@ mod tests {
     #[test]
     fn due_targets_reports_total_before_limit() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
         add_sync_channel(&mut config, "c3", "http://up/third.m3u8");
         let probe = ProbeSignature::from_config(&config, false);
-        let due = due_targets(&config, &store, &RunScope::All, 100, 1, false, true, &probe)
-            .expect("手动目标");
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            1,
+            false,
+            true,
+            &probe,
+        )
+        .expect("手动目标");
         assert_eq!(due.total, 3, "上限截断前统计全部到期频道");
         assert_eq!(due.items.len(), 1, "单轮上限只返回 1 个");
         let _ = std::fs::remove_dir_all(dir);
@@ -1675,7 +1933,7 @@ mod tests {
     #[test]
     fn measure_only_does_not_prioritize_paused_channels() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         add_sync_channel(&mut config, "c2", "http://up/other.m3u8");
         let probe = ProbeSignature::from_config(&config, false);
@@ -1702,9 +1960,19 @@ mod tests {
                 })
                 .expect("写结果");
         }
-        let due = due_targets(&config, &store, &RunScope::All, 100, 0, true, true, &probe)
-            .expect("仅测量目标")
-            .items;
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            true,
+            true,
+            &probe,
+        )
+        .expect("仅测量目标")
+        .items;
         assert_eq!(
             due[0].key, "sync:s1:c",
             "仅测量不写结果，不启用暂停优先排序"
@@ -1715,7 +1983,7 @@ mod tests {
     #[test]
     fn empty_rule_hash_is_stale_once() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         store
             .upsert(&QualityResult {
                 key: "sync:s1:c".into(),
@@ -1736,6 +2004,7 @@ mod tests {
         let due = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             0,
@@ -1752,7 +2021,7 @@ mod tests {
     #[test]
     fn max_channels_per_run_leaves_remainder_due() {
         let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
-        let store = QualityStore::new(crate::db::connect(&dir.join("tvb.db")).expect("db"));
+        let (store, tasks) = test_stores(&dir);
         let mut config = config_with_sync_channel();
         config.groups[0].channels.push(Channel {
             id: "c2".into(),
@@ -1765,6 +2034,7 @@ mod tests {
         let first = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             1,
@@ -1794,6 +2064,7 @@ mod tests {
         let second = due_targets(
             &config,
             &store,
+            &tasks,
             &RunScope::All,
             100,
             1,
