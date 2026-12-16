@@ -425,7 +425,7 @@ fn upsert_orders_by_generation_measured_checked_action() {
     assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "结论类优先于 held");
 
     store.upsert(&result("k", 2, 150, 160, "removed")).unwrap();
-    assert_eq!(store.get("k").unwrap().unwrap().action, "removed", "同优先级不覆盖");
+    assert_eq!(store.get("k").unwrap().unwrap().action, "rejected", "同优先级不覆盖");
 }
 
 #[test]
@@ -2312,7 +2312,7 @@ Expected: FAIL。
   - 周期父运行终态在 `worker::after_finish` 中处理：先 `commit_parent`，再 `queue.finish_parent`；若 `kind == Periodic`，写 `last_run_at = now` 与 `next_run_at = schedule::next_run_at(config, now, now)`；若 `kind == Manual`，写 `last_run_id` 与摘要，不改周期字段；`SyntheticRetryAll` 不改周期字段。
 - `worker::execute_task` 的 `Detect` 分支：根据任务所属父运行与 scope 调 `build_detect_work` 取本槽的工作项；单槽父运行或所有子任务一样只探测并返回 `TaskReport { disposition, samples, stats }`；提交由 `after_finish` 在 `parent_ready` 时触发 `commit_parent`。`measure_only` 任务从父运行继承。
 - `schedule::spawn`：每轮循环读取当前配置判断路径。
-  - 当 `queue_enabled && quality.enabled`：启动 `worker::spawn_quality_workers`（若尚未启动）；每 30 秒执行 `check_periodic_due` 与 Task 16 的 `scan_due_pending`；不调用旧 engine。
+  - 当 `queue_enabled && quality.enabled`：启动 `worker::spawn_quality_workers`（若尚未启动）；每 30 秒执行 `check_periodic_due`；不调用旧 engine。Task 16 在该循环中加入 `scan_due_pending` 与每日维护调用。
   - 回滚路径（`queue_enabled=false`）或质量关闭：保留旧 `engine` 调度与 `run_now` 行为；不创建队列任务。
 - 保留旧 `run_now` 供 `queue_enabled=false` 的请求路径与旧测试使用；新路由在 `QueueDisabled` 时回退它。周期元数据写入位置与路径见上。
 
@@ -2333,7 +2333,8 @@ git commit -m "feat: enqueue periodic and manual quality detection as parent run
 ### Task 16: 到期扫描、重启恢复、来源状态与账本治理
 
 **Files:**
-- Modify: `src/quality/schedule.rs`（`scan_due_pending`、启动恢复入口）
+- Modify: `src/quality/schedule.rs`（`scan_due_pending`、启动恢复入口、把扫描与维护接入 `spawn` 循环）
+- Modify: `src/subscription.rs`（`run_due` 把 `resync_due` 视为到期）
 - Modify: `src/quality/commit.rs`（启动 flush 复用）
 - Modify: `src/source_cache.rs`（如需要补启动归一辅助；串行写入与节流已在 Task 4）
 - Modify: `src/state.rs`（启动回填字段初始化）
@@ -2467,6 +2468,8 @@ Expected: FAIL。
 **账本与孤立 pending 治理**：在质量调度循环中每日执行一次（可用 `quality_meta` 记录上次时间）：
 - `quality.result_retention_days > 0` 时，循环 `ledger_prune_batch(now - days*86400, 500)` 直到返回少于 500；`0` 时跳过。
 - 删除 pending 源不存在或源停用的行；清理对应 state 恢复标记。
+
+**接入调度循环**：修改 `schedule::spawn` 的队列分支循环，每次循环调用 `scan_due_pending`，并按日判断执行治理。旧 engine 回滚路径不调用扫描。
 
 **SourceCache 启动归一与状态接入**（写入串行化与节流方法已在 Task 4）：
 
