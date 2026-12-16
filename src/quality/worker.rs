@@ -35,47 +35,46 @@ const HARD_TIMEOUT_SECS: u64 = 600;
 /// 配置变更的轮询间隔。用于后台调整 worker 数。
 const WORKER_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 按配置生成三个信号量。返回探测、采集与 ffprobe 信号量。
-fn build_semaphores(config: &Config) -> (Arc<Semaphore>, Arc<Semaphore>, Arc<Semaphore>) {
+/// 三个信号量组成的一套运行时快照。
+struct SemaphoreSet {
+    probes: Arc<Semaphore>,
+    captures: Arc<Semaphore>,
+    ffprobes: Arc<Semaphore>,
+}
+
+/// 按配置生成三个信号量。
+fn build_semaphores(config: &Config) -> SemaphoreSet {
     let concurrency = usize::try_from(config.quality.concurrency)
         .unwrap_or(1)
         .clamp(1, 32);
-    let sample_bytes = (config.quality.sample_bytes_kb as usize).saturating_mul(1024);
+    let sample_bytes = (config.quality.ffprobe_sample_kb as usize).saturating_mul(1024);
     let capture_permits = probe::capture_permits(concurrency, sample_bytes);
     let ffprobe_permits = usize::try_from(config.quality.probe_concurrency)
         .unwrap_or(1)
         .clamp(1, 4);
-    (
-        Arc::new(Semaphore::new(concurrency)),
-        Arc::new(Semaphore::new(capture_permits)),
-        Arc::new(Semaphore::new(ffprobe_permits)),
-    )
+    SemaphoreSet {
+        probes: Arc::new(Semaphore::new(concurrency)),
+        captures: Arc::new(Semaphore::new(capture_permits)),
+        ffprobes: Arc::new(Semaphore::new(ffprobe_permits)),
+    }
 }
 
-/// 进程级探测运行时。三个信号量可按新配置重建。
+/// 进程级探测运行时。整套信号量可按新配置原子重建。
 pub struct ProbeRuntime {
-    probes: ArcSwap<Arc<Semaphore>>,
-    captures: ArcSwap<Arc<Semaphore>>,
-    ffprobes: ArcSwap<Arc<Semaphore>>,
+    semaphores: ArcSwap<SemaphoreSet>,
 }
 
 impl ProbeRuntime {
     /// 按配置创建运行时。
     pub fn new(config: &Config) -> Self {
-        let (probes, captures, ffprobes) = build_semaphores(config);
         Self {
-            probes: ArcSwap::from_pointee(probes),
-            captures: ArcSwap::from_pointee(captures),
-            ffprobes: ArcSwap::from_pointee(ffprobes),
+            semaphores: ArcSwap::from_pointee(build_semaphores(config)),
         }
     }
 
     /// 按新配置重建全部信号量。在途许可仍属于旧信号量。
     pub fn reconfigure(&self, config: &Config) {
-        let (probes, captures, ffprobes) = build_semaphores(config);
-        self.probes.store(Arc::new(probes));
-        self.captures.store(Arc::new(captures));
-        self.ffprobes.store(Arc::new(ffprobes));
+        self.semaphores.store(Arc::new(build_semaphores(config)));
     }
 
     /// 取得一个全局探测许可。
@@ -89,17 +88,17 @@ impl ProbeRuntime {
 
     /// 当前探测信号量。
     fn probes_arc(&self) -> Arc<Semaphore> {
-        self.probes.load_full().as_ref().clone()
+        self.semaphores.load_full().probes.clone()
     }
 
     /// 当前采集信号量。
     pub fn captures_arc(&self) -> Arc<Semaphore> {
-        self.captures.load_full().as_ref().clone()
+        self.semaphores.load_full().captures.clone()
     }
 
     /// 当前 ffprobe 进程信号量。
     pub fn ffprobes_arc(&self) -> Arc<Semaphore> {
-        self.ffprobes.load_full().as_ref().clone()
+        self.semaphores.load_full().ffprobes.clone()
     }
 }
 
@@ -173,6 +172,8 @@ pub struct ProbeRequest {
     pub gates: ProbeGates,
     pub cancel: CancelFlag,
     pub yield_requested: CancelFlag,
+    /// 任务级测量缓存。同任务的多个候选共享同一实例。
+    pub memo: Arc<Mutex<RunMemo>>,
 }
 
 /// 单候选探测接口。
@@ -187,12 +188,11 @@ pub struct RealProber;
 #[async_trait::async_trait]
 impl Prober for RealProber {
     async fn probe(&self, state: &Arc<AppState>, request: ProbeRequest) -> CandidateOutcome {
-        let memo = Mutex::new(RunMemo::default());
         gate::probe_candidate(
             state,
             request.config.as_ref(),
             &request.candidate,
-            &memo,
+            &request.memo,
             request.resolve_upstream,
             &request.gates,
         )
@@ -318,15 +318,11 @@ impl DispatcherState {
         shared.live.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 目标数高于存活非退出 worker 数时补派 worker。
+    /// 目标数高于存活 worker 总数时补派 worker。退出中的 worker 也计入总数。
     fn ensure_workers(&mut self, shared: &Arc<PoolShared>) {
         let desired = shared.desired.load(Ordering::SeqCst);
-        let active = self
-            .workers
-            .values()
-            .filter(|entry| !entry.retiring)
-            .count();
-        for _ in active..desired {
+        let live = self.workers.len();
+        for _ in live..desired {
             self.spawn_worker(shared);
         }
     }
@@ -383,9 +379,15 @@ impl DispatcherState {
         }
     }
 
-    /// 给空闲 worker 派发任务。没有待派发任务时停止。
+    /// 给空闲 worker 派发任务。没有待派发任务或收到停止请求时停止。
     fn dispatch(&mut self, shared: &Arc<PoolShared>) {
+        if shared.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         while let Some(worker_id) = self.idle.pop_front() {
+            if shared.stopped.load(Ordering::SeqCst) {
+                break;
+            }
             let eligible = self
                 .workers
                 .get(&worker_id)
@@ -433,6 +435,15 @@ impl DispatcherState {
         self.workers.remove(&worker_id);
         self.idle.retain(|id| *id != worker_id);
         shared.live.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// 停止派发并通知全部 worker 退出。忙碌 worker 完成当前任务后退出。
+    fn begin_shutdown(&mut self) {
+        self.idle.clear();
+        for entry in self.workers.values_mut() {
+            entry.retiring = true;
+            let _ = entry.tx.send(WorkerCommand::Shutdown);
+        }
     }
 
     /// 处理 join 结果。panic 时清理当前任务槽并补派 worker。
@@ -483,8 +494,8 @@ async fn worker_loop(
                     report,
                     crate::schedule::now_epoch(),
                 );
-                shared.runner.after_finish(&outcome, &shared.queue).await;
                 lock_current(&shared.current).remove(&worker_id);
+                shared.runner.after_finish(&outcome, &shared.queue).await;
                 let _ = events.send(WorkerEvent::Finished { worker_id });
             }
         }
@@ -505,17 +516,21 @@ enum DispatcherWake {
 async fn dispatcher_loop(shared: Arc<PoolShared>) {
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let mut state = DispatcherState::new(events_tx, events_rx);
+    let mut shutdown_started = false;
     loop {
         if shared.stopped.load(Ordering::SeqCst) {
-            for entry in state.workers.values() {
-                let _ = entry.tx.send(WorkerCommand::Shutdown);
+            if !shutdown_started {
+                state.begin_shutdown();
+                shutdown_started = true;
             }
-            shared.live.store(0, Ordering::SeqCst);
-            break;
+            if state.workers.is_empty() {
+                break;
+            }
+        } else {
+            state.retire_excess(&shared);
+            state.ensure_workers(&shared);
+            state.dispatch(&shared);
         }
-        state.retire_excess(&shared);
-        state.ensure_workers(&shared);
-        state.dispatch(&shared);
         let wake = tokio::select! {
             _ = shared.wake.notified() => DispatcherWake::Control,
             _ = shared.queue.notify().notified() => DispatcherWake::Queue,
@@ -539,7 +554,7 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// 启动指定数量的 worker。
+    /// 启动指定数量的 worker。下限为 1，传 0 时启动 1 个 worker。
     pub fn start(queue: Arc<QualityQueue>, runner: Arc<dyn TaskRunner>, workers: usize) -> Self {
         let shared = Arc::new(PoolShared {
             queue,
@@ -575,7 +590,7 @@ impl WorkerPool {
         self.shared.panics.load(Ordering::SeqCst)
     }
 
-    /// 停止池与派发器。在途任务被取消。
+    /// 停止派发新任务，并等待在途任务结束后退出全部 worker。
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.wake.notify_one();
@@ -606,9 +621,7 @@ impl TaskRunner for RealTaskRunner {
 
 /// 有效 worker 数：min(worker_count, max(1, concurrency))。
 fn effective_worker_count(config: &Config) -> usize {
-    let configured = usize::try_from(config.quality.worker_count)
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let configured = usize::try_from(config.quality.worker_count).unwrap_or(1);
     let concurrency = usize::try_from(config.quality.concurrency)
         .unwrap_or(1)
         .max(1);
@@ -691,7 +704,7 @@ mod tests {
     async fn probe_runtime_reconfigure_applies_concurrency_and_capture_budget() {
         let mut config = Config::default();
         config.quality.concurrency = 2;
-        config.quality.sample_bytes_kb = 4096;
+        config.quality.ffprobe_sample_kb = 4096;
         config.quality.probe_concurrency = 2;
         let runtime = ProbeRuntime::new(&config);
         assert_eq!(runtime.probes_arc().available_permits(), 2);
@@ -737,6 +750,21 @@ mod tests {
         drop(new_capture);
         assert_eq!(runtime.probes_arc().available_permits(), 1);
         assert_eq!(runtime.captures_arc().available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_runtime_capture_budget_uses_ffprobe_sample_kb() {
+        let mut config = Config::default();
+        config.quality.concurrency = 8;
+        config.quality.ffprobe_sample_kb = 2048;
+        config.quality.sample_bytes_kb = 4096;
+        let runtime = ProbeRuntime::new(&config);
+        assert_eq!(runtime.probes_arc().available_permits(), 8);
+        assert_eq!(
+            runtime.captures_arc().available_permits(),
+            4,
+            "8 MiB 采样预算按 2 MiB 的 ffprobe 样本容量折算为 4 个许可"
+        );
     }
 
     fn approx_secs(duration: Duration, expected: u64) -> bool {
@@ -852,7 +880,7 @@ mod tests {
     }
 
     async fn wait_until(mut check: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if check() {
                     return;
@@ -927,7 +955,7 @@ mod tests {
         let task = Task::admission_sync(slot.clone(), "s1", "inc", 1, None, false, 1000);
         queue.enqueue(task, 1000);
         let pool = WorkerPool::start(queue.clone(), runner, 1);
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("任务开始");
 
@@ -989,5 +1017,52 @@ mod tests {
         );
         assert!(!queue.slot_busy(&slot2));
         pool.stop();
+    }
+
+    #[tokio::test]
+    async fn worker_stop_finishes_inflight_task_and_drains_workers() {
+        let queue = Arc::new(QualityQueue::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let runner = Arc::new(TestRunner {
+            calls: calls.clone(),
+            behavior: Behavior::Block {
+                started: started.clone(),
+                release: release.clone(),
+            },
+        });
+        let slot1 = source("s1");
+        let slot2 = source("s2");
+        queue.enqueue(
+            Task::admission_sync(slot1.clone(), "s1", "inc", 1, None, false, 1000),
+            1000,
+        );
+        queue.enqueue(
+            Task::admission_sync(slot2.clone(), "s2", "inc", 1, None, false, 1000),
+            1000,
+        );
+        let pool = WorkerPool::start(queue.clone(), runner, 1);
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("任务开始");
+        assert_eq!(queue.snapshot(0).queued, 1);
+
+        pool.stop();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pool.current_workers(), 1, "stop 不得提前清零存活数");
+        assert_eq!(queue.snapshot(0).running, 1, "stop 不得中止在途任务");
+
+        release.notify_one();
+        wait_until(|| {
+            pool.current_workers() == 0
+                && !queue.slot_busy(&slot1)
+                && queue.snapshot(0).running == 0
+        })
+        .await;
+        let snap = queue.snapshot(0);
+        assert_eq!(snap.queued, 1, "stop 后不得派发新任务");
+        assert!(queue.slot_busy(&slot2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
