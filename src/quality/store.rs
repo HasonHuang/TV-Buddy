@@ -324,12 +324,10 @@ fn action_rank_sql(alias: &str) -> String {
     )
 }
 
-/// 写入 SQL：先比代次，再比测量时间。
+/// 写入 SQL：按 Spec §6.4 严格字典序比较。
 ///
-/// 测量时间相同，再比判定时间：
-/// - 判定时间相同，视为同秒写入，后写覆盖。
-/// - 判定时间更新时，只允许更高优先级动作覆盖。
-/// - 旧判定时间不覆盖。
+/// 顺序为代次、测量时间、判定时间、动作优先级。
+/// 动作优先级只在代次、测量时间、判定时间都相同时比较，且允许相等。
 fn upsert_sql() -> String {
     let excluded_rank = action_rank_sql("excluded");
     let current_rank = action_rank_sql("quality_results");
@@ -348,11 +346,11 @@ fn upsert_sql() -> String {
            guard_scope=excluded.guard_scope
          WHERE excluded.source_generation > quality_results.source_generation
             OR (excluded.source_generation = quality_results.source_generation
-                AND (excluded.measured_at > COALESCE(quality_results.measured_at, quality_results.checked_at)
-                     OR (excluded.measured_at = COALESCE(quality_results.measured_at, quality_results.checked_at)
-                         AND (excluded.checked_at = quality_results.checked_at
-                              OR (excluded.checked_at > quality_results.checked_at
-                                  AND ({excluded_rank}) > ({current_rank}))))))"
+                AND (excluded.measured_at > quality_results.measured_at
+                     OR (excluded.measured_at = quality_results.measured_at
+                         AND (excluded.checked_at > quality_results.checked_at
+                              OR (excluded.checked_at = quality_results.checked_at
+                                  AND ({excluded_rank}) >= ({current_rank}))))))"
     )
 }
 
@@ -548,18 +546,39 @@ mod tests {
             "旧 checked_at 不得覆盖"
         );
 
+        store.upsert(&result("k", 2, 150, 150, "held")).unwrap();
+        assert_eq!(
+            store.get("k").unwrap().unwrap().action,
+            "rejected",
+            "同时间结论类优先于 held"
+        );
+
+        store.upsert(&result("k", 2, 150, 150, "removed")).unwrap();
+        assert_eq!(
+            store.get("k").unwrap().unwrap().action,
+            "removed",
+            "同时间同优先级后写覆盖"
+        );
+
         store.upsert(&result("k", 2, 150, 160, "held")).unwrap();
         assert_eq!(
             store.get("k").unwrap().unwrap().action,
-            "rejected",
-            "结论类优先于 held"
+            "held",
+            "较新事件覆盖旧结论"
         );
 
-        store.upsert(&result("k", 2, 150, 160, "removed")).unwrap();
+        store.upsert(&result("k", 2, 150, 160, "rejected")).unwrap();
         assert_eq!(
             store.get("k").unwrap().unwrap().action,
             "rejected",
-            "同优先级不覆盖"
+            "同时间更高优先级覆盖"
+        );
+
+        store.upsert(&result("k", 3, 10, 10, "held")).unwrap();
+        assert_eq!(
+            store.get("k").unwrap().unwrap().action,
+            "held",
+            "更高代次覆盖"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

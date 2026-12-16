@@ -9614,6 +9614,10 @@ async fn sync_gate_admits_only_passing_channels() {
         .expect("正常频道结果");
     assert_eq!(checked, again, "未变化的已准入频道不重复探测");
 
+    // 旧结果与新移出事件必须在不同秒。排序先比判定时间。
+    while tv_buddy::schedule::now_epoch() <= checked {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let removed_url = format!("{}/sync-removed.m3u8", fixture.upstream);
     fixture
         .state

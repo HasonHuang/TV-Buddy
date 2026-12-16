@@ -1618,7 +1618,6 @@ mod tests {
                     action: "removal_paused".into(),
                     next_check_at: next,
                     checked_at: 1,
-                    measured_at: 1,
                     rule_hash: rule_hash(&rules, &probe),
                     ..QualityResult::default()
                 })
@@ -1642,7 +1641,6 @@ mod tests {
                 action: "removal_paused".into(),
                 next_check_at: 200,
                 checked_at: 2,
-                measured_at: 2,
                 rule_hash: rule_hash(&rules, &probe),
                 ..QualityResult::default()
             })
