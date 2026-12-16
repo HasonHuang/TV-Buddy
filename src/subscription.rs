@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -30,7 +31,7 @@ use crate::{
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// 计划中的一个分组。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedGroup {
     /// 上游原分组名（合并组取第一个上游分组）。
     pub original: String,
@@ -47,7 +48,7 @@ pub struct PlannedGroup {
 }
 
 /// 计划中的一个频道。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedChannel {
     pub key: String,
     pub id_base: String,

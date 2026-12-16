@@ -25,11 +25,12 @@ impl PendingKind {
         }
     }
 
-    /// 从存储值恢复类型。未知值按 `New`。
-    pub fn parse(value: &str) -> Self {
+    /// 从存储值恢复类型。未知值返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
-            "url_change" => Self::UrlChange,
-            _ => Self::New,
+            "new" => Some(Self::New),
+            "url_change" => Some(Self::UrlChange),
+            _ => None,
         }
     }
 }
@@ -334,9 +335,9 @@ mod tests {
     #[test]
     fn pending_kind_round_trips() {
         for kind in [PendingKind::New, PendingKind::UrlChange] {
-            assert_eq!(PendingKind::parse(kind.as_str()), kind);
+            assert_eq!(PendingKind::parse(kind.as_str()), Some(kind));
         }
-        assert_eq!(PendingKind::parse("未知"), PendingKind::New);
+        assert_eq!(PendingKind::parse("未知"), None);
     }
 
     #[test]

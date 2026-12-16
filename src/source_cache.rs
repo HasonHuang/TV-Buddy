@@ -29,13 +29,26 @@ struct Record {
     stored_at: u64,
 }
 
+/// 源状态落盘元数据。用于 gate 进度节流。
+struct GateFlush {
+    phase: String,
+    at: i64,
+}
+
+/// 源状态表与 gate 进度节流记录。
+#[derive(Default)]
+struct StatusTable {
+    statuses: HashMap<String, SourceStatus>,
+    gate_flushed: HashMap<String, GateFlush>,
+}
+
 /// 订阅源缓存：正文 + 状态。
 pub struct SourceCache {
     dir: PathBuf,
     status_path: PathBuf,
     ttl: RwLock<Duration>,
     entries: Mutex<HashMap<String, Record>>,
-    status: Mutex<HashMap<String, SourceStatus>>,
+    status: Mutex<StatusTable>,
     write_lock: Mutex<()>,
 }
 
@@ -65,7 +78,7 @@ impl SourceCache {
             }
         }
 
-        let status = fs::read(&status_path)
+        let statuses = fs::read(&status_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<HashMap<String, SourceStatus>>(&bytes).ok())
             .unwrap_or_default();
@@ -75,7 +88,10 @@ impl SourceCache {
             status_path,
             ttl: RwLock::new(ttl),
             entries: Mutex::new(entries),
-            status: Mutex::new(status),
+            status: Mutex::new(StatusTable {
+                statuses,
+                gate_flushed: HashMap::new(),
+            }),
             write_lock: Mutex::new(()),
         }
     }
@@ -159,6 +175,7 @@ impl SourceCache {
         self.status
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .statuses
             .clone()
     }
 
@@ -186,26 +203,90 @@ impl SourceCache {
     }
 
     /// 更新一个源的状态并落盘。
+    ///
+    /// 内存修改与写盘在同一把状态锁内完成，并发更新不会互相覆盖。
     pub fn update_status<F>(&self, id: &str, update: F)
     where
         F: FnOnce(&mut SourceStatus),
     {
-        let snapshot = {
-            let mut guard = self
-                .status
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let status = guard.entry(id.to_string()).or_default();
-            update(status);
-            guard.clone()
-        };
-        let _guard = self
-            .write_lock
+        let mut table = self
+            .status
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let status = table.statuses.entry(id.to_string()).or_default();
+        update(status);
+        self.persist_status(&table);
+    }
+
+    /// 设置 gate 阶段。变化后立即更新内存并落盘。
+    pub fn set_gate_phase(&self, source_id: &str, phase: &str, now_secs: i64) {
+        let mut table = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let status = table.statuses.entry(source_id.to_string()).or_default();
+        status.gate_phase = phase.to_string();
+        status.gate_last_at = unix_from_i64(now_secs);
+        self.persist_status(&table);
+        table.gate_flushed.insert(
+            source_id.to_string(),
+            GateFlush {
+                phase: phase.to_string(),
+                at: now_secs,
+            },
+        );
+    }
+
+    /// 更新 gate 进度。
+    ///
+    /// 同一 phase 下距上次落盘不足 5 秒时只更新内存。
+    pub fn set_gate_progress(&self, source_id: &str, done: usize, total: usize, now_secs: i64) {
+        let mut table = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let phase = {
+            let status = table.statuses.entry(source_id.to_string()).or_default();
+            status.gate_tested = done;
+            status.gate_remaining = total.saturating_sub(done);
+            status.gate_last_at = unix_from_i64(now_secs);
+            status.gate_phase.clone()
+        };
+        let should_flush = match table.gate_flushed.get(source_id) {
+            Some(last) => last.phase != phase || now_secs.saturating_sub(last.at) >= 5,
+            None => true,
+        };
+        if should_flush {
+            self.persist_status(&table);
+            table.gate_flushed.insert(
+                source_id.to_string(),
+                GateFlush {
+                    phase,
+                    at: now_secs,
+                },
+            );
+        }
+    }
+
+    /// 清除 gate 阶段并立即落盘。
+    pub fn clear_gate_phase(&self, source_id: &str) {
+        let mut table = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(status) = table.statuses.get_mut(source_id) else {
+            return;
+        };
+        status.gate_phase.clear();
+        self.persist_status(&table);
+        table.gate_flushed.remove(source_id);
+    }
+
+    /// 按状态锁内的当前内存表落盘。调用方必须持有状态锁。
+    fn persist_status(&self, table: &StatusTable) {
         let _ = write_atomic(
             &self.status_path,
-            &serde_json::to_vec(&snapshot).unwrap_or_default(),
+            &serde_json::to_vec(&table.statuses).unwrap_or_default(),
         );
     }
 
@@ -213,36 +294,30 @@ impl SourceCache {
     ///
     /// 返回是否有改动。没有改动时不落盘。
     pub fn clear_guard_pause(&self) -> bool {
-        let snapshot = {
-            let mut guard = self
-                .status
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut changed = false;
-            for status in guard.values_mut() {
-                if status.gate_paused && status.gate_pause_reason == "guard" {
-                    status.gate_paused = false;
-                    status.gate_pause_reason.clear();
-                    // 阶段也要清。否则来源页显示“已暂停”但没有原因。
-                    status.gate_phase.clear();
-                    changed = true;
-                }
-            }
-            if !changed {
-                return false;
-            }
-            guard.clone()
-        };
-        let _guard = self
-            .write_lock
+        let mut table = self
+            .status
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _ = write_atomic(
-            &self.status_path,
-            &serde_json::to_vec(&snapshot).unwrap_or_default(),
-        );
+        let mut changed = false;
+        for status in table.statuses.values_mut() {
+            if status.gate_paused && status.gate_pause_reason == "guard" {
+                status.gate_paused = false;
+                status.gate_pause_reason.clear();
+                // 阶段也要清。否则来源页显示“已暂停”但没有原因。
+                status.gate_phase.clear();
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        self.persist_status(&table);
         true
     }
+}
+
+fn unix_from_i64(secs: i64) -> u64 {
+    u64::try_from(secs).unwrap_or(0)
 }
 
 fn now_secs() -> u64 {
@@ -331,6 +406,108 @@ mod tests {
         }
         assert!(cache.get_with_ttl(key, Duration::from_secs(1)).is_none());
         assert!(cache.get_with_ttl(key, Duration::from_secs(0)).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_status_updates_do_not_lose_entries() {
+        let dir = std::env::temp_dir().join(format!("source-cache-{}", uuid::Uuid::new_v4()));
+        let cache = std::sync::Arc::new(SourceCache::load(&dir, Duration::from_secs(60)));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let cache = cache.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..10 {
+                    cache.set_channels(&format!("s{index}"), round);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("线程正常结束");
+        }
+        let statuses = cache.statuses();
+        assert_eq!(statuses.len(), 8, "并发更新不得丢源");
+        let persisted: HashMap<String, SourceStatus> =
+            serde_json::from_slice(&fs::read(&cache.status_path).expect("读取状态文件"))
+                .expect("解析状态文件");
+        assert_eq!(persisted.len(), 8, "落盘文件必须包含全部源");
+        for index in 0..8 {
+            assert_eq!(
+                persisted
+                    .get(&format!("s{index}"))
+                    .expect("源状态存在")
+                    .channels,
+                9,
+                "最后一次更新必须保留"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_progress_is_throttled_and_phase_change_flushes_immediately() {
+        let dir = std::env::temp_dir().join(format!("source-cache-{}", uuid::Uuid::new_v4()));
+        let cache = SourceCache::load(&dir, Duration::from_secs(60));
+        let read_disk = || -> HashMap<String, SourceStatus> {
+            serde_json::from_slice(&fs::read(&cache.status_path).expect("读取状态文件"))
+                .expect("解析状态文件")
+        };
+
+        cache.set_gate_phase("s1", "gating", 1_000);
+        let disk = read_disk();
+        let status = disk.get("s1").expect("状态存在");
+        assert_eq!(status.gate_phase, "gating");
+        assert_eq!(status.gate_last_at, 1_000);
+
+        // 同一 phase 下距上次落盘不足 5 秒：只更新内存。
+        cache.set_gate_progress("s1", 1, 10, 1_001);
+        cache.set_gate_progress("s1", 2, 10, 1_003);
+        let statuses = cache.statuses();
+        let status = statuses.get("s1").expect("状态存在");
+        assert_eq!(status.gate_tested, 2);
+        assert_eq!(status.gate_remaining, 8);
+        assert_eq!(status.gate_last_at, 1_003);
+        let disk = read_disk();
+        let status = disk.get("s1").expect("状态存在");
+        assert_eq!(status.gate_tested, 0, "节流期内不落盘");
+        assert_eq!(status.gate_remaining, 0, "节流期内不落盘");
+
+        // 满 5 秒后下一次调用落盘。
+        cache.set_gate_progress("s1", 3, 10, 1_005);
+        let disk = read_disk();
+        let status = disk.get("s1").expect("状态存在");
+        assert_eq!(status.gate_tested, 3);
+        assert_eq!(status.gate_remaining, 7);
+        assert_eq!(status.gate_last_at, 1_005);
+
+        // 同一 phase 再次节流，5 秒后落盘。
+        cache.set_gate_progress("s1", 4, 10, 1_008);
+        assert_eq!(read_disk().get("s1").expect("状态存在").gate_tested, 3);
+        cache.set_gate_progress("s1", 5, 10, 1_010);
+        assert_eq!(read_disk().get("s1").expect("状态存在").gate_tested, 5);
+
+        // phase 变化立即落盘。
+        cache.set_gate_phase("s1", "paused", 1_011);
+        let disk = read_disk();
+        let status = disk.get("s1").expect("状态存在");
+        assert_eq!(status.gate_phase, "paused");
+        assert_eq!(status.gate_last_at, 1_011);
+        assert_eq!(status.gate_tested, 5, "phase 落盘包含当前进度");
+
+        // 新 phase 的节流从未落盘时间重新计算。
+        cache.set_gate_progress("s1", 6, 10, 1_012);
+        assert_eq!(read_disk().get("s1").expect("状态存在").gate_tested, 5);
+        cache.set_gate_progress("s1", 7, 10, 1_016);
+        assert_eq!(read_disk().get("s1").expect("状态存在").gate_tested, 7);
+
+        // clear_gate_phase 立即清除并落盘。
+        cache.clear_gate_phase("s1");
+        let disk = read_disk();
+        let status = disk.get("s1").expect("状态存在");
+        assert_eq!(status.gate_phase, "");
+        assert_eq!(status.gate_tested, 7, "清除 phase 不丢进度");
+        let statuses = cache.statuses();
+        assert_eq!(statuses.get("s1").expect("状态存在").gate_phase, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

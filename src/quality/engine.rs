@@ -465,7 +465,12 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         }
     });
 
-    let decision = decide(&outcomes, measure_only, &guard, &probe);
+    let mut decision = decide(&outcomes, measure_only, &guard, &probe);
+    for result in &mut decision.results {
+        if result.scope == "sync" {
+            result.source_generation = state.task_store.source_generation_for(&result.source_id);
+        }
+    }
     let EngineDecision {
         removals,
         manual_entries,

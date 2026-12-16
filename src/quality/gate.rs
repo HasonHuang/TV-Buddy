@@ -392,6 +392,20 @@ fn stats_for(outcomes: &[CandidateOutcome], targets: &GateTargets) -> GateStats 
     }
 }
 
+/// 给同步结果填入源代次。手动结果保持 0。
+fn fill_source_generation(mut outcome: GateOutcome, source_generation: u64) -> GateOutcome {
+    match &mut outcome {
+        GateOutcome::Apply { results, .. } | GateOutcome::Paused { results, .. } => {
+            for result in results.iter_mut() {
+                if result.scope == "sync" {
+                    result.source_generation = source_generation;
+                }
+            }
+        }
+    }
+    outcome
+}
+
 fn result_for(
     candidate: &Candidate,
     outcome: &CandidateOutcome,
@@ -548,6 +562,7 @@ pub async fn filter_plan(
             remaining: 0,
         };
     }
+    let source_generation = state.task_store.source_generation_for(&source.id);
 
     let cursor = state
         .sources
@@ -610,7 +625,10 @@ pub async fn filter_plan(
             );
         }
         if gate_expired(started, budget_secs) {
-            return paused_outcome("budget", &outcomes, &targets, &probe);
+            return fill_source_generation(
+                paused_outcome("budget", &outcomes, &targets, &probe),
+                source_generation,
+            );
         }
         let mut candidate = candidate.clone();
         candidate.previous_first_fail_at = previous_first_fail(state, &candidate);
@@ -618,7 +636,10 @@ pub async fn filter_plan(
         let probe_error = outcome.measurement.probe_error;
         outcomes.push(outcome);
         if probe_error {
-            return decide(plan, &targets, &outcomes, &guard, &probe);
+            return fill_source_generation(
+                decide(plan, &targets, &outcomes, &guard, &probe),
+                source_generation,
+            );
         }
     }
 
@@ -661,7 +682,10 @@ pub async fn filter_plan(
         targets.new.truncate(processed);
     }
 
-    decide(plan, &targets, &outcomes, &guard, &probe)
+    fill_source_generation(
+        decide(plan, &targets, &outcomes, &guard, &probe),
+        source_generation,
+    )
 }
 
 fn previous_first_fail(state: &AppState, candidate: &Candidate) -> Option<i64> {

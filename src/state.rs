@@ -39,6 +39,8 @@ pub struct AppState {
     pub config_store: crate::config::ConfigStore,
     /// 质量结果仓库。
     pub quality_store: crate::quality::store::QualityStore,
+    /// 质量任务队列的 pending、账本与源状态仓库。
+    pub task_store: crate::quality::task_store::TaskStore,
     /// 当前配置快照。
     pub config: ArcSwap<Config>,
     /// 配置里的频道键 `gid/cid`。统计中间件用它做 O(1) 校验，
@@ -150,6 +152,7 @@ impl AppState {
         let users = crate::users::UserStore::attach(conn.clone())?;
         let history = crate::metrics_store::Store::new(conn.clone())?;
         let quality_store = crate::quality::store::QualityStore::new(conn.clone());
+        let task_store = crate::quality::task_store::TaskStore::new(conn.clone());
         let epg_store = crate::epg_store::Store::attach(conn.clone())?;
         let epg = crate::epg::EpgState::load(&cache_dir);
         let offset_hours = config.server.timezone_offset_hours as i64;
@@ -166,6 +169,7 @@ impl AppState {
             conn,
             config_store,
             quality_store,
+            task_store,
             config: ArcSwap::from_pointee(config),
             channel_keys: ArcSwap::from_pointee(channel_keys),
             sessions: SessionStore::new(ttl),
