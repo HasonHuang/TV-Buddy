@@ -178,7 +178,7 @@ pub async fn commit_single(
                 duration_ms: elapsed_ms(started),
                 ..stats
             },
-            samples: samples.to_vec(),
+            samples: Vec::new(),
             note: None,
         };
     }
@@ -269,15 +269,27 @@ pub async fn commit_single(
 }
 
 /// 提交一个检测父运行的全部样本。
+///
+/// 取消与提交按 `admission_lock` 串行化。调用 `QualityQueue::cancel_parent` 的
+/// 钩子与接口路由必须先持有该锁，再调用取消方法。
 pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> TaskReport {
     let started = Instant::now();
+    let config_snapshot = state.snapshot();
+    let ffprobe_ready = if config_snapshot.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    let _admission = state.admission_lock.lock().await;
     let Some(snapshot) = state.quality_queue.parent_snapshot(run_id, now) else {
         return parent_failure_report(run_id, "父运行不存在");
     };
-    if snapshot.state != crate::quality::queue::ParentState::Active {
+    if !matches!(
+        snapshot.state,
+        crate::quality::queue::ParentState::Active | crate::quality::queue::ParentState::Paused
+    ) {
         let disposition = match snapshot.state {
-            crate::quality::queue::ParentState::Paused
-            | crate::quality::queue::ParentState::Queued => TaskDisposition::Yielded,
+            crate::quality::queue::ParentState::Queued => TaskDisposition::Yielded,
             _ => TaskDisposition::Failed,
         };
         return TaskReport {
@@ -286,10 +298,10 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
             disposition,
             stats: TaskStats::default(),
             samples: Vec::new(),
-            note: Some("父运行未处于活动状态".to_string()),
+            note: Some("父运行未处于活动或暂停状态".to_string()),
         };
     }
-    let Some(samples) = state.quality_queue.parent_samples(run_id) else {
+    let Some(samples) = state.quality_queue.parent_done_samples(run_id) else {
         return parent_failure_report(run_id, "父运行样本不存在");
     };
     if samples.is_empty() {
@@ -307,27 +319,6 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
     }
     let snapshot_measure_only = snapshot.measure_only;
     let scope = snapshot.scope.clone();
-    let config_snapshot = state.snapshot();
-    let ffprobe_ready = if config_snapshot.quality.ffprobe {
-        state.ffprobe_ready().await
-    } else {
-        false
-    };
-    let _admission = state.admission_lock.lock().await;
-    let still_active = state
-        .quality_queue
-        .parent_snapshot(run_id, now)
-        .is_some_and(|snapshot| snapshot.state == crate::quality::queue::ParentState::Active);
-    if !still_active {
-        return TaskReport {
-            task_id: run_id.to_string(),
-            generation: 0,
-            disposition: TaskDisposition::Yielded,
-            stats: TaskStats::default(),
-            samples: Vec::new(),
-            note: Some("父运行状态已变化".to_string()),
-        };
-    }
     let quality_store = &state.quality_store;
     let result = state.commit_quality_config_tx(|tx, config| {
         let mut pending = HashMap::new();
@@ -396,7 +387,7 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn fill_probe_counts(stats: &mut TaskStats, samples: &[SampleSummary]) {
+pub(crate) fn fill_probe_counts(stats: &mut TaskStats, samples: &[SampleSummary]) {
     for sample in samples {
         match sample.class {
             SampleClass::RealProbe | SampleClass::ManualChannel => {
@@ -482,7 +473,7 @@ fn process_commit(
                 }
             }
             Validation::Sync(resolved) => {
-                if resolved.flush {
+                if resolved.flush || paused_sources.contains(&resolved.sample.source_id) {
                     continue;
                 }
                 if resolved.sample.outcome == SampleOutcome::ProbeError
@@ -656,7 +647,15 @@ fn validate_sample(
             cleared_sources,
             ctx,
         ),
-        None => validate_materialized(tx, quality_store, config, sample, cleared_sources, ctx),
+        None => validate_materialized(
+            tx,
+            quality_store,
+            config,
+            sample,
+            pending,
+            cleared_sources,
+            ctx,
+        ),
     }
 }
 
@@ -765,9 +764,11 @@ fn validate_pending(
             return Ok(Validation::Drop("identity_mismatch"));
         }
     }
+    if row.plan_hash.is_empty() {
+        return Ok(Validation::Drop("plan_hash_mismatch"));
+    }
     let plan_hash_ok = if state_row.plan_hash.is_empty() {
-        let computed = identity::plan_hash(config, &source);
-        row.plan_hash.is_empty() || row.plan_hash == computed
+        row.plan_hash == identity::plan_hash(config, &source)
     } else {
         row.plan_hash == state_row.plan_hash
     };
@@ -775,6 +776,8 @@ fn validate_pending(
         return Ok(Validation::Drop("plan_hash_mismatch"));
     }
     if row.payload_version != PENDING_PAYLOAD_VERSION {
+        delete_pending(tx, pending, row.id)?;
+        mark_source_resync(tx, &state_row, ctx.now)?;
         return Ok(Validation::Drop("payload_version"));
     }
     let payload: PendingPayload = serde_json::from_str(&row.payload)
@@ -919,6 +922,7 @@ fn validate_materialized(
     quality_store: &QualityStore,
     config: &Config,
     sample: &SampleSummary,
+    pending: &mut HashMap<i64, PendingRow>,
     cleared_sources: &mut HashSet<String>,
     ctx: &ValidationCtx<'_>,
 ) -> anyhow::Result<Validation> {
@@ -929,15 +933,11 @@ fn validate_materialized(
         .find(|source| source.id == sample.source_id)
         .cloned()
     else {
-        if cleared_sources.insert(sample.source_id.clone()) {
-            TaskStore::clear_source_pending_tx(tx, &sample.source_id)?;
-        }
+        clear_source_pending(tx, pending, cleared_sources, &sample.source_id)?;
         return Ok(Validation::Drop("source_missing"));
     };
     if !source.enabled || source.mode != "sync" {
-        if cleared_sources.insert(source.id.clone()) {
-            TaskStore::clear_source_pending_tx(tx, &source.id)?;
-        }
+        clear_source_pending(tx, pending, cleared_sources, &source.id)?;
         return Ok(Validation::Drop("source_inactive"));
     }
     let Some(state_row) = TaskStore::source_state_tx(tx, &source.id)? else {
@@ -962,48 +962,45 @@ fn validate_materialized(
     if !sample.source_key.is_empty() && channel.source_key != sample.source_key {
         return Ok(Validation::Drop("channel_key_changed"));
     }
+    if !channel.sync_follow {
+        clear_matching_channel_pending(tx, pending, &source.id, group.id.as_str(), channel)?;
+        return Ok(Validation::Drop("sync_follow_disabled"));
+    }
     let rules = crate::quality::rules::effective_rules(config, group, channel);
     if !rules.enabled {
         return Ok(Validation::Drop("exempt"));
     }
-    let fingerprint = sample
+    let Some(sample_fingerprint) = sample
         .candidate_fingerprint
         .clone()
-        .filter(|value| !value.is_empty());
-    let ledger_row = match fingerprint.as_deref() {
-        Some(fp) => TaskStore::ledger_get_tx(tx, &source.id, &state_row.incarnation, fp)?,
-        None => None,
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Validation::Drop("fingerprint_missing"));
     };
-    let current_rule_hash = rule_hash(&rules, ctx.probe);
-    if let Some(row) = &ledger_row {
-        if row.rule_hash != current_rule_hash || row.probe_fingerprint != ctx.probe_fp {
-            return Ok(Validation::Drop("rule_changed"));
-        }
+    let mut candidate = materialized_candidate(config, &source, group, channel);
+    let current_fingerprint =
+        materialized_fingerprint(config, &source, &state_row, &candidate, ctx.ffprobe_ready);
+    if sample_fingerprint != current_fingerprint {
+        return Ok(Validation::Drop("fingerprint_mismatch"));
+    }
+    let Some(ledger_row) =
+        TaskStore::ledger_get_tx(tx, &source.id, &state_row.incarnation, &current_fingerprint)?
+    else {
+        return Ok(Validation::Drop("ledger_missing"));
+    };
+    let current_rule_hash = rule_hash(&candidate.rules, ctx.probe);
+    if ledger_row.candidate_fingerprint != current_fingerprint
+        || ledger_row.source_key != candidate.source_key
+        || ledger_row.url_hash != candidate.url_hash
+        || ledger_row.rule_hash != current_rule_hash
+        || ledger_row.probe_fingerprint != ctx.probe_fp
+    {
+        return Ok(Validation::Drop("ledger_mismatch"));
     }
     let result_key = format!("sync:{}:{}", source.id, channel.source_key);
     let previous = quality_store.get_tx(tx, &result_key)?;
-    let candidate = Candidate {
-        key: result_key.clone(),
-        scope: CandidateScope::Sync,
-        source_id: source.id.clone(),
-        source_key: channel.source_key.clone(),
-        gid: group.id.clone(),
-        cid: channel.id.clone(),
-        name: channel.name.clone(),
-        target_group: group.name.clone(),
-        url: channel.url.clone(),
-        existing_url: None,
-        headers: Vec::new(),
-        proxy: None,
-        rules,
-        url_hash: url_hash_hex(&channel.url),
-        is_url_change: false,
-        sync_follow: channel.sync_follow,
-        offline_on_fail: config.offline_on_fail_for(&group.id, &channel.id),
-        interval_secs: config.quality.interval_hours.saturating_mul(3_600),
-        previous_first_fail_at: previous.as_ref().and_then(|row| row.first_fail_at),
-    };
-    let (measurement, measurement_json) = measurement_from_ledger(sample, ledger_row.as_ref())?;
+    candidate.previous_first_fail_at = previous.as_ref().and_then(|row| row.first_fail_at);
+    let (measurement, measurement_json) = measurement_from_ledger(sample, Some(&ledger_row))?;
     Ok(Validation::Sync(Box::new(ResolvedSync {
         kind: SyncKind::Materialized,
         candidate,
@@ -1017,9 +1014,88 @@ fn validate_materialized(
         measurement,
         measurement_json,
         sample: sample.clone(),
-        fingerprint,
+        fingerprint: Some(current_fingerprint),
         previous_attempts: previous.as_ref().map_or(0, |row| row.attempts),
     })))
+}
+
+/// 由当前配置构造物化同步频道的候选。
+pub(crate) fn materialized_candidate(
+    config: &Config,
+    source: &PlaylistSource,
+    group: &crate::config::model::Group,
+    channel: &crate::config::model::Channel,
+) -> Candidate {
+    let rules = crate::quality::rules::effective_rules(config, group, channel);
+    let headers = engine::candidate_headers(group, channel);
+    let proxy = config
+        .proxy_for(&group.id, &channel.id)
+        .or(source.proxy.as_ref())
+        .cloned();
+    Candidate {
+        key: format!("sync:{}:{}", source.id, channel.source_key),
+        scope: CandidateScope::Sync,
+        source_id: source.id.clone(),
+        source_key: channel.source_key.clone(),
+        gid: group.id.clone(),
+        cid: channel.id.clone(),
+        name: channel.name.clone(),
+        target_group: group.name.clone(),
+        url: channel.url.clone(),
+        existing_url: None,
+        headers,
+        proxy,
+        rules,
+        url_hash: url_hash_hex(&channel.url),
+        is_url_change: false,
+        sync_follow: channel.sync_follow,
+        offline_on_fail: config.offline_on_fail_for(&group.id, &channel.id),
+        interval_secs: config.quality.interval_hours.saturating_mul(3_600),
+        previous_first_fail_at: None,
+    }
+}
+
+/// 物化频道候选的当前指纹。物化频道以 `source_key` 作为身份键。
+pub(crate) fn materialized_fingerprint(
+    config: &Config,
+    source: &PlaylistSource,
+    state: &SourceState,
+    candidate: &Candidate,
+    ffprobe_ready: bool,
+) -> String {
+    worker::candidate_fingerprint_for(
+        &source.id,
+        &state.incarnation,
+        &candidate.source_key,
+        candidate,
+        config,
+        ffprobe_ready,
+    )
+}
+
+fn clear_matching_channel_pending(
+    tx: &Transaction<'_>,
+    pending: &mut HashMap<i64, PendingRow>,
+    source_id: &str,
+    gid: &str,
+    channel: &crate::config::model::Channel,
+) -> anyhow::Result<()> {
+    let ids: Vec<i64> = pending
+        .values()
+        .filter(|row| {
+            row.source_id == source_id
+                && ((!row.existing_gid.is_empty()
+                    && row.existing_gid == gid
+                    && row.existing_cid == channel.id)
+                    || (!row.existing_key.is_empty() && row.existing_key == channel.source_key)
+                    || row.planned_key == channel.source_key)
+        })
+        .map(|row| row.id)
+        .collect();
+    for id in ids {
+        delete_pending(tx, pending, id)?;
+    }
+    Ok(())
 }
 
 fn locate_channel_by_ids<'a>(
@@ -1415,27 +1491,6 @@ fn process_sync(
                 next_check_at,
             ));
         }
-    } else if guard_tripped {
-        if resolved.kind == SyncKind::Materialized && !resolved.sync_follow && !is_pass {
-            action = Action::Kept;
-            attempts = new_attempts;
-            next_check_at = now_after_backoff(now, attempts);
-        } else {
-            action = if is_pass {
-                Action::Held
-            } else if resolved.kind == SyncKind::UrlChange
-                || (resolved.kind == SyncKind::Materialized && resolved.sync_follow)
-            {
-                Action::RemovalPaused
-            } else {
-                Action::Held
-            };
-            attempts = new_attempts;
-            next_check_at = now_after_backoff(now, attempts);
-            if resolved.pending.is_some() {
-                pending_update = Some((PendingState::Held, attempts, held_scope, next_check_at));
-            }
-        }
     } else if paused {
         if resolved.kind == SyncKind::Materialized && !resolved.sync_follow && !is_pass {
             action = Action::Kept;
@@ -1460,6 +1515,27 @@ fn process_sync(
                     row.guard_scope,
                     next_check_at,
                 ));
+            }
+        }
+    } else if guard_tripped {
+        if resolved.kind == SyncKind::Materialized && !resolved.sync_follow && !is_pass {
+            action = Action::Kept;
+            attempts = new_attempts;
+            next_check_at = now_after_backoff(now, attempts);
+        } else {
+            action = if is_pass {
+                Action::Held
+            } else if resolved.kind == SyncKind::UrlChange
+                || (resolved.kind == SyncKind::Materialized && resolved.sync_follow)
+            {
+                Action::RemovalPaused
+            } else {
+                Action::Held
+            };
+            attempts = new_attempts;
+            next_check_at = now_after_backoff(now, attempts);
+            if resolved.pending.is_some() {
+                pending_update = Some((PendingState::Held, attempts, held_scope, next_check_at));
             }
         }
     } else {
@@ -1678,15 +1754,19 @@ mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
     use crate::{
-        config::model::{Channel, Group, PlaylistSource, QualityOverride},
+        config::model::{Channel, Group, PlaylistSource, ProxyCfg, QualityOverride},
         quality::{
             engine::RunTrigger,
             identity::plan_hash,
-            queue::{CancelFlag, ParentKind, ParentRun, ParentState, TaskReport},
+            queue::{
+                CancelFlag, DispatchedTask, ParentKind, ParentRun, ParentState, TaskKind,
+                TaskReport,
+            },
             worker::{build_admission_work, AdmissionWork},
         },
         subscription::{PlannedChannel, PlannedGroup},
     };
+    use serde_json::json;
 
     struct Fixture {
         state: Arc<AppState>,
@@ -2105,15 +2185,14 @@ mod tests {
         }
     }
 
-    async fn feed_parent(
+    fn register_done_parent(
         fixture: &Fixture,
         scope: RunScope,
         measure_only: bool,
-        mut samples_by_slot: HashMap<SlotKey, Vec<SampleSummary>>,
-    ) -> (String, TaskReport) {
+        children: &[(SlotKey, TaskDisposition, Vec<SampleSummary>)],
+    ) -> String {
         let queue = &fixture.state.quality_queue;
-        let mut slots: Vec<SlotKey> = samples_by_slot.keys().cloned().collect();
-        slots.sort();
+        let slots: Vec<SlotKey> = children.iter().map(|(slot, _, _)| slot.clone()).collect();
         let run_id = format!("run-{}", uuid::Uuid::new_v4());
         let parent = ParentRun {
             run_id: run_id.clone(),
@@ -2131,25 +2210,112 @@ mod tests {
             include_not_due: false,
             measure_only,
         };
-        queue.register_parent(parent, slots.clone(), fixture.now);
-        for _ in 0..slots.len() {
+        queue.register_parent(parent, slots, fixture.now);
+        let mut remaining: HashMap<SlotKey, (TaskDisposition, Vec<SampleSummary>)> = children
+            .iter()
+            .cloned()
+            .map(|(slot, disposition, samples)| (slot, (disposition, samples)))
+            .collect();
+        for _ in 0..children.len() {
             let Some(dispatched) = queue.try_dispatch(fixture.now) else {
                 break;
             };
             let task = dispatched.task;
-            let samples = samples_by_slot.remove(&task.slot).unwrap_or_default();
+            let (disposition, samples) = remaining
+                .remove(&task.slot)
+                .unwrap_or((TaskDisposition::Done, Vec::new()));
             let report = TaskReport {
                 task_id: task.task_id.clone(),
                 generation: task.generation,
-                disposition: TaskDisposition::Done,
+                disposition,
                 stats: TaskStats::default(),
                 samples,
                 note: None,
             };
             queue.finish(&task.task_id, task.generation, report, fixture.now);
         }
+        run_id
+    }
+
+    async fn feed_parent(
+        fixture: &Fixture,
+        scope: RunScope,
+        measure_only: bool,
+        samples_by_slot: HashMap<SlotKey, Vec<SampleSummary>>,
+    ) -> (String, TaskReport) {
+        let children: Vec<(SlotKey, TaskDisposition, Vec<SampleSummary>)> = samples_by_slot
+            .into_iter()
+            .map(|(slot, samples)| (slot, TaskDisposition::Done, samples))
+            .collect();
+        let run_id = register_done_parent(fixture, scope, measure_only, &children);
         let report = commit_parent(&fixture.state, &run_id, fixture.now).await;
         (run_id, report)
+    }
+
+    fn materialized_sample(
+        fixture: &Fixture,
+        state: &SourceState,
+        gid: &str,
+        cid: &str,
+        outcome: SampleOutcome,
+        measured_at: i64,
+        seed_ledger: bool,
+    ) -> (SampleSummary, String) {
+        let config = fixture.state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == state.source_id)
+            .expect("测试源存在");
+        let group = config.group(gid).expect("测试分组存在");
+        let channel = group
+            .channels
+            .iter()
+            .find(|channel| channel.id == cid)
+            .expect("测试频道存在");
+        let candidate = materialized_candidate(&config, source, group, channel);
+        let fingerprint = materialized_fingerprint(&config, source, state, &candidate, false);
+        let stored = measurement_for(outcome);
+        if seed_ledger {
+            let probe = ProbeSignature::from_config(config.as_ref(), false);
+            fixture.put_ledger(&LedgerRow {
+                source_id: state.source_id.clone(),
+                incarnation: state.incarnation.clone(),
+                candidate_fingerprint: fingerprint.clone(),
+                source_key: candidate.source_key.clone(),
+                url_hash: candidate.url_hash.clone(),
+                rule_hash: rule_hash(&candidate.rules, &probe),
+                probe_fingerprint: worker::probe_fingerprint(&probe),
+                status: LedgerStatus::Measured,
+                attempts: 0,
+                checked_at: measured_at,
+                next_check_at: 0,
+                measurement: serde_json::to_string(&stored).expect("序列化测量"),
+            });
+        }
+        let sample = SampleSummary {
+            slot: SlotKey::Source(state.source_id.clone()),
+            source_id: state.source_id.clone(),
+            incarnation: state.incarnation.clone(),
+            generation: state.generation,
+            pending_id: None,
+            candidate_fingerprint: Some(fingerprint.clone()),
+            gid: group.id.clone(),
+            cid: channel.id.clone(),
+            source_key: channel.source_key.clone(),
+            identity_key: channel.source_key.clone(),
+            guard_scope: GuardScope::Source,
+            outcome,
+            class: SampleClass::RealProbe,
+            measured_at,
+            attempts: 0,
+            probe_group: format!("mat-{}-{}-{}", state.source_id, channel.id, measured_at),
+            measurement: None,
+            invalid: false,
+            note: None,
+        };
+        (sample, fingerprint)
     }
 
     #[tokio::test]
@@ -3704,5 +3870,944 @@ mod tests {
                 .map_or(fixture.now, |_| state_after.resync_due)
         );
         assert!(state_after.resync_due >= fixture.now);
+    }
+
+    fn pass_outcome(candidate: Candidate) -> crate::quality::gate::CandidateOutcome {
+        crate::quality::gate::CandidateOutcome {
+            candidate,
+            measurement: crate::quality::rules::Measurement {
+                reachable: true,
+                probe_error: false,
+                http_status: Some(200),
+                delay_ms: Some(10),
+                speed_mib: Some(5.0),
+                width: None,
+                height: None,
+                error: None,
+            },
+            verdict: Verdict {
+                ok: true,
+                reachable: true,
+                reason: Reason::Pass,
+            },
+            bytes: 512,
+            duration_ms: 1,
+        }
+    }
+
+    struct YieldingProber {
+        flag: CancelFlag,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::quality::worker::Prober for YieldingProber {
+        async fn probe(
+            &self,
+            _state: &Arc<AppState>,
+            request: crate::quality::worker::ProbeRequest,
+        ) -> crate::quality::gate::CandidateOutcome {
+            self.flag.cancel();
+            pass_outcome(request.candidate)
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_pass_and_fail_update_results_and_membership() {
+        let mut config = base_config();
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![
+                sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1"),
+                sync_channel("s1", "c2", "k2", "http://up/2.m3u8", "频道2"),
+            ],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let measured_at = fixture.now - 4;
+        let (pass_sample, pass_fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let (fail_sample, fail_fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c2",
+            SampleOutcome::Fail,
+            measured_at,
+            true,
+        );
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![pass_sample, fail_sample]);
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+
+        let snapshot = fixture.state.snapshot();
+        let keys: Vec<&str> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .map(|channel| channel.source_key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["k1"]);
+        let pass_result = fixture.result("sync:s1:k1").expect("通过结果");
+        assert_eq!(pass_result.action, "admitted");
+        assert_eq!(pass_result.attempts, 0);
+        assert_eq!(pass_result.next_check_at, measured_at + 6 * 3_600);
+        let fail_result = fixture.result("sync:s1:k2").expect("失败结果");
+        assert_eq!(fail_result.action, "removed");
+        assert_eq!(fail_result.attempts, 1);
+        assert_eq!(fail_result.next_check_at, fixture.now + 60);
+        let pass_ledger = fixture.ledger("s1", "inc", &pass_fp).expect("通过账本");
+        assert_eq!(pass_ledger.status, LedgerStatus::Admitted);
+        let fail_ledger = fixture.ledger("s1", "inc", &fail_fp).expect("失败账本");
+        assert_eq!(fail_ledger.status, LedgerStatus::Removed);
+        assert_eq!(fail_ledger.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn materialized_probe_error_skips_without_removal() {
+        let mut config = base_config();
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1")],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let measured_at = fixture.now - 4;
+        let (sample, fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::ProbeError,
+            measured_at,
+            true,
+        );
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k1"));
+        let result = fixture.result("sync:s1:k1").expect("探测错误结果");
+        assert_eq!(result.action, "skipped");
+        assert_eq!(result.reason, "probe_error");
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.next_check_at, fixture.now + 60);
+        let ledger = fixture.ledger("s1", "inc", &fp).expect("账本");
+        assert_eq!(ledger.status, LedgerStatus::Skipped);
+        assert_eq!(ledger.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn materialized_guard_trips_holds_removal_without_changes() {
+        let mut config = base_config();
+        config.quality.min_remove_count = 1;
+        config.quality.max_remove_ratio = 0.5;
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1")],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let measured_at = fixture.now - 4;
+        let (sample, fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Fail,
+            measured_at,
+            true,
+        );
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k1"));
+        let result = fixture.result("sync:s1:k1").expect("guard 结果");
+        assert_eq!(result.action, "removal_paused");
+        assert_eq!(result.guard_scope, "source");
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.next_check_at, fixture.now + 60);
+        let ledger = fixture.ledger("s1", "inc", &fp).expect("账本");
+        assert_eq!(ledger.status, LedgerStatus::RemovalPaused);
+        assert_eq!(ledger.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn materialized_sync_follow_false_is_dropped_and_clears_pending() {
+        let mut config = base_config();
+        config.quality.min_remove_count = 1;
+        config.quality.max_remove_ratio = 0.5;
+        let mut fixed = sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "固定频道");
+        fixed.sync_follow = false;
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![
+                fixed,
+                sync_channel("s1", "c2", "k2", "http://up/2.m3u8", "普通频道"),
+            ],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let _rows = fixture.seed_pending(
+            "s1",
+            &[pending_url_change(
+                &state,
+                "g1",
+                "c1",
+                "k1",
+                "http://up/1.m3u8",
+                "newkey",
+                "http://up/new.m3u8",
+                "新组",
+            )],
+        );
+        let measured_at = fixture.now - 4;
+        let (fixed_sample, fixed_fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Fail,
+            measured_at,
+            true,
+        );
+        let (normal_sample, _normal_fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c2",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let mut map = HashMap::new();
+        map.insert(
+            SlotKey::Source("s1".into()),
+            vec![fixed_sample, normal_sample],
+        );
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(
+            fixture.result("sync:s1:k1").is_none(),
+            "固定频道样本必须丢弃"
+        );
+        assert_eq!(
+            fixture.result("sync:s1:k2").expect("普通频道结果").action,
+            "admitted",
+            "固定频道不得计入 guard"
+        );
+        assert_eq!(
+            fixture.ledger("s1", "inc", &fixed_fp).expect("账本").status,
+            LedgerStatus::Measured
+        );
+        assert!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending")
+                .is_empty(),
+            "匹配的 pending 必须清理"
+        );
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k1"));
+        assert!(report.samples[0].invalid);
+        assert_eq!(
+            report.samples[0].note.as_deref(),
+            Some("sync_follow_disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn materialized_revalidation_rejects_url_header_and_proxy_changes() {
+        let mut config = base_config();
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![
+                sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1"),
+                sync_channel("s1", "c2", "k2", "http://up/2.m3u8", "频道2"),
+                sync_channel("s1", "c3", "k3", "http://up/3.m3u8", "频道3"),
+            ],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let measured_at = fixture.now - 4;
+        let (s1, fp1) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let (s2, fp2) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c2",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let (s3, fp3) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c3",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        fixture.update_config(|config| {
+            let group = &mut config.groups[0];
+            group.channels[0].url = "http://up/changed.m3u8".into();
+            group.channels[1].headers = vec![json!({"name": "X-Test", "value": "1"})];
+            group.channels[2].proxy = Some(ProxyCfg {
+                kind: "http".into(),
+                addr: "127.0.0.1:8080".into(),
+                user: None,
+                pass: None,
+            });
+        });
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![s1, s2, s3]);
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        for sample in &report.samples {
+            assert!(sample.invalid);
+            assert_eq!(sample.note.as_deref(), Some("fingerprint_mismatch"));
+        }
+        for key in ["sync:s1:k1", "sync:s1:k2", "sync:s1:k3"] {
+            assert!(fixture.result(key).is_none(), "指纹不一致不得写结果");
+        }
+        for fp in [&fp1, &fp2, &fp3] {
+            assert_eq!(
+                fixture.ledger("s1", "inc", fp).expect("账本").status,
+                LedgerStatus::Measured,
+                "指纹不一致不得写 verdict"
+            );
+        }
+        let snapshot = fixture.state.snapshot();
+        assert_eq!(
+            snapshot
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn materialized_revalidation_requires_fingerprint_and_matching_ledger() {
+        let mut config = base_config();
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![
+                sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1"),
+                sync_channel("s1", "c2", "k2", "http://up/2.m3u8", "频道2"),
+                sync_channel("s1", "c3", "k3", "http://up/3.m3u8", "频道3"),
+            ],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let measured_at = fixture.now - 4;
+        let (mut s1, fp1) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        s1.candidate_fingerprint = None;
+        let (s2, _fp2) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c2",
+            SampleOutcome::Pass,
+            measured_at,
+            false,
+        );
+        let (mut s3, _fp3) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c3",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        s3.candidate_fingerprint = Some("other-fingerprint".into());
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![s1, s2, s3]);
+        let (_run_id, report) =
+            feed_parent(&fixture, RunScope::Source("s1".into()), false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(
+            report.samples[0].note.as_deref(),
+            Some("fingerprint_missing")
+        );
+        assert_eq!(report.samples[1].note.as_deref(), Some("ledger_missing"));
+        assert_eq!(
+            report.samples[2].note.as_deref(),
+            Some("fingerprint_mismatch")
+        );
+        for key in ["sync:s1:k1", "sync:s1:k2", "sync:s1:k3"] {
+            assert!(fixture.result(key).is_none());
+        }
+        assert!(fixture.ledger("s1", "inc", &fp1).is_some());
+        assert_eq!(
+            fixture.ledger("s1", "inc", &fp1).expect("账本").status,
+            LedgerStatus::Measured
+        );
+        let ledger_count: i64 = {
+            let conn = fixture
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            conn.query_row("SELECT COUNT(*) FROM quality_ledger", [], |row| row.get(0))
+                .expect("账本计数")
+        };
+        assert_eq!(
+            ledger_count, 2,
+            "缺失账本不得补写 verdict，已有测量行保持原状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_paused_source_failures_do_not_trip_guard_for_healthy_sources() {
+        let mut config = config_with_sources(&["s1", "s2"]);
+        config.quality.min_remove_count = 1;
+        config.quality.max_remove_ratio = 0.5;
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![
+                sync_channel("s1", "c1", "k1", "http://up/old1.m3u8", "频道1"),
+                sync_channel("s1", "c2", "k2", "http://up/old2.m3u8", "频道2"),
+            ],
+        ));
+        let fixture = Fixture::new(config);
+        let state1 = fixture.seed_state("s1", "inc", 1);
+        let state2 = fixture.seed_state("s2", "inc", 1);
+        let rows1 = fixture.seed_pending(
+            "s1",
+            &[
+                pending_url_change(
+                    &state1,
+                    "g1",
+                    "c1",
+                    "k1",
+                    "http://up/old1.m3u8",
+                    "newA",
+                    "http://up/newA.m3u8",
+                    "新组",
+                ),
+                pending_url_change(
+                    &state1,
+                    "g1",
+                    "c2",
+                    "k2",
+                    "http://up/old2.m3u8",
+                    "newB",
+                    "http://up/newB.m3u8",
+                    "新组",
+                ),
+            ],
+        );
+        let rows2 = fixture.seed_pending(
+            "s2",
+            &[pending_new(&state2, "k9", "http://up/k9.m3u8", "组九")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples1 = fixture.prepare_samples(
+            &state1,
+            &rows1,
+            &[SampleOutcome::ProbeError, SampleOutcome::Fail],
+            measured_at,
+        );
+        let samples2 =
+            fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), samples1);
+        map.insert(SlotKey::Source("s2".into()), samples2);
+        let (_run_id, report) = feed_parent(&fixture, RunScope::All, false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+
+        let snapshot = fixture.state.snapshot();
+        let s1_keys: HashSet<&str> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .filter(|channel| channel.source_id == "s1")
+            .map(|channel| channel.source_key.as_str())
+            .collect();
+        assert_eq!(s1_keys, HashSet::from(["k1", "k2"]));
+        let s1_c1 = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.id == "c1")
+            .expect("暂停源频道保留");
+        assert_eq!(s1_c1.url, "http://up/old1.m3u8");
+        assert!(snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_key == "k9"));
+        assert_eq!(
+            fixture.result("sync:s2:k9").expect("健康源结果").action,
+            "admitted"
+        );
+        assert_eq!(
+            fixture.result("sync:s1:newA").expect("探测错误结果").action,
+            "skipped"
+        );
+        assert_eq!(
+            fixture
+                .result("sync:s1:newB")
+                .expect("暂停源失败结果")
+                .action,
+            "removal_paused"
+        );
+        let pending1 = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 s1 pending");
+        assert_eq!(pending1.len(), 2);
+        for row in &pending1 {
+            assert_eq!(row.state, PendingState::AwaitingRetry);
+            assert_eq!(row.attempts, 1);
+            assert_eq!(row.next_due, fixture.now + 60);
+        }
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询 s2 pending")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_done_child_samples_are_not_committed() {
+        let fixture = Fixture::new(config_with_sources(&["s1", "s2", "s3"]));
+        let state1 = fixture.seed_state("s1", "inc", 1);
+        let state2 = fixture.seed_state("s2", "inc", 1);
+        let state3 = fixture.seed_state("s3", "inc", 1);
+        let rows1 = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state1, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let rows2 = fixture.seed_pending(
+            "s2",
+            &[pending_new(&state2, "k2", "http://up/k2.m3u8", "组二")],
+        );
+        let rows3 = fixture.seed_pending(
+            "s3",
+            &[pending_new(&state3, "k3", "http://up/k3.m3u8", "组三")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples1 =
+            fixture.prepare_samples(&state1, &rows1, &[SampleOutcome::Pass], measured_at);
+        let samples2 =
+            fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
+        let samples3 =
+            fixture.prepare_samples(&state3, &rows3, &[SampleOutcome::Pass], measured_at);
+        let run_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[
+                (
+                    SlotKey::Source("s1".into()),
+                    TaskDisposition::Done,
+                    samples1,
+                ),
+                (
+                    SlotKey::Source("s2".into()),
+                    TaskDisposition::Superseded,
+                    samples2,
+                ),
+                (
+                    SlotKey::Source("s3".into()),
+                    TaskDisposition::Failed,
+                    samples3,
+                ),
+            ],
+        );
+        assert_eq!(
+            fixture
+                .state
+                .quality_queue
+                .parent_done_samples(&run_id)
+                .expect("父样本")
+                .len(),
+            1,
+            "只有 Done 子任务样本参与父提交"
+        );
+        let report = commit_parent(&fixture.state, &run_id, fixture.now).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let snapshot = fixture.state.snapshot();
+        let keys: HashSet<&str> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .map(|channel| channel.source_key.as_str())
+            .collect();
+        assert_eq!(keys, HashSet::from(["k1"]));
+        assert!(fixture.result("sync:s1:k1").is_some());
+        assert!(fixture.result("sync:s2:k2").is_none());
+        assert!(fixture.result("sync:s3:k3").is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_parent_cancelled_while_waiting_for_lock_writes_nothing() {
+        let fixture = Fixture::new(base_config());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples = fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
+        let fingerprint = samples[0].candidate_fingerprint.clone().expect("指纹");
+        let run_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[(SlotKey::Source("s1".into()), TaskDisposition::Done, samples)],
+        );
+        let guard = fixture.state.admission_lock.clone().lock_owned().await;
+        let state_clone = fixture.state.clone();
+        let run_clone = run_id.clone();
+        let now = fixture.now;
+        let handle =
+            tokio::spawn(async move { commit_parent(&state_clone, &run_clone, now).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            fixture
+                .state
+                .quality_queue
+                .cancel_parent(Some(&run_id), fixture.now)
+                .is_some(),
+            "取消必须生效"
+        );
+        drop(guard);
+        let report = handle.await.expect("提交任务结束");
+        assert_ne!(report.disposition, TaskDisposition::Done);
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.source_key != "k1"));
+        assert!(fixture.result("sync:s1:k1").is_none());
+        assert_eq!(
+            fixture
+                .ledger("s1", "inc", &fingerprint)
+                .expect("账本")
+                .status,
+            LedgerStatus::Measured
+        );
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_periodic_parent_commits_and_finish_keeps_manual_active() {
+        let fixture = Fixture::new(config_with_sources(&["s1", "s2"]));
+        let state1 = fixture.seed_state("s1", "inc", 1);
+        let state2 = fixture.seed_state("s2", "inc", 1);
+        let rows1 = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state1, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let rows2 = fixture.seed_pending(
+            "s2",
+            &[pending_new(&state2, "k2", "http://up/k2.m3u8", "组二")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples1 =
+            fixture.prepare_samples(&state1, &rows1, &[SampleOutcome::Pass], measured_at);
+        let samples2 =
+            fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
+        let periodic_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[(
+                SlotKey::Source("s1".into()),
+                TaskDisposition::Done,
+                samples1,
+            )],
+        );
+        let queue = &fixture.state.quality_queue;
+        let manual_id = format!("manual-{}", uuid::Uuid::new_v4());
+        let manual = ParentRun {
+            run_id: manual_id.clone(),
+            trigger: RunTrigger::Manual,
+            scope: RunScope::All,
+            kind: ParentKind::Manual,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: fixture.now,
+            started_at: None,
+            finished_at: None,
+            children: BTreeMap::new(),
+            stats: TaskStats::default(),
+            bypass_cache: false,
+            include_not_due: false,
+            measure_only: false,
+        };
+        queue.register_parent(manual, vec![SlotKey::Source("s2".into())], fixture.now);
+        assert_eq!(
+            queue
+                .parent_snapshot(&periodic_id, fixture.now)
+                .expect("周期父运行")
+                .state,
+            ParentState::Paused
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot(&manual_id, fixture.now)
+                .expect("手动父运行")
+                .state,
+            ParentState::Active
+        );
+        let report = commit_parent(&fixture.state, &periodic_id, fixture.now).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(queue.finish_parent(&periodic_id, ParentState::Done, report.stats, fixture.now));
+        assert_eq!(
+            queue
+                .parent_snapshot(&periodic_id, fixture.now)
+                .expect("周期父运行")
+                .state,
+            ParentState::Done
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot(&manual_id, fixture.now)
+                .expect("手动父运行")
+                .state,
+            ParentState::Active,
+            "完成暂停的周期父运行不得干扰活动的手动父运行"
+        );
+        assert_eq!(
+            queue.active_parent_id().as_deref(),
+            Some(manual_id.as_str())
+        );
+
+        let dispatched = queue.try_dispatch(fixture.now).expect("手动子任务");
+        assert_eq!(dispatched.task.slot, SlotKey::Source("s2".into()));
+        let child_report = TaskReport {
+            task_id: dispatched.task.task_id.clone(),
+            generation: dispatched.task.generation,
+            disposition: TaskDisposition::Done,
+            stats: TaskStats::default(),
+            samples: samples2,
+            note: None,
+        };
+        let outcome = queue.finish(
+            &dispatched.task.task_id,
+            dispatched.task.generation,
+            child_report,
+            fixture.now,
+        );
+        assert_eq!(outcome.parent_ready.as_deref(), Some(manual_id.as_str()));
+        let report = commit_parent(&fixture.state, &manual_id, fixture.now).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(queue.finish_parent(&manual_id, ParentState::Done, report.stats, fixture.now));
+        assert_eq!(queue.active_parent_id(), None, "不得留下活动父运行");
+        let snapshot = fixture.state.snapshot();
+        let keys: HashSet<&str> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .map(|channel| channel.source_key.as_str())
+            .collect();
+        assert!(keys.contains("k1"));
+        assert!(keys.contains("k2"));
+    }
+
+    #[tokio::test]
+    async fn admission_task_yield_and_truncate_enqueue_retry() {
+        let mut config = base_config();
+        config.quality.concurrency = 1;
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let _rows = fixture.seed_pending(
+            "s1",
+            &[
+                pending_new(&state, "k1", "http://up/k1.m3u8", "组一"),
+                pending_new(&state, "k2", "http://up/k2.m3u8", "组二"),
+            ],
+        );
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let flag = task.yield_requested.clone();
+        let prober: Arc<dyn crate::quality::worker::Prober> = Arc::new(YieldingProber { flag });
+        fixture.state.prober.store(Arc::new(prober));
+        let report =
+            crate::quality::worker::execute_task(&fixture.state, DispatchedTask { task }).await;
+        assert_eq!(report.disposition, TaskDisposition::Yielded);
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].planned_key, "k2");
+        assert_eq!(pending[0].state, PendingState::AwaitingRetry);
+        let snap = fixture.state.quality_queue.snapshot(fixture.now);
+        assert!(snap.slots.iter().any(|slot| {
+            slot.slot == SlotKey::Source("s1".into())
+                && slot.queued_kinds.contains(&TaskKind::AdmissionRetry)
+        }));
+
+        let mut config = base_config();
+        config.quality.max_channels_per_run = 1;
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let _rows = fixture.seed_pending(
+            "s1",
+            &[
+                pending_new(&state, "k1", "http://up/k1.m3u8", "组一"),
+                pending_new(&state, "k2", "http://up/k2.m3u8", "组二"),
+            ],
+        );
+        let prober: Arc<dyn crate::quality::worker::Prober> = Arc::new(PassProber);
+        fixture.state.prober.store(Arc::new(prober));
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report =
+            crate::quality::worker::execute_task(&fixture.state, DispatchedTask { task }).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].planned_key, "k2");
+        assert_eq!(pending[0].state, PendingState::AwaitingRetry);
+        let snap = fixture.state.quality_queue.snapshot(fixture.now);
+        assert!(snap.slots.iter().any(|slot| {
+            slot.slot == SlotKey::Source("s1".into())
+                && slot.queued_kinds.contains(&TaskKind::AdmissionRetry)
+        }));
+    }
+
+    #[tokio::test]
+    async fn revalidation_unsupported_payload_version_clears_pending_and_marks_resync() {
+        let fixture = Fixture::new(base_config());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        fixture
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE quality_pending SET payload_version = 0, payload = 'not-json' WHERE id = ?1",
+                    rusqlite::params![rows[0].id],
+                )?;
+                Ok(())
+            })
+            .expect("写旧载荷版本");
+        let sample = SampleSummary {
+            slot: SlotKey::Source("s1".into()),
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            pending_id: Some(rows[0].id),
+            candidate_fingerprint: Some("fp".into()),
+            gid: String::new(),
+            cid: String::new(),
+            source_key: "k1".into(),
+            identity_key: "k1".into(),
+            guard_scope: GuardScope::Source,
+            outcome: SampleOutcome::Pass,
+            class: SampleClass::RealProbe,
+            measured_at: fixture.now - 2,
+            attempts: 0,
+            probe_group: "probe".into(),
+            measurement: None,
+            invalid: false,
+            note: None,
+        };
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[sample],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending")
+            .is_empty());
+        let state_after = fixture.state_row("s1");
+        assert_eq!(state_after.resync_due, fixture.now);
+        assert!(fixture.result("sync:s1:k1").is_none());
     }
 }

@@ -915,9 +915,13 @@ fn apply_child_finish_locked(
             let mut all_terminal = false;
             if let Some(parent) = inner.parents.get_mut(parent_id) {
                 if let Some(child) = parent.children.get_mut(slot_key) {
-                    child.state = child_state;
+                    child.state = child_state.clone();
                     child.task_id = Some(running_task_id.to_string());
-                    child.samples = report.samples.clone();
+                    if child_state == ChildTaskState::Done {
+                        child.samples = report.samples.clone();
+                    } else {
+                        child.samples.clear();
+                    }
                 }
                 accumulate_stats(&mut parent.stats, &report.stats);
                 all_terminal = parent
@@ -1487,6 +1491,9 @@ impl QualityQueue {
     }
 
     /// 取消父运行。返回受影响的父运行 id。
+    ///
+    /// 调用方（配置钩子与接口路由）必须先持有 `admission_lock` 再调用本方法，
+    /// 以便与 `commit_parent` 的提交串行化，避免提交与取消同时发生。
     pub fn cancel_parent(&self, run_id: Option<&str>, now: i64) -> Option<Vec<String>> {
         let mut inner = lock_queue(&self.inner);
         let target = match run_id {
@@ -1554,6 +1561,19 @@ impl QualityQueue {
         let mut samples = Vec::new();
         for child in parent.children.values() {
             samples.extend(child.samples.iter().cloned());
+        }
+        Some(samples)
+    }
+
+    /// 汇总父运行中已完成子任务的样本。取消、替换与失败的子任务样本不参与父提交。
+    pub fn parent_done_samples(&self, run_id: &str) -> Option<Vec<SampleSummary>> {
+        let inner = lock_queue(&self.inner);
+        let parent = inner.parents.get(run_id)?;
+        let mut samples = Vec::new();
+        for child in parent.children.values() {
+            if child.state == ChildTaskState::Done {
+                samples.extend(child.samples.iter().cloned());
+            }
         }
         Some(samples)
     }

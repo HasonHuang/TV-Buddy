@@ -748,7 +748,7 @@ pub(crate) fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
         .count()
 }
 
-fn candidate_headers(group: &Group, channel: &Channel) -> Vec<(String, String)> {
+pub(crate) fn candidate_headers(group: &Group, channel: &Channel) -> Vec<(String, String)> {
     use crate::http::routes::stream::{merge_upstream_headers, user_agent};
     merge_upstream_headers(
         &group.headers,
