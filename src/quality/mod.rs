@@ -15,6 +15,7 @@ pub mod store;
 pub mod schedule;
 pub mod state;
 pub mod task_store;
+pub mod worker;
 
 /// `quality_meta` 键：最近一次触发安全阀的来源。
 pub const GUARD_TRIPPED_KIND: &str = "guard_tripped_kind";

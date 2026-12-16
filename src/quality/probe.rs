@@ -44,6 +44,7 @@ pub const CAPTURE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// 采集许可限制缓冲内存。进程许可限制 ffprobe 子进程。两者分开：
 /// 采集可以按探测并发进行，进程按 CPU 能力排队。
+#[derive(Debug, Clone)]
 pub struct ProbeGates {
     pub capture_semaphore: Arc<tokio::sync::Semaphore>,
     pub ffprobe_semaphore: Arc<tokio::sync::Semaphore>,

@@ -92,6 +92,14 @@ pub struct AppState {
     pub health: crate::health::Health,
     /// 可用性校验结果与运行状态。
     pub quality: crate::quality::state::QualityState,
+    /// 质量任务队列。
+    pub quality_queue: Arc<crate::quality::queue::QualityQueue>,
+    /// 进程级质量探测运行时。
+    pub probe_runtime: Arc<crate::quality::worker::ProbeRuntime>,
+    /// 质量探测适配器。测试可替换。
+    pub prober: ArcSwap<Arc<dyn crate::quality::worker::Prober>>,
+    /// 质量 worker 池是否已启动。
+    pub(crate) quality_workers_started: std::sync::atomic::AtomicBool,
     /// 节目单状态。
     pub epg: crate::epg::EpgState,
     /// EPG 源、绑定与关键字规则（SQLite）。
@@ -164,6 +172,10 @@ impl AppState {
         estimate.set_auto_tune(config.cache.auto_tune);
         let channel_keys = channel_keys_of(&config);
         let ffprobe_permits = config.quality.probe_concurrency.max(1) as usize;
+        let quality_queue = Arc::new(crate::quality::queue::QualityQueue::new());
+        let probe_runtime = Arc::new(crate::quality::worker::ProbeRuntime::new(&config));
+        let prober: Arc<dyn crate::quality::worker::Prober> =
+            Arc::new(crate::quality::worker::RealProber);
         let state = Self {
             db_path,
             conn,
@@ -202,6 +214,10 @@ impl AppState {
             watchdog: Watchdog::new(),
             health: crate::health::Health::new(),
             quality: crate::quality::state::QualityState::new(),
+            quality_queue,
+            probe_runtime,
+            prober: ArcSwap::from_pointee(prober),
+            quality_workers_started: std::sync::atomic::AtomicBool::new(false),
             ip_guard: crate::auth::IpGuard::new(),
             play_sessions: crate::auth::SessionGuard::new(),
             rate_limiter: crate::auth::RateLimiter::new(),
@@ -481,6 +497,8 @@ impl AppState {
             .store(Arc::new(tokio::sync::Semaphore::new(
                 config.quality.probe_concurrency.max(1) as usize,
             )));
+        // 队列 worker 的全局探测运行时同步重建。在途许可随旧信号量释放。
+        self.probe_runtime.reconfigure(&config);
         self.config.store(Arc::new(config));
     }
 
