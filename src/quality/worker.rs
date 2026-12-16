@@ -31,8 +31,9 @@ use crate::{
         },
         probe::{self, ProbeGates},
         queue::{
-            CancelFlag, DispatchedTask, FinishOutcome, QualityQueue, SampleClass, SampleOutcome,
-            SampleSummary, SlotKey, Task, TaskDisposition, TaskReport, TaskStats,
+            CancelFlag, DispatchedTask, FinishOutcome, ParentState, QualityQueue, SampleClass,
+            SampleOutcome, SampleSummary, SlotKey, Task, TaskDisposition, TaskKind, TaskReport,
+            TaskStats, TaskTrigger,
         },
         rules::{evaluate, Measurement, Reason, Verdict},
         task_store::{
@@ -632,6 +633,29 @@ impl TaskRunner for RealTaskRunner {
         };
         execute_task(&state, dispatched).await
     }
+
+    async fn after_finish(&self, outcome: &FinishOutcome, queue: &Arc<QualityQueue>) {
+        if !outcome.applied {
+            return;
+        }
+        let Some(run_id) = outcome.parent_ready.as_deref() else {
+            return;
+        };
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let now = crate::schedule::now_epoch();
+        let report = crate::quality::commit::commit_parent(&state, run_id, now).await;
+        match report.disposition {
+            TaskDisposition::Done => {
+                queue.finish_parent(run_id, ParentState::Done, report.stats, now);
+            }
+            TaskDisposition::Failed => {
+                queue.finish_parent(run_id, ParentState::Failed, report.stats, now);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 有效 worker 数：min(worker_count, max(1, concurrency))。
@@ -681,16 +705,269 @@ pub fn spawn_quality_workers(state: Arc<AppState>) {
     });
 }
 
-/// 执行一个队列任务。本任务阶段返回占位失败报告。
-pub async fn execute_task(_state: &Arc<AppState>, dispatched: DispatchedTask) -> TaskReport {
+/// 执行一个队列任务。
+pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> TaskReport {
+    let started = Instant::now();
     let task = dispatched.task;
+    let now = crate::schedule::now_epoch();
+    let mut report = match task.kind {
+        TaskKind::AdmissionSync | TaskKind::AdmissionRetry => {
+            execute_admission(state, &task, now).await
+        }
+        TaskKind::Detect => execute_detect(state, &task, now).await,
+    };
+    report.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report
+}
+
+async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> TaskReport {
+    let source_id = match &task.slot {
+        SlotKey::Source(id) => id.clone(),
+        SlotKey::ManualChannel { .. } => return failure_report(task, "手动槽不执行准入任务"),
+    };
+    let config = state.snapshot();
+    let Some(source) = config
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == source_id)
+        .cloned()
+    else {
+        return failure_report(task, "订阅源不存在");
+    };
+    let rows = match state.task_store.pending_for_source(&source_id) {
+        Ok(rows) => rows,
+        Err(error) => return failure_report(task, &format!("读取 pending 失败: {error}")),
+    };
+    let retry = task.kind == TaskKind::AdmissionRetry;
+    let rows: Vec<PendingRow> = rows
+        .into_iter()
+        .filter(|row| {
+            row.source_id == source_id
+                && row.incarnation == task.incarnation
+                && row.generation == task.generation
+                && (!retry || (row.next_due <= now && row.guard_scope == task.guard_scope))
+        })
+        .collect();
+    if rows.is_empty() {
+        return TaskReport {
+            task_id: task.task_id.clone(),
+            generation: task.generation,
+            disposition: TaskDisposition::Done,
+            stats: TaskStats::default(),
+            samples: Vec::new(),
+            note: None,
+        };
+    }
+    let ffprobe_ready = if config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    let work =
+        match build_admission_work(&config, &source, &rows, task.body.as_deref(), ffprobe_ready) {
+            Ok(work) => work,
+            Err(error) => return failure_report(task, &format!("构造准入工作失败: {error}")),
+        };
+    let items = match work {
+        AdmissionWork::Items(items) => items,
+        AdmissionWork::NeedsResync => {
+            if let Err(error) = mark_source_resync(state, &source_id, &config, &source, task, now) {
+                tracing::warn!(source = %source_id, %error, "标记源重新同步失败");
+            }
+            return failure_report(task, "需要重新同步");
+        }
+    };
+    if items.is_empty() {
+        return TaskReport {
+            task_id: task.task_id.clone(),
+            generation: task.generation,
+            disposition: TaskDisposition::Done,
+            stats: TaskStats::default(),
+            samples: Vec::new(),
+            note: None,
+        };
+    }
+    let budget = Arc::new(TaskGroupBudget::from_config(
+        &config,
+        task.cancel.clone(),
+        task.yield_requested.clone(),
+    ));
+    let prober_slot = state.prober.load_full();
+    let prober: Arc<dyn Prober> = (*prober_slot).clone();
+    let outcome = probe_task(
+        state,
+        task,
+        items,
+        prober,
+        state.probe_runtime.clone(),
+        budget,
+        now,
+    )
+    .await;
+    let mut report =
+        crate::quality::commit::commit_single(state, task, &outcome.samples, outcome.stop, now)
+            .await;
+    if report.disposition != TaskDisposition::Failed {
+        match outcome.stop {
+            StopReason::Cancelled => report.disposition = TaskDisposition::Superseded,
+            StopReason::Yielded => report.disposition = TaskDisposition::Yielded,
+            _ => {}
+        }
+    }
+    let should_retry = matches!(
+        outcome.stop,
+        StopReason::Yielded | StopReason::SoftBudget | StopReason::Truncated | StopReason::TimedOut
+    ) && !outcome.remaining_pending_ids.is_empty();
+    if should_retry {
+        let (incarnation, generation) = state
+            .task_store
+            .source_state(&source_id)
+            .ok()
+            .flatten()
+            .map(|row| (row.incarnation, row.generation))
+            .unwrap_or_else(|| (task.incarnation.clone(), task.generation));
+        let retry_task =
+            Task::admission_retry(task.slot.clone(), &source_id, &incarnation, generation, now);
+        state.quality_queue.enqueue(retry_task, now);
+    }
+    report
+}
+
+fn mark_source_resync(
+    state: &Arc<AppState>,
+    source_id: &str,
+    config: &Config,
+    source: &PlaylistSource,
+    task: &Task,
+    now: i64,
+) -> anyhow::Result<()> {
+    with_conn_tx(state, |tx| {
+        let mut row = match TaskStore::source_state_tx(tx, source_id)? {
+            Some(row) => row,
+            None => crate::quality::task_store::SourceState {
+                source_id: source_id.to_string(),
+                incarnation: task.incarnation.clone(),
+                generation: task.generation.max(1),
+                plan_hash: identity::plan_hash(config, source),
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: now,
+            },
+        };
+        row.resync_due = now;
+        row.updated_at = now;
+        TaskStore::put_source_state_tx(tx, &row)
+    })
+}
+
+async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskReport {
+    let config = state.snapshot();
+    let run_id = task.parent_run_id.clone().or_else(|| task.run_id.clone());
+    let snapshot = run_id
+        .as_deref()
+        .and_then(|id| state.quality_queue.parent_snapshot(id, now));
+    let scope = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.scope.clone())
+        .or_else(|| task.scope.clone())
+        .unwrap_or(crate::quality::state::RunScope::All);
+    let trigger = match snapshot.as_ref().map(|snapshot| snapshot.trigger) {
+        Some(crate::quality::engine::RunTrigger::Manual) => TaskTrigger::Manual,
+        Some(crate::quality::engine::RunTrigger::Schedule) => TaskTrigger::Periodic,
+        None if task.include_not_due => TaskTrigger::Manual,
+        None => TaskTrigger::Periodic,
+    };
+    let include_not_due = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.include_not_due)
+        .unwrap_or(task.include_not_due);
+    let measure_only = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.measure_only)
+        .unwrap_or(false)
+        || !config.quality.enabled;
+    let mut work = match crate::quality::schedule::build_detect_work(
+        state,
+        &config,
+        &scope,
+        trigger,
+        include_not_due,
+        measure_only,
+        now,
+    ) {
+        Ok(work) => work,
+        Err(error) => return failure_report(task, &format!("构造检测工作失败: {error}")),
+    };
+    let items = work
+        .iter_mut()
+        .find(|(slot, _)| slot == &task.slot)
+        .map(|(_, items)| std::mem::take(items))
+        .unwrap_or_default();
+    if items.is_empty() {
+        return TaskReport {
+            task_id: task.task_id.clone(),
+            generation: task.generation,
+            disposition: TaskDisposition::Done,
+            stats: TaskStats::default(),
+            samples: Vec::new(),
+            note: None,
+        };
+    }
+    let mut probe_ctx_task = task.clone();
+    if let SlotKey::Source(source_id) = &task.slot {
+        if let Ok(Some(source_state)) = state.task_store.source_state(source_id) {
+            if probe_ctx_task.incarnation.is_empty() {
+                probe_ctx_task.incarnation = source_state.incarnation;
+            }
+            if probe_ctx_task.generation == 0 {
+                probe_ctx_task.generation = source_state.generation;
+            }
+        }
+    }
+    let budget = Arc::new(TaskGroupBudget::from_config(
+        &config,
+        task.cancel.clone(),
+        task.yield_requested.clone(),
+    ));
+    let prober_slot = state.prober.load_full();
+    let prober: Arc<dyn Prober> = (*prober_slot).clone();
+    let outcome = probe_task(
+        state,
+        &probe_ctx_task,
+        items,
+        prober,
+        state.probe_runtime.clone(),
+        budget,
+        now,
+    )
+    .await;
+    let mut stats = TaskStats::default();
+    for sample in &outcome.samples {
+        match sample.class {
+            SampleClass::RealProbe | SampleClass::ManualChannel => {
+                stats.real_probes = stats.real_probes.saturating_add(1);
+            }
+            SampleClass::LedgerVerdictReuse => {
+                stats.cache_reused = stats.cache_reused.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    stats.tested = outcome.samples.len();
+    let disposition = match outcome.stop {
+        StopReason::Cancelled => TaskDisposition::Superseded,
+        StopReason::Yielded => TaskDisposition::Yielded,
+        _ => TaskDisposition::Done,
+    };
     TaskReport {
-        task_id: task.task_id,
+        task_id: task.task_id.clone(),
         generation: task.generation,
-        disposition: TaskDisposition::Failed,
-        stats: TaskStats::default(),
-        samples: Vec::new(),
-        note: Some("未实现".to_string()),
+        disposition,
+        stats,
+        samples: outcome.samples,
+        note: None,
     }
 }
 
@@ -879,7 +1156,7 @@ fn group_matches_without_quality(
         && planned.count == stored.count
 }
 
-fn work_item_from_payload(
+pub(crate) fn work_item_from_payload(
     config: &Config,
     source: &PlaylistSource,
     row: &PendingRow,
@@ -1176,7 +1453,7 @@ fn stored_measurement(outcome: &CandidateOutcome) -> StoredMeasurement {
     }
 }
 
-fn measurement_from_stored(stored: &StoredMeasurement) -> Measurement {
+pub(crate) fn measurement_from_stored(stored: &StoredMeasurement) -> Measurement {
     Measurement {
         reachable: stored.reachable,
         probe_error: stored.probe_error,

@@ -136,6 +136,20 @@ pub fn measure_only_for(config: &Config) -> bool {
     !config.quality.enabled
 }
 
+/// 构造检测工作项。Task 15 替换此占位实现。
+#[allow(clippy::too_many_arguments)]
+pub fn build_detect_work(
+    _state: &Arc<AppState>,
+    _config: &Config,
+    _scope: &RunScope,
+    _trigger: super::queue::TaskTrigger,
+    _include_not_due: bool,
+    _measure_only: bool,
+    _now: i64,
+) -> anyhow::Result<Vec<(super::queue::SlotKey, Vec<super::worker::WorkItem>)>> {
+    Ok(Vec::new())
+}
+
 /// 下一次计划运行时间。关闭或配置非法时返回 `None`。
 pub fn next_run_at(config: &Config, last_run: i64, now: i64) -> Option<i64> {
     if !config.quality.enabled {

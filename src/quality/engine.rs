@@ -683,7 +683,7 @@ fn keep_existing_manual(
         .collect()
 }
 
-fn manual_hide_due(candidate: &Candidate, now: i64) -> bool {
+pub(crate) fn manual_hide_due(candidate: &Candidate, now: i64) -> bool {
     if !candidate.offline_on_fail {
         return false;
     }
@@ -725,7 +725,7 @@ fn scope_matches(scope: &RunScope, group: &Group, channel: &Channel) -> bool {
 }
 
 /// 本轮范围内可移出的同步频道总数，用于小源安全阀阈值。
-fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
+pub(crate) fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
     config
         .groups
         .iter()
@@ -758,7 +758,7 @@ fn candidate_headers(group: &Group, channel: &Channel) -> Vec<(String, String)> 
     )
 }
 
-fn entry_for(candidate: &Candidate, outcome: &CandidateOutcome, now: i64) -> Entry {
+pub(crate) fn entry_for(candidate: &Candidate, outcome: &CandidateOutcome, now: i64) -> Entry {
     let ok = outcome.verdict.ok;
     Entry {
         url_hash: crate::quality::state::url_hash(&candidate.url),

@@ -642,6 +642,38 @@ impl AppState {
         Ok(manual)
     }
 
+    /// 在写锁与单事务内读取最新配置并执行质量提交。
+    ///
+    /// 调用方必须先持有 [`AppState::admission_lock`]。闭包返回 `(value, dirty)`。
+    /// `dirty=true` 时保存配置，并在提交后替换内存快照。
+    pub(crate) fn commit_quality_config_tx<T, F>(&self, change: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>, &mut Config) -> anyhow::Result<(T, bool)>,
+    {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction()?;
+        let mut config = match self.config_store.load_tx(&tx)? {
+            Some(config) => config,
+            None => (*self.snapshot()).clone(),
+        };
+        let (value, dirty) = change(&tx, &mut config)?;
+        let saved = if dirty {
+            let (_, saved) = self.config_store.save_tx(&tx, &config)?;
+            Some(saved)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some(saved) = saved {
+            self.replace(saved);
+        }
+        Ok(value)
+    }
+
     pub fn version(&self) -> &'static str {
         crate::VERSION
     }

@@ -1153,6 +1153,33 @@ pub fn cleanup_empty_groups(config: &mut Config, source_id: &str, target: &str) 
     });
 }
 
+/// 移出单个源频道。分组因此变空且属于该源时一并清理。
+pub fn remove_source_channel(config: &mut Config, source_id: &str, gid: &str, cid: &str) -> bool {
+    let Some(gidx) = config.groups.iter().position(|group| group.id == gid) else {
+        return false;
+    };
+    let group = &mut config.groups[gidx];
+    let Some(pos) = group
+        .channels
+        .iter()
+        .position(|channel| channel.id == cid && channel.source_id == source_id)
+    else {
+        return false;
+    };
+    group.channels.remove(pos);
+    if !group.channels.is_empty() {
+        return true;
+    }
+    let marker = sync_marker(group, SYNC_TARGET_KEY).to_string();
+    let removable = group.origin == "sync" && group.source_id == source_id;
+    if removable {
+        config.groups.remove(gidx);
+    } else if !marker.is_empty() {
+        cleanup_empty_groups(config, source_id, &marker);
+    }
+    true
+}
+
 /// 应用通过判定的新候选。创建目标分组并回填 `gid/cid`。
 pub fn apply_new_candidate(
     config: &mut Config,

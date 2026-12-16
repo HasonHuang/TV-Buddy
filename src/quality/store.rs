@@ -214,6 +214,17 @@ impl QualityStore {
         Ok(())
     }
 
+    /// 调用方已持有事务时读取一行。
+    pub fn get_tx(&self, tx: &Transaction<'_>, key: &str) -> Result<Option<QualityResult>> {
+        tx.query_row(
+            &format!("SELECT {COLUMNS} FROM quality_results WHERE key = ?1"),
+            params![key],
+            row_to_result,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// 调用方已持有事务时删除一行。
     pub fn delete_tx(&self, tx: &Transaction<'_>, key: &str) -> Result<()> {
         tx.execute("DELETE FROM quality_results WHERE key = ?1", params![key])?;
