@@ -368,6 +368,8 @@ impl AppState {
         let Some(mut next) = self.config_store.load()? else {
             return Ok(false);
         };
+        // 保持旧语义：签名开启但密钥为空时在内存补密钥。不写配置行。
+        crate::sign::ensure_secret(&mut next);
         let old = (*self.snapshot()).clone();
         let mode = ConfigWriteMode::Edit;
         let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
@@ -385,10 +387,15 @@ impl AppState {
             self.quality_store.meta_set_tx(&tx, key, value)?;
         }
         tx.commit()?;
+        // 先释放连接锁与写锁，只保留 admission_lock。
         drop(conn);
-        // 提交后守卫回调调用点（Task 13）：事务已提交且仍持有 admission_lock 时
-        // 调用 quality::hooks::apply_post_commit(self, &effects, &next)。
-        self.replace(next);
+        drop(_write);
+        // 先替换快照，再执行提交后守卫回调。
+        self.replace(next.clone());
+        // 提交后守卫回调调用点（Task 13）：事务已提交、连接锁与写锁已释放、
+        // 快照已替换且仍持有 admission_lock 时，调用
+        // quality::hooks::apply_post_commit(self, &effects, &next)。
+        let _ = &next;
         Ok(true)
     }
 
@@ -579,6 +586,8 @@ impl AppState {
     /// 调用方已持有 admission_lock。不取 admission_lock。
     ///
     /// 供同步、引擎与提交等内部路径使用。
+    /// 本函数不能 `.await`。ffprobe 可用性只读缓存；缓存未命中或正在更新时
+    /// 传给钩子的值为 `false`。需要准确值时，调用方应在取锁前预热缓存。
     pub fn mutate_config_locked<F>(
         &self,
         mode: ConfigWriteMode,
@@ -605,6 +614,7 @@ impl AppState {
     /// 事务内执行配置写入。调用方持有 `admission_lock`。
     ///
     /// 锁顺序：`write_lock` → 连接锁。版本检查与钩子调用点都在事务内。
+    /// 提交后先释放连接锁与写锁，再替换快照，最后运行提交后回调。
     fn write_config_inner<F>(
         &self,
         mode: ConfigWriteMode,
@@ -615,7 +625,36 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> anyhow::Result<MutationOutput>,
     {
-        let _write = self
+        self.write_config_inner_with_post_commit(
+            mode,
+            ffprobe_ready,
+            revision_check,
+            change,
+            |_| {},
+        )
+    }
+
+    /// 同 [`Self::write_config_inner`]，并允许注入提交后回调。
+    ///
+    /// 测试用它验证锁释放与快照替换顺序。Task 13 在这里接入
+    /// `quality::hooks::apply_post_commit`。回调运行时：
+    /// - 事务已提交；
+    /// - 连接锁与写锁已释放；
+    /// - 内存快照已替换为 `saved`；
+    /// - 调用方持有的 `admission_lock` 仍在。
+    fn write_config_inner_with_post_commit<F, H>(
+        &self,
+        mode: ConfigWriteMode,
+        ffprobe_ready: bool,
+        revision_check: RevisionCheck,
+        change: F,
+        post_commit: H,
+    ) -> anyhow::Result<(u64, Vec<QualityResult>)>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<MutationOutput>,
+        H: FnOnce(&Config),
+    {
+        let write_guard = self
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -653,9 +692,16 @@ impl AppState {
             self.quality_store.meta_set_tx(&tx, key, value)?;
         }
         tx.commit()?;
-        // 提交后守卫回调调用点（Task 13）：事务已提交且仍持有 admission_lock 时
-        // 调用 quality::hooks::apply_post_commit(self, &effects, &saved)。
-        self.replace(saved);
+        // 先释放连接锁与写锁，只保留调用方持有的 admission_lock。
+        drop(conn);
+        drop(write_guard);
+        // 先替换快照，再执行提交后守卫回调。
+        self.replace(saved.clone());
+        // 提交后守卫回调调用点（Task 13）：事务已提交、连接锁与写锁已释放、
+        // 快照已替换且仍持有 admission_lock 时，调用
+        // quality::hooks::apply_post_commit(self, &effects, &saved)。
+        // `saved` 保留到回调之后，供 Task 13 传入已保存配置。
+        post_commit(&saved);
         Ok((new_revision, out.results))
     }
 
@@ -1185,6 +1231,44 @@ mod tests {
         assert!(state.snapshot().group("locked").is_some());
         let saved = state.config_store.load().unwrap().expect("库内配置");
         assert!(saved.group("locked").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn post_commit_callback_sees_replaced_snapshot_without_locks() {
+        let (state, dir) = test_state();
+        let expected_bind = "127.0.0.1:4321".to_string();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let hook_state = state.clone();
+        let hook_expected = expected_bind.clone();
+        let hook_observed = observed.clone();
+        state
+            .write_config_inner_with_post_commit(
+                ConfigWriteMode::Edit,
+                false,
+                RevisionCheck::Skip,
+                |config| {
+                    config.server.bind = expected_bind.clone();
+                    Ok(MutationOutput::default())
+                },
+                move |saved| {
+                    assert_eq!(saved.server.bind, hook_expected);
+                    assert_eq!(hook_state.snapshot().server.bind, hook_expected);
+                    assert!(
+                        hook_state.write_lock.try_lock().is_ok(),
+                        "提交后回调不得持有 write_lock"
+                    );
+                    assert!(
+                        hook_state.conn.try_lock().is_ok(),
+                        "提交后回调不得持有连接锁"
+                    );
+                    *hook_observed.lock().unwrap() = saved.server.bind.clone();
+                },
+            )
+            .unwrap();
+        assert_eq!(observed.lock().unwrap().as_str(), expected_bind.as_str());
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert_eq!(saved.server.bind, expected_bind);
         let _ = std::fs::remove_dir_all(dir);
     }
 
