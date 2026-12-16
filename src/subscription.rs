@@ -20,7 +20,7 @@ use crate::{
     config::model::{Channel, Config, Group, PlaylistCfg, PlaylistSource, QualityOverride},
     m3u::{self, Entry},
     quality::{
-        gate::{filter_plan, GateOutcome},
+        gate::{filter_plan, select_targets, GateOutcome},
         store::QualityResult,
     },
     state::AppState,
@@ -124,6 +124,64 @@ pub struct ApplyStats {
     pub channels: usize,
     pub groups: usize,
     /// 同步键迁移：`(旧 source_key, 新 source_key)`。结果行需要跟着迁移。
+    pub migrations: Vec<(String, String)>,
+}
+
+/// 同步保持的现有频道身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldIdentity {
+    pub gid: String,
+    pub cid: String,
+    pub key: String,
+}
+
+/// 本次立即应用需要保持的现有频道与延迟候选计划键。
+#[derive(Debug, Clone, Default)]
+pub struct HoldSet {
+    pub existing: Vec<HoldIdentity>,
+    pub planned_keys: HashSet<String>,
+}
+
+impl HoldSet {
+    /// 现有频道身份（gid、cid、源键）是否在保持集合内。
+    pub fn contains_existing(&self, gid: &str, cid: &str, key: &str) -> bool {
+        self.existing
+            .iter()
+            .any(|item| item.gid == gid && item.cid == cid && item.key == key)
+    }
+
+    /// 计划键是否为延迟候选。
+    pub fn holds_planned(&self, key: &str) -> bool {
+        self.planned_keys.contains(key)
+    }
+}
+
+/// 替换映射指向的旧频道。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingChannelRef {
+    pub gid: String,
+    pub cid: String,
+    pub source_key: String,
+    pub url_hash: String,
+}
+
+/// 延迟新候选与旧频道的替换关系。
+#[derive(Debug, Clone, Default)]
+pub struct ReplacementMap {
+    /// 计划键 -> 旧频道。
+    pub url_changes: HashMap<String, ExistingChannelRef>,
+    /// 歧义时不立即移出的旧 `source_key`。
+    pub protected_existing: HashSet<String>,
+}
+
+/// 定向应用的写回结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedTargets {
+    pub applied: bool,
+    pub gid: String,
+    pub cid: String,
+    pub new_key: String,
+    /// `(旧 source_key, 新 source_key)`。
     pub migrations: Vec<(String, String)>,
 }
 
@@ -415,10 +473,119 @@ pub(crate) fn find_target_group(
     })
 }
 
+/// 解析或创建目标分组。全量 `apply` 与定向 helper 共用。
+///
+/// 返回分组 id 与是否新建。显式目标保留名称与设置，不写同步标记。
+fn ensure_target_group(
+    groups: &mut Vec<Group>,
+    source: &PlaylistSource,
+    playlist: &PlaylistCfg,
+    planned: &PlannedGroup,
+    dash: bool,
+) -> (String, bool) {
+    let name = planned.name.clone();
+    let explicit = !planned.merge_id.is_empty();
+    match find_target_group(groups, source, planned) {
+        Some(idx) => {
+            if !explicit {
+                // 配置改名只作用于未被管理员改过名的分组。
+                let baseline = sync_marker(&groups[idx], SYNC_NAME_KEY).to_string();
+                if groups[idx].name == baseline && groups[idx].name != name {
+                    groups[idx].name = name.clone();
+                    set_sync_marker(&mut groups[idx], SYNC_NAME_KEY, &name);
+                }
+                set_sync_marker(&mut groups[idx], SYNC_TARGET_KEY, &planned.target);
+            }
+            (groups[idx].id.clone(), false)
+        }
+        None => {
+            let mut group = Group {
+                id: unique_group_id(groups, &name),
+                name,
+                mode: mode_for(source, dash),
+                access: "public".into(),
+                format: format_for(source, dash),
+                origin: "sync".into(),
+                source_id: source.id.clone(),
+                source_group: planned.original.clone(),
+                ..Group::default()
+            };
+            let id = group.id.clone();
+            let display = group.name.clone();
+            set_sync_marker(&mut group, SYNC_NAME_KEY, &display);
+            set_sync_marker(&mut group, SYNC_TARGET_KEY, &planned.target);
+            let position = position_for(source, playlist);
+            let at = if position == "top" {
+                groups
+                    .iter()
+                    .position(|group| group.origin != "sync")
+                    .unwrap_or(groups.len())
+            } else {
+                groups.len()
+            };
+            groups.insert(at, group);
+            (id, true)
+        }
+    }
+}
+
+/// 改写频道同步键。返回真实发生的迁移。
+fn migrate_source_key(channel: &mut Channel, new_key: &str) -> Option<(String, String)> {
+    let old_key = std::mem::replace(&mut channel.source_key, new_key.to_string());
+    (old_key != new_key).then(|| (old_key, new_key.to_string()))
+}
+
+/// 从各分组移出匹配的源频道。保持原相对顺序。
+fn detach_source_channels(
+    groups: &mut [Group],
+    source_id: &str,
+    keys: &HashSet<String>,
+) -> Vec<Channel> {
+    let mut moved = Vec::new();
+    for group in groups {
+        let mut kept = Vec::with_capacity(group.channels.len());
+        for channel in group.channels.drain(..) {
+            if channel.source_id == source_id && keys.contains(&channel.source_key) {
+                moved.push(channel);
+            } else {
+                kept.push(channel);
+            }
+        }
+        group.channels = kept;
+    }
+    moved
+}
+
+/// 把移动后的频道写入目标分组。保留原 id，并更新上游字段。
+fn place_moved_channel(
+    groups: &mut [Group],
+    source: &PlaylistSource,
+    gidx: usize,
+    mut channel: Channel,
+    planned: &PlannedChannel,
+) -> String {
+    update_fields(source, &mut channel, planned);
+    // 保留原 id：公开播放地址与录制引用都以它为准。
+    let base = if channel.id.trim().is_empty() {
+        planned.id_base.clone()
+    } else {
+        channel.id.clone()
+    };
+    channel.id = unique_channel_id(&groups[gidx], &base);
+    let id = channel.id.clone();
+    groups[gidx].channels.push(channel);
+    id
+}
+
 /// 应用计划。一次改写 `config.groups`。
 ///
 /// 调用方必须在配置写锁内调用。计划与当前源不一致时应先中止。
-pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> ApplyStats {
+pub fn apply(
+    config: &mut Config,
+    source: &PlaylistSource,
+    plan: &Plan,
+    hold: &HoldSet,
+) -> ApplyStats {
     let playlist = config.playlist.clone();
     let mut stats = ApplyStats::default();
     let mut groups = std::mem::take(&mut config.groups);
@@ -430,59 +597,29 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
         if target_ids.contains_key(&planned.target) {
             continue;
         }
-        let name = planned.name.clone();
-        let explicit = !planned.merge_id.is_empty();
         let existing = find_target_group(&groups, source, planned);
-        let id = match existing {
-            Some(idx) => {
-                // 已有组是显式目标。保留名称与全部设置，只更新频道。
-                // 不写同步标记，避免多个源共用同一组时互相覆盖。
-                if !explicit {
-                    // 配置改名只作用于未被管理员改过名的分组。
-                    let baseline = sync_marker(&groups[idx], SYNC_NAME_KEY).to_string();
-                    if groups[idx].name == baseline && groups[idx].name != name {
-                        groups[idx].name = name.clone();
-                        set_sync_marker(&mut groups[idx], SYNC_NAME_KEY, &name);
-                    }
-                    set_sync_marker(&mut groups[idx], SYNC_TARGET_KEY, &planned.target);
-                }
-                groups[idx].id.clone()
-            }
-            None => {
-                let sample = plan
-                    .channels
+        let has_immediate = plan
+            .channels
+            .iter()
+            .any(|channel| channel.target == planned.target && !hold.holds_planned(&channel.key));
+        // 只含 hold 候选且目标组不存在时不创建分组。
+        if existing.is_none() && !has_immediate {
+            continue;
+        }
+        let sample = plan
+            .channels
+            .iter()
+            .find(|channel| channel.target == planned.target && !hold.holds_planned(&channel.key))
+            .or_else(|| {
+                plan.channels
                     .iter()
-                    .find(|channel| channel.target == planned.target);
-                let dash = sample.map(|channel| channel.dash).unwrap_or(false);
-                let mut group = Group {
-                    id: unique_group_id(&groups, &name),
-                    name,
-                    mode: mode_for(source, dash),
-                    access: "public".into(),
-                    format: format_for(source, dash),
-                    origin: "sync".into(),
-                    source_id: source.id.clone(),
-                    source_group: planned.original.clone(),
-                    ..Group::default()
-                };
-                let id = group.id.clone();
-                let display = group.name.clone();
-                set_sync_marker(&mut group, SYNC_NAME_KEY, &display);
-                set_sync_marker(&mut group, SYNC_TARGET_KEY, &planned.target);
-                let position = position_for(source, &playlist);
-                let at = if position == "top" {
-                    groups
-                        .iter()
-                        .position(|group| group.origin != "sync")
-                        .unwrap_or(groups.len())
-                } else {
-                    groups.len()
-                };
-                groups.insert(at, group);
-                stats.groups_created += 1;
-                id
-            }
-        };
+                    .find(|channel| channel.target == planned.target)
+            });
+        let dash = sample.map(|channel| channel.dash).unwrap_or(false);
+        let (id, created) = ensure_target_group(&mut groups, source, &playlist, planned, dash);
+        if created {
+            stats.groups_created += 1;
+        }
         target_ids.insert(planned.target.clone(), id);
     }
 
@@ -528,8 +665,13 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
     };
     for (slot, pair) in pairs.iter().enumerate() {
         let (gidx, cidx) = slots[slot];
+        let gid = groups[gidx].id.clone();
         let channel = &mut groups[gidx].channels[cidx];
         let Some(pidx) = *pair else {
+            // 阶段三：hold 现有身份不加入移出集合。
+            if hold.contains_existing(&gid, &channel.id, &channel.source_key) {
+                continue;
+            }
             if channel.sync_follow {
                 remove_keys.insert(channel.source_key.clone());
             } else {
@@ -538,13 +680,19 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
             continue;
         };
         let planned = &plan.channels[pidx];
-        // 键变化时同步到计划键。后续同步按计划键精确匹配。
-        let old_key = std::mem::replace(&mut channel.source_key, planned.key.clone());
-        if old_key != planned.key {
-            stats.migrations.push((old_key, planned.key.clone()));
-        }
         let planned_key = planned.key.clone();
+        let held = hold.holds_planned(&planned_key)
+            || hold.contains_existing(&gid, &channel.id, &channel.source_key);
+        // 已配对计划键均视为已消费，避免阶段五重复新增。
         existing_keys.insert(planned_key.clone());
+        if held {
+            // hold 频道不更新字段，不替换 source_key。
+            continue;
+        }
+        // 键变化时同步到计划键。后续同步按计划键精确匹配。
+        if let Some(migration) = migrate_source_key(channel, &planned_key) {
+            stats.migrations.push(migration);
+        }
         if !channel.sync_follow {
             continue;
         }
@@ -569,18 +717,7 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
 
     // 阶段四：移动频道到目标分组。按原顺序收集，避免组内顺序反转。
     if !move_keys.is_empty() {
-        let mut moved: Vec<Channel> = Vec::new();
-        for group in &mut groups {
-            let mut kept = Vec::with_capacity(group.channels.len());
-            for channel in group.channels.drain(..) {
-                if channel.source_id == source.id && move_keys.contains(&channel.source_key) {
-                    moved.push(channel);
-                } else {
-                    kept.push(channel);
-                }
-            }
-            group.channels = kept;
-        }
+        let mut moved = detach_source_channels(&mut groups, &source.id, &move_keys);
         // 多个来源分组合并到同一目标时，按计划顺序落位。
         moved.sort_by_key(|channel| {
             plan_index
@@ -588,34 +725,28 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
                 .copied()
                 .unwrap_or(usize::MAX)
         });
-        for mut channel in moved {
+        for channel in moved {
             let Some(&pidx) = plan_index.get(&channel.source_key) else {
                 continue;
             };
             let planned = &plan.channels[pidx];
-            update_fields(source, &mut channel, planned);
             let Some(&gidx) = target_index.get(&planned.target) else {
                 // 目标分组丢失：放回最后一个分组，避免丢数据。
+                let mut channel = channel;
+                update_fields(source, &mut channel, planned);
                 if let Some(last) = groups.last_mut() {
                     last.channels.push(channel);
                 }
                 continue;
             };
-            // 保留原 id：公开播放地址与录制引用都以它为准。
-            let base = if channel.id.trim().is_empty() {
-                planned.id_base.clone()
-            } else {
-                channel.id.clone()
-            };
-            channel.id = unique_channel_id(&groups[gidx], &base);
-            groups[gidx].channels.push(channel);
+            place_moved_channel(&mut groups, source, gidx, channel, planned);
             stats.updated += 1;
         }
     }
 
     // 阶段五：新增计划内、当前不存在的频道。
     for planned in &plan.channels {
-        if existing_keys.contains(&planned.key) {
+        if existing_keys.contains(&planned.key) || hold.holds_planned(&planned.key) {
             continue;
         }
         let Some(&gidx) = target_index.get(&planned.target) else {
@@ -628,10 +759,26 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
     }
 
     // 阶段六：分组清理。手工分组不动。
+    let held_targets: HashSet<String> = plan
+        .channels
+        .iter()
+        .filter(|channel| hold.holds_planned(&channel.key))
+        .map(|channel| channel.target.clone())
+        .collect();
     let mut idx = groups.len();
     while idx > 0 {
         idx -= 1;
         if groups[idx].origin != "sync" || groups[idx].source_id != source.id {
+            continue;
+        }
+        // 含 hold 频道或 hold 目标的组保留。
+        let gid = groups[idx].id.clone();
+        let has_held = groups[idx]
+            .channels
+            .iter()
+            .any(|channel| hold.contains_existing(&gid, &channel.id, &channel.source_key));
+        let held_target = held_targets.contains(sync_marker(&groups[idx], SYNC_TARGET_KEY));
+        if has_held || held_target {
             continue;
         }
         if groups[idx].channels.is_empty() {
@@ -679,6 +826,337 @@ pub fn apply(config: &mut Config, source: &PlaylistSource, plan: &Plan) -> Apply
 
     config.groups = groups;
     stats
+}
+
+/// 计算延迟新候选与计划外旧频道的替换映射。纯函数：不写配置。
+pub fn match_replacements(
+    config: &Config,
+    source: &PlaylistSource,
+    plan: &Plan,
+    paired: &[Option<(&Group, &Channel)>],
+) -> ReplacementMap {
+    let mut map = ReplacementMap::default();
+    let targets = select_targets(config, source, plan, None, 0);
+    if targets.new_all.is_empty() {
+        return map;
+    }
+    let delayed: HashSet<&str> = targets.new_all.iter().map(String::as_str).collect();
+    let paired_old: HashSet<(String, String, String)> = paired
+        .iter()
+        .filter_map(|item| item.as_ref())
+        .map(|(group, channel)| {
+            (
+                group.id.clone(),
+                channel.id.clone(),
+                channel.source_key.clone(),
+            )
+        })
+        .collect();
+
+    // 延迟新候选：paired 为 None 且 select_targets 归为 new。
+    let candidates: Vec<(usize, &PlannedChannel)> = plan
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(idx, channel)| {
+            paired.get(*idx).is_none_or(|item| item.is_none())
+                && delayed.contains(channel.key.as_str())
+        })
+        .collect();
+    if candidates.is_empty() {
+        return map;
+    }
+
+    struct OldChannel<'a> {
+        group_id: &'a str,
+        channel: &'a Channel,
+        position: usize,
+        rule_key: String,
+        base_key: String,
+        tvg_id: String,
+        upstream_name: String,
+        name: String,
+    }
+
+    let mut olds: Vec<OldChannel<'_>> = Vec::new();
+    let mut position = 0usize;
+    for group in &config.groups {
+        for channel in &group.channels {
+            if channel.source_id != source.id {
+                continue;
+            }
+            let at = position;
+            position += 1;
+            if !channel.sync_follow || channel.source_key.is_empty() {
+                continue;
+            }
+            let id = (
+                group.id.clone(),
+                channel.id.clone(),
+                channel.source_key.clone(),
+            );
+            if paired_old.contains(&id) {
+                continue;
+            }
+            let source_name = channel.source_name.trim();
+            let upstream_name = if source_name.is_empty() {
+                channel.name.trim()
+            } else {
+                source_name
+            };
+            olds.push(OldChannel {
+                group_id: &group.id,
+                channel,
+                position: at,
+                rule_key: crate::naming::channel_rule_key(channel),
+                base_key: key_base(&channel.source_key).to_string(),
+                tvg_id: extra_str(channel, "tvg_id").to_lowercase(),
+                upstream_name: upstream_name.to_string(),
+                name: channel.name.trim().to_string(),
+            });
+        }
+    }
+    if olds.is_empty() {
+        return map;
+    }
+
+    let strong_match = |planned: &PlannedChannel, old: &OldChannel<'_>| -> bool {
+        let planned_rule = planned.rule_key.trim();
+        if !planned_rule.is_empty() && old.rule_key == planned_rule {
+            return true;
+        }
+        if old.base_key == key_base(&planned.key) {
+            return true;
+        }
+        let planned_tvg = planned
+            .tvg_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_lowercase();
+        if !planned_tvg.is_empty() && old.tvg_id == planned_tvg {
+            return true;
+        }
+        let source_name = planned.source_name.trim();
+        let planned_upstream = if source_name.is_empty() {
+            planned.name.trim()
+        } else {
+            source_name
+        };
+        if !planned_upstream.is_empty() && old.upstream_name == planned_upstream {
+            return true;
+        }
+        let planned_name = planned.name.trim();
+        !planned_name.is_empty() && old.name == planned_name
+    };
+
+    let mut old_links: Vec<Vec<usize>> = vec![Vec::new(); olds.len()];
+    let mut candidate_links: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
+    for (candidate_idx, (_, planned)) in candidates.iter().enumerate() {
+        for (old_idx, old) in olds.iter().enumerate() {
+            if strong_match(planned, old) {
+                candidate_links[candidate_idx].push(old_idx);
+                old_links[old_idx].push(candidate_idx);
+            }
+        }
+    }
+
+    let mut blocked_candidates = vec![false; candidates.len()];
+    let mut protected_olds = vec![false; olds.len()];
+    for (candidate_idx, links) in candidate_links.iter().enumerate() {
+        if links.len() > 1 {
+            blocked_candidates[candidate_idx] = true;
+            for &old_idx in links {
+                protected_olds[old_idx] = true;
+            }
+        }
+    }
+    for (old_idx, links) in old_links.iter().enumerate() {
+        if links.len() > 1 {
+            protected_olds[old_idx] = true;
+        }
+        if protected_olds[old_idx] {
+            for &candidate_idx in links {
+                blocked_candidates[candidate_idx] = true;
+            }
+            map.protected_existing
+                .insert(olds[old_idx].channel.source_key.clone());
+        }
+    }
+
+    let make_ref = |old: &OldChannel<'_>| ExistingChannelRef {
+        gid: old.group_id.to_string(),
+        cid: old.channel.id.clone(),
+        source_key: old.channel.source_key.clone(),
+        url_hash: crate::quality::admission::url_hash_hex(&old.channel.url),
+    };
+
+    let mut used_olds = vec![false; olds.len()];
+    for (candidate_idx, links) in candidate_links.iter().enumerate() {
+        if blocked_candidates[candidate_idx] || links.len() != 1 {
+            continue;
+        }
+        let old_idx = links[0];
+        if protected_olds[old_idx] || old_links[old_idx].len() != 1 {
+            continue;
+        }
+        let planned = candidates[candidate_idx].1;
+        map.url_changes
+            .insert(planned.key.clone(), make_ref(&olds[old_idx]));
+        blocked_candidates[candidate_idx] = true;
+        used_olds[old_idx] = true;
+    }
+
+    // 无强匹配时，按源内位置配对。
+    let mut old_by_position: HashMap<usize, usize> = HashMap::new();
+    for (old_idx, old) in olds.iter().enumerate() {
+        if protected_olds[old_idx] || used_olds[old_idx] {
+            continue;
+        }
+        old_by_position.insert(old.position, old_idx);
+    }
+    for (candidate_idx, &(plan_index, planned)) in candidates.iter().enumerate() {
+        if blocked_candidates[candidate_idx] || map.url_changes.contains_key(&planned.key) {
+            continue;
+        }
+        let Some(&old_idx) = old_by_position.get(&plan_index) else {
+            continue;
+        };
+        if protected_olds[old_idx] || used_olds[old_idx] {
+            continue;
+        }
+        map.url_changes
+            .insert(planned.key.clone(), make_ref(&olds[old_idx]));
+        used_olds[old_idx] = true;
+    }
+
+    map
+}
+
+/// 清理指定目标下已空的同步分组。手工分组与其他源的组保留。
+pub fn cleanup_empty_groups(config: &mut Config, source_id: &str, target: &str) {
+    if target.is_empty() {
+        return;
+    }
+    config.groups.retain(|group| {
+        !(group.origin == "sync"
+            && group.source_id == source_id
+            && sync_marker(group, SYNC_TARGET_KEY) == target
+            && group.channels.is_empty())
+    });
+}
+
+/// 应用通过判定的新候选。创建目标分组并回填 `gid/cid`。
+pub fn apply_new_candidate(
+    config: &mut Config,
+    source: &PlaylistSource,
+    channel: &PlannedChannel,
+    group: &PlannedGroup,
+) -> anyhow::Result<AppliedTargets> {
+    let exists = config.groups.iter().any(|group| {
+        group
+            .channels
+            .iter()
+            .any(|item| item.source_id == source.id && item.source_key == channel.key)
+    });
+    if exists {
+        return Ok(AppliedTargets::default());
+    }
+    let playlist = config.playlist.clone();
+    let (gid, _) = ensure_target_group(&mut config.groups, source, &playlist, group, channel.dash);
+    let Some(gidx) = config.groups.iter().position(|item| item.id == gid) else {
+        bail!("目标分组不存在");
+    };
+    let id = unique_channel_id(&config.groups[gidx], &channel.id_base);
+    let item = build_channel(source, channel, id);
+    let cid = item.id.clone();
+    config.groups[gidx].channels.push(item);
+    Ok(AppliedTargets {
+        applied: true,
+        gid,
+        cid,
+        new_key: channel.key.clone(),
+        migrations: Vec::new(),
+    })
+}
+
+/// 应用通过判定的 URL 变化。更新字段、换组、迁移键并回填 `gid/cid`。
+pub fn apply_url_change(
+    config: &mut Config,
+    source: &PlaylistSource,
+    existing_key: &str,
+    channel: &PlannedChannel,
+    group: &PlannedGroup,
+) -> anyhow::Result<AppliedTargets> {
+    let found = config.groups.iter().enumerate().find_map(|(gidx, item)| {
+        item.channels
+            .iter()
+            .position(|current| {
+                current.source_id == source.id && current.source_key == existing_key
+            })
+            .map(|cidx| (gidx, cidx))
+    });
+    let Some((old_gidx, _)) = found else {
+        return Ok(AppliedTargets::default());
+    };
+    let old_gid = config.groups[old_gidx].id.clone();
+    let old_marker = sync_marker(&config.groups[old_gidx], SYNC_TARGET_KEY).to_string();
+    let playlist = config.playlist.clone();
+    let (target_gid, _) =
+        ensure_target_group(&mut config.groups, source, &playlist, group, channel.dash);
+    let mut migrations = Vec::new();
+    let (gid, cid) = if old_gid == target_gid {
+        let mut result = None;
+        for item in &mut config.groups {
+            let Some(idx) = item.channels.iter().position(|current| {
+                current.source_id == source.id && current.source_key == existing_key
+            }) else {
+                continue;
+            };
+            let current = &mut item.channels[idx];
+            if let Some(migration) = migrate_source_key(current, &channel.key) {
+                migrations.push(migration);
+            }
+            update_fields(source, current, channel);
+            result = Some((item.id.clone(), current.id.clone()));
+            break;
+        }
+        result.unwrap_or_default()
+    } else {
+        let mut keys = HashSet::new();
+        keys.insert(existing_key.to_string());
+        let mut moved = detach_source_channels(&mut config.groups, &source.id, &keys);
+        let Some(mut item) = moved.pop() else {
+            return Ok(AppliedTargets::default());
+        };
+        if let Some(migration) = migrate_source_key(&mut item, &channel.key) {
+            migrations.push(migration);
+        }
+        let Some(gidx) = config.groups.iter().position(|item| item.id == target_gid) else {
+            bail!("目标分组不存在");
+        };
+        let cid = place_moved_channel(&mut config.groups, source, gidx, item, channel);
+        (target_gid.clone(), cid)
+    };
+    if old_gid != target_gid {
+        if !old_marker.is_empty() {
+            cleanup_empty_groups(config, &source.id, &old_marker);
+        } else if let Some(idx) = config.groups.iter().position(|item| item.id == old_gid) {
+            if config.groups[idx].origin == "sync"
+                && config.groups[idx].source_id == source.id
+                && config.groups[idx].channels.is_empty()
+            {
+                config.groups.remove(idx);
+            }
+        }
+    }
+    Ok(AppliedTargets {
+        applied: true,
+        gid,
+        cid,
+        new_key: channel.key.clone(),
+        migrations,
+    })
 }
 
 /// 预检差异。与 [`apply`] 使用同一套匹配规则。
@@ -1232,7 +1710,7 @@ pub async fn sync_locked(
             .quality
             .enabled
             .then(|| source_channel_snapshot(config, id));
-        applied = Some(apply(config, &current, &plan));
+        applied = Some(apply(config, &current, &plan, &HoldSet::default()));
         let mut results = gate_results;
         // 新候选在探测时还没有 gid/cid。准入后按源键回填，结果页才能跳转。
         for result in &mut results {
@@ -2284,7 +2762,7 @@ mod tests {
     /// 生成计划并应用。测试辅助：避免同时借用配置。
     fn run(config: &mut Config, source: &PlaylistSource, entries: &[Entry]) -> ApplyStats {
         let plan = plan(config, source, entries);
-        apply(config, source, &plan)
+        apply(config, source, &plan, &HoldSet::default())
     }
 
     #[test]
@@ -2538,7 +3016,7 @@ mod tests {
             ("c2", "央视", "http://up/c2.m3u8"),
         ]);
         let plan = plan(&config, &source, &entries);
-        let stats = apply(&mut config, &source, &plan);
+        let stats = apply(&mut config, &source, &plan, &HoldSet::default());
         assert_eq!(stats.added, 2);
         assert_eq!(stats.groups_created, 1);
         assert_eq!(config.groups.len(), 1);
@@ -2654,11 +3132,11 @@ mod tests {
         let source = source();
         let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
         let first = plan(&config, &source, &entries);
-        apply(&mut config, &source, &first);
+        apply(&mut config, &source, &first, &HoldSet::default());
         assert_eq!(config.groups.len(), 1);
 
         let second = plan(&config, &source, &entries);
-        let stats = apply(&mut config, &source, &second);
+        let stats = apply(&mut config, &source, &second, &HoldSet::default());
         assert_eq!(
             (stats.added, stats.updated, stats.removed),
             (0, 0, 0),
@@ -3762,7 +4240,7 @@ mod tests {
         assert_eq!(plan.channels.len(), 1);
         assert!(plan.channels[0].output_hidden);
 
-        apply(&mut config, &source, &plan);
+        apply(&mut config, &source, &plan, &HoldSet::default());
         assert_eq!(config.groups[0].channels.len(), 1);
         config.playlist.sources[0] = source.clone();
         let index = crate::naming::OutputIndex::new(&config);
@@ -3812,5 +4290,390 @@ mod tests {
         source.name_rules = vec![rule("CCTV-1", "新名")];
         run(&mut config, &source, &entries);
         assert_eq!(config.groups[0].channels[0].name, "手工名");
+    }
+
+    fn hold_existing(gid: &str, cid: &str, key: &str) -> HoldSet {
+        HoldSet {
+            existing: vec![HoldIdentity {
+                gid: gid.into(),
+                cid: cid.into(),
+                key: key.into(),
+            }],
+            planned_keys: HashSet::new(),
+        }
+    }
+
+    fn find_source_channel(
+        config: &Config,
+        source_id: &str,
+        key: &str,
+    ) -> Option<(String, String)> {
+        config.groups.iter().find_map(|group| {
+            group
+                .channels
+                .iter()
+                .find(|channel| channel.source_id == source_id && channel.source_key == key)
+                .map(|channel| (group.id.clone(), channel.id.clone()))
+        })
+    }
+
+    #[test]
+    fn apply_hold_keeps_old_key_and_skips_duplicate_add() {
+        let mut config = config_with_source();
+        let source = source();
+        let old_entries = urls(&[("c1", "央视", "http://up/old.m3u8")]);
+        run(&mut config, &source, &old_entries);
+        let channel = config.groups[0].channels[0].clone();
+        let gid = config.groups[0].id.clone();
+
+        let new_entries = urls(&[("c1", "央视", "http://up/new.m3u8")]);
+        let plan = plan(&config, &source, &new_entries);
+        let mut hold = hold_existing(&gid, &channel.id, &channel.source_key);
+        hold.planned_keys.insert(plan.channels[0].key.clone());
+
+        let stats = apply(&mut config, &source, &plan, &hold);
+
+        let channels = &config.groups[0].channels;
+        assert_eq!(channels.len(), 1, "hold 不应新增重复频道");
+        assert_eq!(channels[0].url, "http://up/old.m3u8");
+        assert_eq!(channels[0].source_key, channel.source_key);
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.updated, 0);
+    }
+
+    #[test]
+    fn apply_hold_protects_channel_from_removal() {
+        let mut config = config_with_source();
+        let source = source();
+        let entries = urls(&[
+            ("c1", "央视", "http://up/c1.m3u8"),
+            ("c2", "央视", "http://up/c2.m3u8"),
+        ]);
+        run(&mut config, &source, &entries);
+        let kept = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.source_key == "id:c2")
+            .cloned()
+            .expect("c2 应存在");
+        let gid = config.groups[0].id.clone();
+
+        let plan = plan(&config, &source, &entries[..1]);
+        let hold = hold_existing(&gid, &kept.id, &kept.source_key);
+        let stats = apply(&mut config, &source, &plan, &hold);
+
+        assert_eq!(stats.removed, 0);
+        assert!(
+            find_source_channel(&config, "s1", "id:c2").is_some(),
+            "hold 频道不应被移出"
+        );
+    }
+
+    #[test]
+    fn apply_hold_does_not_create_group_for_held_only_target() {
+        let mut config = config_with_source();
+        let source = source();
+        let entries = urls(&[("c1", "新组", "http://up/c1.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        let hold = HoldSet {
+            existing: Vec::new(),
+            planned_keys: HashSet::from([plan.channels[0].key.clone()]),
+        };
+
+        let stats = apply(&mut config, &source, &plan, &hold);
+
+        assert!(config.groups.is_empty(), "只有 hold 候选的目标组不应创建");
+        assert_eq!(stats.groups_created, 0);
+        assert_eq!(stats.added, 0);
+    }
+
+    #[test]
+    fn apply_hold_keeps_group_with_held_channel() {
+        let mut config = config_with_source();
+        let source = source();
+        let mut group = Group {
+            id: "g1".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "组".into(),
+            ..Group::default()
+        };
+        set_sync_marker(&mut group, SYNC_NAME_KEY, "组");
+        set_sync_marker(&mut group, SYNC_TARGET_KEY, "group:组");
+        group.channels.push(Channel {
+            id: "c1".into(),
+            name: "频道".into(),
+            source_name: "频道".into(),
+            url: "http://up/c1.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            sync_follow: false,
+            ..Channel::default()
+        });
+        config.groups.push(group);
+        let plan = plan(&config, &source, &[]);
+        let hold = hold_existing("g1", "c1", "k1");
+
+        apply(&mut config, &source, &plan, &hold);
+
+        let group = config
+            .groups
+            .iter()
+            .find(|group| group.id == "g1")
+            .expect("含 hold 频道的组不应删除");
+        assert_eq!(group.origin, "sync");
+        assert_eq!(group.source_id, "s1");
+        assert_eq!(group.channels.len(), 1);
+    }
+
+    #[test]
+    fn replacement_map_matches_url_rename_tvg_and_empty_name() {
+        let mut config = config_with_source();
+        config.quality.enabled = true;
+        let source = source();
+        let old_entries = vec![
+            Entry {
+                name: "旧名".into(),
+                url: "http://up/a-old.m3u8".into(),
+                group_title: Some("组A".into()),
+                ..Entry::default()
+            },
+            entry("同一", "组B", "oldid", "http://up/b-old.m3u8"),
+            Entry {
+                name: String::new(),
+                url: "http://up/c-old.m3u8".into(),
+                group_title: Some("组C".into()),
+                ..Entry::default()
+            },
+        ];
+        run(&mut config, &source, &old_entries);
+        let old = config
+            .groups
+            .iter()
+            .flat_map(|group| {
+                group.channels.iter().map(move |channel| {
+                    (
+                        group.id.clone(),
+                        channel.id.clone(),
+                        channel.source_key.clone(),
+                        crate::quality::admission::url_hash_hex(&channel.url),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(old.len(), 3, "三个旧频道应物化");
+
+        let new_entries = vec![
+            Entry {
+                name: "新名".into(),
+                url: "http://up/a-new.m3u8".into(),
+                group_title: Some("组A".into()),
+                ..Entry::default()
+            },
+            entry("同一", "组B", "newid", "http://up/b-new.m3u8"),
+            Entry {
+                name: String::new(),
+                url: "http://up/c-new.m3u8".into(),
+                group_title: Some("组C".into()),
+                ..Entry::default()
+            },
+        ];
+        let plan = plan(&config, &source, &new_entries);
+        assert_eq!(plan.channels.len(), 3);
+        let paired = pair_source_channels(&config, &source.id, &plan);
+        assert!(paired.iter().all(Option::is_none));
+
+        let map = match_replacements(&config, &source, &plan, &paired);
+
+        assert_eq!(map.url_changes.len(), 3, "三种重配都应匹配");
+        for planned in &plan.channels {
+            let matched = map
+                .url_changes
+                .get(&planned.key)
+                .unwrap_or_else(|| panic!("缺少 {} 的匹配", planned.key));
+            let expected = old
+                .iter()
+                .find(|(_, _, key, _)| *key == matched.source_key)
+                .expect("匹配应指向旧频道");
+            assert_eq!(matched.gid, expected.0);
+            assert_eq!(matched.cid, expected.1);
+            assert_eq!(matched.url_hash, expected.3);
+        }
+        assert!(map.protected_existing.is_empty());
+    }
+
+    #[test]
+    fn replacement_map_ambiguous_keeps_old_channel() {
+        let mut config = config_with_source();
+        config.quality.enabled = true;
+        let source = source();
+        let mut group = Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "manual".into(),
+            channels: vec![
+                Channel {
+                    id: "c1".into(),
+                    name: "同名".into(),
+                    source_name: "同名".into(),
+                    url: "http://up/old1.m3u8".into(),
+                    source_id: "s1".into(),
+                    source_key: "old1".into(),
+                    sync_follow: true,
+                    ..Channel::default()
+                },
+                Channel {
+                    id: "c2".into(),
+                    name: "同名".into(),
+                    source_name: "同名".into(),
+                    url: "http://up/old2.m3u8".into(),
+                    source_id: "s1".into(),
+                    source_key: "old2".into(),
+                    sync_follow: true,
+                    ..Channel::default()
+                },
+            ],
+            ..Group::default()
+        };
+        set_extra(&mut group.channels[0], "group_title", Some("组"));
+        set_extra(&mut group.channels[1], "group_title", Some("组"));
+        config.groups.push(group);
+        let entries = vec![entry("同名", "组", "newid", "http://up/new.m3u8")];
+        let plan = plan(&config, &source, &entries);
+        let paired = pair_source_channels(&config, &source.id, &plan);
+        assert!(paired.iter().all(Option::is_none));
+
+        let map = match_replacements(&config, &source, &plan, &paired);
+
+        assert!(map.url_changes.is_empty(), "歧义候选不应改写为 url_change");
+        assert!(map.protected_existing.contains("old1"));
+        assert!(map.protected_existing.contains("old2"));
+    }
+
+    #[test]
+    fn targeted_url_change_updates_url_group_and_migrates_key() {
+        let mut config = config_with_source();
+        let source = source();
+        let old_entries = urls(&[("频道旧", "旧组", "http://up/old.m3u8")]);
+        run(&mut config, &source, &old_entries);
+        let old_group_id = config.groups[0].id.clone();
+        let old_key = config.groups[0].channels[0].source_key.clone();
+
+        let new_entries = vec![entry("频道新", "新组", "new-id", "http://up/new.m3u8")];
+        let plan = plan(&config, &source, &new_entries);
+        let planned = plan.channels[0].clone();
+        let group = plan
+            .groups
+            .iter()
+            .find(|group| group.target == planned.target)
+            .cloned()
+            .expect("计划分组应存在");
+
+        let targets = apply_url_change(&mut config, &source, &old_key, &planned, &group)
+            .expect("定向 URL 变化应成功");
+
+        assert!(targets.applied);
+        assert_eq!(targets.new_key, planned.key);
+        assert_eq!(targets.migrations, vec![(old_key, planned.key.clone())]);
+        assert!(
+            !config.groups.iter().any(|group| group.id == old_group_id),
+            "移空后的旧组应清理"
+        );
+        let new_group = config
+            .groups
+            .iter()
+            .find(|group| group.id == targets.gid)
+            .expect("目标组应存在");
+        assert_eq!(new_group.name, group.name);
+        assert_eq!(sync_marker(new_group, SYNC_TARGET_KEY), group.target);
+        let channel = new_group
+            .channels
+            .iter()
+            .find(|channel| channel.id == targets.cid)
+            .expect("频道应移入目标组");
+        assert_eq!(channel.url, "http://up/new.m3u8");
+        assert_eq!(channel.name, "频道新");
+        assert_eq!(channel.source_key, planned.key);
+        assert_eq!(extra_str(channel, "tvg_id"), "new-id");
+    }
+
+    #[test]
+    fn targeted_new_candidate_adds_and_backfills_ids() {
+        let mut config = config_with_source();
+        let source = source();
+        let entries = vec![entry("一套", "央视", "id1", "http://up/1.m3u8")];
+        let plan = plan(&config, &source, &entries);
+        let planned = plan.channels[0].clone();
+        let planned_group = plan.groups[0].clone();
+
+        let targets = apply_new_candidate(&mut config, &source, &planned, &planned_group)
+            .expect("新增应成功");
+
+        assert!(targets.applied);
+        assert_eq!(targets.new_key, planned.key);
+        assert!(!targets.gid.is_empty());
+        assert!(!targets.cid.is_empty());
+        assert!(targets.migrations.is_empty());
+        let group = config
+            .groups
+            .iter()
+            .find(|group| group.id == targets.gid)
+            .expect("分组应存在");
+        assert_eq!(sync_marker(group, SYNC_TARGET_KEY), planned_group.target);
+        let channel = group
+            .channels
+            .iter()
+            .find(|channel| channel.id == targets.cid)
+            .expect("频道应存在");
+        assert_eq!(channel.id, "id1");
+        assert_eq!(channel.source_key, planned.key);
+        assert_eq!(channel.url, "http://up/1.m3u8");
+    }
+
+    #[test]
+    fn rejected_new_candidate_reclaims_only_its_empty_group() {
+        let mut config = config_with_source();
+        let make_group = |id: &str, name: &str, target: &str, source_id: &str| {
+            let mut group = Group {
+                id: id.into(),
+                name: name.into(),
+                origin: "sync".into(),
+                source_id: source_id.into(),
+                source_group: name.into(),
+                ..Group::default()
+            };
+            set_sync_marker(&mut group, SYNC_NAME_KEY, name);
+            set_sync_marker(&mut group, SYNC_TARGET_KEY, target);
+            group
+        };
+        let empty = make_group("g1", "空组", "group:空组", "s1");
+        let mut full = make_group("g2", "有频道", "group:有频道", "s1");
+        full.channels.push(Channel {
+            id: "c1".into(),
+            name: "频道".into(),
+            url: "http://up/c1.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            sync_follow: true,
+            ..Channel::default()
+        });
+        let mut manual = make_group("manual", "手工", "group:空组", "s1");
+        manual.origin = "manual".into();
+        let other_source = make_group("g3", "空组", "group:空组", "s2");
+        config.groups.extend([empty, full, manual, other_source]);
+
+        cleanup_empty_groups(&mut config, "s1", "group:空组");
+
+        let ids: Vec<&str> = config
+            .groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect();
+        assert!(!ids.contains(&"g1"), "空同步组应删除");
+        assert!(ids.contains(&"g2"), "有频道的组不应删除");
+        assert!(ids.contains(&"manual"), "手工组不应删除");
+        assert!(ids.contains(&"g3"), "其他源的组不应删除");
     }
 }
