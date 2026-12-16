@@ -3,7 +3,7 @@
 //! 设计见 `docs/superpowers/specs/2026-12-15-quality-task-queue-design.md` §6.5、§8.1。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
@@ -12,6 +12,7 @@ use std::{
 
 use tokio::sync::Notify;
 
+use super::engine::RunTrigger;
 use super::state::RunScope;
 use super::task_store::{GuardScope, StoredMeasurement};
 
@@ -21,7 +22,7 @@ pub const MAX_QUEUED_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const AGING_AFTER_SECS: i64 = 300;
 
 /// 槽键。同步源与手动频道各自成槽。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SlotKey {
     Source(String),
     ManualChannel { gid: String, cid: String },
@@ -370,6 +371,108 @@ struct Slot {
     queued: Vec<Task>,
 }
 
+/// 检测父运行状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentState {
+    Queued,
+    Active,
+    Paused,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+impl ParentState {
+    /// 取得父运行状态的小写稳定名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 检测父运行种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentKind {
+    Manual,
+    Periodic,
+    SyntheticRetryAll,
+}
+
+/// 子任务状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildTaskState {
+    Pending,
+    Running,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+/// 父运行中的一个子任务状态。
+#[derive(Debug, Clone)]
+pub struct ChildState {
+    pub task_id: Option<String>,
+    pub state: ChildTaskState,
+    pub samples: Vec<SampleSummary>,
+}
+
+/// 检测父运行。
+#[derive(Debug, Clone)]
+pub struct ParentRun {
+    pub run_id: String,
+    pub trigger: RunTrigger,
+    pub scope: RunScope,
+    pub kind: ParentKind,
+    pub state: ParentState,
+    pub cancel: CancelFlag,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub children: BTreeMap<SlotKey, ChildState>,
+    pub stats: TaskStats,
+    pub bypass_cache: bool,
+    pub include_not_due: bool,
+    pub measure_only: bool,
+}
+
+/// 父运行子任务快照。
+#[derive(Debug, Clone)]
+pub struct ChildSnapshot {
+    pub slot: SlotKey,
+    pub state: ChildTaskState,
+    pub task_id: Option<String>,
+}
+
+/// 父运行快照。
+#[derive(Debug, Clone)]
+pub struct ParentSnapshot {
+    pub run_id: String,
+    pub trigger: RunTrigger,
+    pub scope: RunScope,
+    pub kind: ParentKind,
+    pub state: ParentState,
+    pub children: Vec<ChildSnapshot>,
+    pub stats: TaskStats,
+    pub queued_secs: i64,
+    pub queue_position: usize,
+    pub bypass_cache: bool,
+    pub include_not_due: bool,
+    pub measure_only: bool,
+}
+
+/// 父运行注册结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParentEnqueueOutcome {
+    Queued { run_id: String },
+    ReplacedQueued { old_run_id: String, run_id: String },
+}
+
 /// 队列内部状态。全部字段受同一把锁保护。
 #[derive(Default)]
 struct QueueInner {
@@ -377,6 +480,12 @@ struct QueueInner {
     last_dispatched_slot: Option<SlotKey>,
     next_seq: u64,
     queued_seq: HashMap<String, u64>,
+    parents: HashMap<String, ParentRun>,
+    manual_queue: Vec<String>,
+    periodic_queue: Vec<String>,
+    active_parent: Option<String>,
+    paused_parent: Option<String>,
+    parent_ready_sent: HashSet<String>,
 }
 
 fn lock_queue(inner: &Mutex<QueueInner>) -> MutexGuard<'_, QueueInner> {
@@ -479,6 +588,455 @@ fn cancel_slot_locked(inner: &mut QueueInner, slot_key: &SlotKey) -> (usize, boo
     (removed, removed > 0 || had_running)
 }
 
+fn new_pending_child() -> ChildState {
+    ChildState {
+        task_id: None,
+        state: ChildTaskState::Pending,
+        samples: Vec::new(),
+    }
+}
+
+fn is_parent_terminal(state: ParentState) -> bool {
+    matches!(
+        state,
+        ParentState::Done | ParentState::Cancelled | ParentState::Failed
+    )
+}
+
+fn is_child_terminal(state: &ChildTaskState) -> bool {
+    matches!(
+        state,
+        ChildTaskState::Done | ChildTaskState::Cancelled | ChildTaskState::Failed
+    )
+}
+
+fn task_belongs_to_parent(task: &Task, parent_id: &str) -> bool {
+    task.kind == TaskKind::Detect
+        && (task.parent_run_id.as_deref() == Some(parent_id)
+            || task.run_id.as_deref() == Some(parent_id))
+}
+
+fn accumulate_stats(total: &mut TaskStats, delta: &TaskStats) {
+    total.real_probes = total.real_probes.saturating_add(delta.real_probes);
+    total.cache_reused = total.cache_reused.saturating_add(delta.cache_reused);
+    total.host_reused = total.host_reused.saturating_add(delta.host_reused);
+    total.tested = total.tested.saturating_add(delta.tested);
+    total.admitted = total.admitted.saturating_add(delta.admitted);
+    total.removed = total.removed.saturating_add(delta.removed);
+    total.rejected = total.rejected.saturating_add(delta.rejected);
+    total.skipped = total.skipped.saturating_add(delta.skipped);
+    total.hidden = total.hidden.saturating_add(delta.hidden);
+    total.bytes = total.bytes.saturating_add(delta.bytes);
+    total.duration_ms = total.duration_ms.saturating_add(delta.duration_ms);
+}
+
+fn cleanup_empty_slots(inner: &mut QueueInner) {
+    inner
+        .slots
+        .retain(|_, slot| slot.running.is_some() || !slot.queued.is_empty());
+}
+
+fn parent_child_task_present(inner: &QueueInner, run_id: &str, slot_key: &SlotKey) -> bool {
+    inner.slots.get(slot_key).is_some_and(|slot| {
+        slot.running
+            .as_ref()
+            .is_some_and(|task| task_belongs_to_parent(task, run_id))
+            || slot
+                .queued
+                .iter()
+                .any(|task| task_belongs_to_parent(task, run_id))
+    })
+}
+
+/// 内部入队实现。调用者必须持有队列锁，并负责通知。
+fn enqueue_locked(inner: &mut QueueInner, mut task: Task, now: i64) -> EnqueueOutcome {
+    if task.enqueued_at == 0 && task.kind == TaskKind::Detect {
+        // 检测任务构造时没有时间戳，入队时补齐。
+        task.enqueued_at = now;
+    }
+    let seq = inner.next_seq;
+    inner.next_seq = inner.next_seq.wrapping_add(1);
+    let task_id = task.task_id.clone();
+    let key = task.key.clone();
+    let slot_key = task.slot.clone();
+    let mut dropped_queued: Option<String> = None;
+    let mut superseded_running: Option<String> = None;
+
+    {
+        let slot = inner.slots.entry(slot_key).or_default();
+        if let Some(index) = slot.queued.iter().position(|queued| queued.key == key) {
+            let old = std::mem::replace(&mut slot.queued[index], task);
+            dropped_queued = Some(old.task_id);
+        } else {
+            if let Some(running) = slot.running.as_ref().filter(|running| running.key == key) {
+                running.cancel.cancel();
+                superseded_running = Some(running.task_id.clone());
+            }
+            slot.queued.push(task);
+        }
+    }
+    if let Some(dropped) = dropped_queued.as_deref() {
+        inner.queued_seq.remove(dropped);
+    }
+    inner.queued_seq.insert(task_id, seq);
+    enforce_body_budget(inner);
+
+    if let Some(cancelled_task_id) = superseded_running {
+        EnqueueOutcome::SupersededRunning { cancelled_task_id }
+    } else if let Some(dropped_task_id) = dropped_queued {
+        EnqueueOutcome::ReplacedQueued { dropped_task_id }
+    } else {
+        EnqueueOutcome::Queued
+    }
+}
+
+/// 取得等待队列中的下一个可激活父运行。
+fn pop_queued_parent(inner: &mut QueueInner, manual: bool) -> Option<String> {
+    loop {
+        let id = if manual {
+            if inner.manual_queue.is_empty() {
+                return None;
+            }
+            inner.manual_queue.remove(0)
+        } else {
+            if inner.periodic_queue.is_empty() {
+                return None;
+            }
+            inner.periodic_queue.remove(0)
+        };
+        if inner
+            .parents
+            .get(&id)
+            .is_some_and(|parent| parent.state == ParentState::Queued)
+        {
+            return Some(id);
+        }
+    }
+}
+
+/// 将排队或暂停的父运行置为 Active。
+fn activate_parent_locked(inner: &mut QueueInner, parent_id: &str, now: i64) {
+    if let Some(parent) = inner.parents.get_mut(parent_id) {
+        if matches!(parent.state, ParentState::Queued | ParentState::Paused) {
+            parent.state = ParentState::Active;
+            if parent.started_at.is_none() {
+                parent.started_at = Some(now);
+            }
+        }
+    }
+    inner.active_parent = Some(parent_id.to_string());
+}
+
+/// 为活动父运行的 Pending 子任务入队检测任务，并请求同槽准入同步让出。
+fn ensure_active_parent_locked(inner: &mut QueueInner, now: i64) {
+    let Some(active_id) = inner.active_parent.clone() else {
+        return;
+    };
+    let Some(parent) = inner.parents.get(&active_id) else {
+        return;
+    };
+    if parent.state != ParentState::Active {
+        return;
+    }
+    let scope = parent.scope.clone();
+    let manual = parent.kind == ParentKind::Manual;
+    let include_not_due = parent.include_not_due;
+    let bypass_cache = parent.bypass_cache;
+    let pending_slots: Vec<SlotKey> = parent
+        .children
+        .iter()
+        .filter(|(_, child)| child.state == ChildTaskState::Pending)
+        .map(|(slot, _)| slot.clone())
+        .collect();
+    let child_slots: Vec<SlotKey> = parent.children.keys().cloned().collect();
+
+    for slot_key in pending_slots {
+        if parent_child_task_present(inner, &active_id, &slot_key) {
+            continue;
+        }
+        let trigger = if manual {
+            TaskTrigger::Manual
+        } else {
+            TaskTrigger::Periodic
+        };
+        let mut task = Task::detect(
+            slot_key.clone(),
+            scope.clone(),
+            &active_id,
+            &active_id,
+            "",
+            0,
+            trigger,
+        );
+        task.include_not_due = include_not_due;
+        task.bypass_cache = bypass_cache;
+        let task_id = task.task_id.clone();
+        let _ = enqueue_locked(inner, task, now);
+        if let Some(parent) = inner.parents.get_mut(&active_id) {
+            if let Some(child) = parent.children.get_mut(&slot_key) {
+                if child.state == ChildTaskState::Pending {
+                    child.task_id = Some(task_id);
+                }
+            }
+        }
+    }
+
+    if manual {
+        for slot_key in child_slots {
+            if let Some(slot) = inner.slots.get(&slot_key) {
+                if let Some(running) = slot.running.as_ref() {
+                    if running.kind == TaskKind::AdmissionSync {
+                        running.yield_requested.cancel();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 推进父运行调度。没有活动父运行时，优先恢复暂停父运行，其次取手动队列，最后取周期队列。
+fn advance_parents_locked(inner: &mut QueueInner, now: i64) {
+    let active_is_active = inner
+        .active_parent
+        .as_ref()
+        .and_then(|id| inner.parents.get(id))
+        .is_some_and(|parent| parent.state == ParentState::Active);
+    if !active_is_active {
+        inner.active_parent = None;
+        if let Some(paused_id) = inner.paused_parent.clone() {
+            let can_resume = inner
+                .parents
+                .get_mut(&paused_id)
+                .is_some_and(|parent| parent.state == ParentState::Paused);
+            inner.paused_parent = None;
+            if can_resume {
+                activate_parent_locked(inner, &paused_id, now);
+            }
+        }
+        if inner.active_parent.is_none() {
+            if let Some(next_id) = pop_queued_parent(inner, true) {
+                activate_parent_locked(inner, &next_id, now);
+            } else if let Some(next_id) = pop_queued_parent(inner, false) {
+                activate_parent_locked(inner, &next_id, now);
+            }
+        }
+    }
+    ensure_active_parent_locked(inner, now);
+}
+
+/// 暂停一个活动父运行，停止派发新子任务并要求运行中子任务让出。
+fn pause_parent_locked(inner: &mut QueueInner, parent_id: &str) {
+    let mut removed_task_ids: Vec<String> = Vec::new();
+    let slot_keys: Vec<SlotKey> = inner.slots.keys().cloned().collect();
+    for slot_key in slot_keys {
+        let mut removed_here: Vec<String> = Vec::new();
+        if let Some(slot) = inner.slots.get_mut(&slot_key) {
+            slot.queued.retain(|task| {
+                let belongs = task_belongs_to_parent(task, parent_id);
+                if belongs {
+                    removed_here.push(task.task_id.clone());
+                }
+                !belongs
+            });
+            if let Some(running) = slot.running.as_ref() {
+                if task_belongs_to_parent(running, parent_id) {
+                    running.yield_requested.cancel();
+                }
+            }
+        }
+        if !removed_here.is_empty() {
+            if let Some(parent) = inner.parents.get_mut(parent_id) {
+                if let Some(child) = parent.children.get_mut(&slot_key) {
+                    if child.state == ChildTaskState::Pending {
+                        if let Some(task_id) = child.task_id.as_deref() {
+                            if removed_here.iter().any(|id| id == task_id) {
+                                child.task_id = None;
+                            }
+                        }
+                    }
+                }
+            }
+            removed_task_ids.extend(removed_here);
+        }
+    }
+    for task_id in removed_task_ids {
+        inner.queued_seq.remove(&task_id);
+    }
+    if let Some(parent) = inner.parents.get_mut(parent_id) {
+        parent.state = ParentState::Paused;
+    }
+    if inner.active_parent.as_deref() == Some(parent_id) {
+        inner.active_parent = None;
+        inner.paused_parent = Some(parent_id.to_string());
+    }
+    cleanup_empty_slots(inner);
+}
+
+/// 应用一个检测子任务的结束结果。返回首次就绪的父运行 id。
+fn apply_child_finish_locked(
+    inner: &mut QueueInner,
+    parent_id: &str,
+    slot_key: &SlotKey,
+    running_task_id: &str,
+    report: &TaskReport,
+) -> Option<String> {
+    let parent_state = inner.parents.get(parent_id).map(|parent| parent.state)?;
+    if is_parent_terminal(parent_state) {
+        if parent_state == ParentState::Cancelled {
+            if let Some(parent) = inner.parents.get_mut(parent_id) {
+                if let Some(child) = parent.children.get_mut(slot_key) {
+                    if !is_child_terminal(&child.state) {
+                        child.state = ChildTaskState::Cancelled;
+                        child.task_id = None;
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    match report.disposition {
+        TaskDisposition::Yielded => {
+            if let Some(parent) = inner.parents.get_mut(parent_id) {
+                if let Some(child) = parent.children.get_mut(slot_key) {
+                    child.state = ChildTaskState::Pending;
+                    child.task_id = None;
+                }
+            }
+            None
+        }
+        _ => {
+            let child_state = match report.disposition {
+                TaskDisposition::Done => ChildTaskState::Done,
+                TaskDisposition::Failed => ChildTaskState::Failed,
+                TaskDisposition::Superseded => ChildTaskState::Cancelled,
+                TaskDisposition::Yielded => ChildTaskState::Pending,
+            };
+            let mut all_terminal = false;
+            if let Some(parent) = inner.parents.get_mut(parent_id) {
+                if let Some(child) = parent.children.get_mut(slot_key) {
+                    child.state = child_state;
+                    child.task_id = Some(running_task_id.to_string());
+                    child.samples = report.samples.clone();
+                }
+                accumulate_stats(&mut parent.stats, &report.stats);
+                all_terminal = parent
+                    .children
+                    .values()
+                    .all(|child| is_child_terminal(&child.state));
+            }
+            if all_terminal && !inner.parent_ready_sent.contains(parent_id) {
+                inner.parent_ready_sent.insert(parent_id.to_string());
+                Some(parent_id.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 取消一个父运行并清理其子任务。返回是否实际取消。
+fn cancel_parent_locked(inner: &mut QueueInner, run_id: &str, now: i64) -> bool {
+    let Some(parent_state) = inner.parents.get(run_id).map(|parent| parent.state) else {
+        return false;
+    };
+    if is_parent_terminal(parent_state) {
+        return false;
+    }
+
+    let mut removed_task_ids: Vec<String> = Vec::new();
+    let slot_keys: Vec<SlotKey> = inner.slots.keys().cloned().collect();
+    for slot_key in slot_keys {
+        let mut removed_here: Vec<String> = Vec::new();
+        if let Some(slot) = inner.slots.get_mut(&slot_key) {
+            slot.queued.retain(|task| {
+                let belongs = task_belongs_to_parent(task, run_id);
+                if belongs {
+                    removed_here.push(task.task_id.clone());
+                }
+                !belongs
+            });
+            if let Some(running) = slot.running.as_ref() {
+                if task_belongs_to_parent(running, run_id) {
+                    running.cancel.cancel();
+                }
+            }
+        }
+        removed_task_ids.extend(removed_here);
+    }
+    for task_id in removed_task_ids {
+        inner.queued_seq.remove(&task_id);
+    }
+    cleanup_empty_slots(inner);
+
+    if let Some(parent) = inner.parents.get_mut(run_id) {
+        parent.state = ParentState::Cancelled;
+        parent.finished_at = Some(now);
+        parent.cancel.cancel();
+        for child in parent.children.values_mut() {
+            if !is_child_terminal(&child.state) {
+                child.state = ChildTaskState::Cancelled;
+                child.task_id = None;
+            }
+        }
+    }
+    let was_active = inner.active_parent.as_deref() == Some(run_id);
+    let was_paused = inner.paused_parent.as_deref() == Some(run_id);
+    inner.manual_queue.retain(|id| id != run_id);
+    inner.periodic_queue.retain(|id| id != run_id);
+    if was_active {
+        inner.active_parent = None;
+    }
+    if was_paused {
+        inner.paused_parent = None;
+    }
+    if was_active || (was_paused && inner.active_parent.is_none()) {
+        advance_parents_locked(inner, now);
+    }
+    true
+}
+
+fn build_parent_snapshot(inner: &QueueInner, parent: &ParentRun, now: i64) -> ParentSnapshot {
+    let queued_secs = match parent.started_at {
+        Some(started_at) => started_at.saturating_sub(parent.created_at),
+        None => now.saturating_sub(parent.created_at),
+    };
+    let queue_position = if parent.state == ParentState::Queued && parent.kind == ParentKind::Manual
+    {
+        inner
+            .manual_queue
+            .iter()
+            .position(|id| id == &parent.run_id)
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let children = parent
+        .children
+        .iter()
+        .map(|(slot, child)| ChildSnapshot {
+            slot: slot.clone(),
+            state: child.state.clone(),
+            task_id: child.task_id.clone(),
+        })
+        .collect();
+    ParentSnapshot {
+        run_id: parent.run_id.clone(),
+        trigger: parent.trigger,
+        scope: parent.scope.clone(),
+        kind: parent.kind,
+        state: parent.state,
+        children,
+        stats: parent.stats.clone(),
+        queued_secs,
+        queue_position,
+        bypass_cache: parent.bypass_cache,
+        include_not_due: parent.include_not_due,
+        measure_only: parent.measure_only,
+    }
+}
+
 /// 内存任务队列。
 pub struct QualityQueue {
     inner: Mutex<QueueInner>,
@@ -504,45 +1062,7 @@ impl QualityQueue {
     /// 同键排队任务被替换。同键运行任务被置取消，新任务排队。
     pub fn enqueue(&self, task: Task, now: i64) -> EnqueueOutcome {
         let mut inner = lock_queue(&self.inner);
-        let mut task = task;
-        if task.enqueued_at == 0 && task.kind == TaskKind::Detect {
-            // 检测任务构造时没有时间戳，入队时补齐。
-            task.enqueued_at = now;
-        }
-        let seq = inner.next_seq;
-        inner.next_seq = inner.next_seq.wrapping_add(1);
-        let task_id = task.task_id.clone();
-        let key = task.key.clone();
-        let slot_key = task.slot.clone();
-        let mut dropped_queued: Option<String> = None;
-        let mut superseded_running: Option<String> = None;
-
-        {
-            let slot = inner.slots.entry(slot_key).or_default();
-            if let Some(index) = slot.queued.iter().position(|queued| queued.key == key) {
-                let old = std::mem::replace(&mut slot.queued[index], task);
-                dropped_queued = Some(old.task_id);
-            } else {
-                if let Some(running) = slot.running.as_ref().filter(|running| running.key == key) {
-                    running.cancel.cancel();
-                    superseded_running = Some(running.task_id.clone());
-                }
-                slot.queued.push(task);
-            }
-        }
-        if let Some(dropped) = dropped_queued.as_deref() {
-            inner.queued_seq.remove(dropped);
-        }
-        inner.queued_seq.insert(task_id, seq);
-        enforce_body_budget(&mut inner);
-
-        let outcome = if let Some(cancelled_task_id) = superseded_running {
-            EnqueueOutcome::SupersededRunning { cancelled_task_id }
-        } else if let Some(dropped_task_id) = dropped_queued {
-            EnqueueOutcome::ReplacedQueued { dropped_task_id }
-        } else {
-            EnqueueOutcome::Queued
-        };
+        let outcome = enqueue_locked(&mut inner, task, now);
         drop(inner);
         self.notify.notify_one();
         outcome
@@ -551,6 +1071,7 @@ impl QualityQueue {
     /// 尝试派发一个任务。返回最高有效优先级的排队任务。
     pub fn try_dispatch(&self, now: i64) -> Option<DispatchedTask> {
         let mut inner = lock_queue(&self.inner);
+        advance_parents_locked(&mut inner, now);
         let mut slots_sorted: Vec<SlotKey> = inner.slots.keys().cloned().collect();
         slots_sorted.sort_by_key(slot_sort_key);
         let start = inner
@@ -611,6 +1132,19 @@ impl QualityQueue {
         };
         inner.queued_seq.remove(&task.task_id);
         inner.last_dispatched_slot = Some(slot_key);
+        if task.kind == TaskKind::Detect {
+            let parent_id = task.parent_run_id.clone().or_else(|| task.run_id.clone());
+            if let Some(parent_id) = parent_id {
+                if let Some(parent) = inner.parents.get_mut(&parent_id) {
+                    if let Some(child) = parent.children.get_mut(&task.slot) {
+                        if child.state != ChildTaskState::Cancelled {
+                            child.state = ChildTaskState::Running;
+                            child.task_id = Some(task.task_id.clone());
+                        }
+                    }
+                }
+            }
+        }
         Some(DispatchedTask { task })
     }
 
@@ -619,8 +1153,8 @@ impl QualityQueue {
         &self,
         task_id: &str,
         generation: u64,
-        _report: TaskReport,
-        _now: i64,
+        report: TaskReport,
+        now: i64,
     ) -> FinishOutcome {
         let mut inner = lock_queue(&self.inner);
         let found = inner.slots.iter().find_map(|(slot_key, slot)| {
@@ -642,20 +1176,37 @@ impl QualityQueue {
                 parent_ready: None,
             };
         }
-        let remove_slot = {
+        let (running_task, remove_slot) = {
             let slot = inner.slots.get_mut(&slot_key).expect("运行任务所在槽存在");
-            slot.running = None;
-            slot.queued.is_empty()
+            let task = slot.running.take().expect("运行任务存在");
+            (task, slot.queued.is_empty())
         };
         if remove_slot {
             inner.slots.remove(&slot_key);
         }
+        let mut parent_ready = None;
+        if running_task.kind == TaskKind::Detect {
+            let parent_id = running_task
+                .parent_run_id
+                .clone()
+                .or_else(|| running_task.run_id.clone());
+            if let Some(parent_id) = parent_id {
+                parent_ready = apply_child_finish_locked(
+                    &mut inner,
+                    &parent_id,
+                    &slot_key,
+                    &running_task.task_id,
+                    &report,
+                );
+            }
+        }
+        advance_parents_locked(&mut inner, now);
         drop(inner);
         self.notify.notify_one();
         FinishOutcome {
             applied: true,
             slot: slot_key,
-            parent_ready: None,
+            parent_ready,
         }
     }
 
@@ -719,6 +1270,23 @@ impl QualityQueue {
         }
         inner.slots = retained;
         inner.queued_seq.clear();
+        for parent in inner.parents.values_mut() {
+            if !is_parent_terminal(parent.state) {
+                parent.state = ParentState::Cancelled;
+                parent.cancel.cancel();
+                for child in parent.children.values_mut() {
+                    if !is_child_terminal(&child.state) {
+                        child.state = ChildTaskState::Cancelled;
+                        child.task_id = None;
+                    }
+                }
+            }
+        }
+        inner.manual_queue.clear();
+        inner.periodic_queue.clear();
+        inner.active_parent = None;
+        inner.paused_parent = None;
+        inner.parent_ready_sent.clear();
         drop(inner);
         if affected > 0 {
             self.notify.notify_one();
@@ -770,6 +1338,248 @@ impl QualityQueue {
             body_bytes,
             slots,
         }
+    }
+
+    /// 注册一个检测父运行。
+    pub fn register_parent(
+        &self,
+        mut parent: ParentRun,
+        free_slots: Vec<SlotKey>,
+        now: i64,
+    ) -> ParentEnqueueOutcome {
+        let mut inner = lock_queue(&self.inner);
+        for slot in free_slots {
+            parent
+                .children
+                .entry(slot)
+                .or_insert_with(new_pending_child);
+        }
+        let run_id = parent.run_id.clone();
+        parent.started_at = None;
+        parent.finished_at = None;
+        parent.state = ParentState::Queued;
+
+        let replaced_index = if parent.kind == ParentKind::Manual {
+            inner.manual_queue.iter().position(|id| {
+                inner.parents.get(id).is_some_and(|old| {
+                    old.state == ParentState::Queued
+                        && old.kind == ParentKind::Manual
+                        && old.scope == parent.scope
+                })
+            })
+        } else {
+            None
+        };
+        let replaced_old = replaced_index.map(|index| inner.manual_queue[index].clone());
+        let active_id = inner.active_parent.clone().filter(|id| {
+            inner
+                .parents
+                .get(id)
+                .is_some_and(|old| old.state == ParentState::Active)
+        });
+        let occupied = active_id.is_some() || inner.paused_parent.is_some();
+        let preempt = parent.kind == ParentKind::Manual
+            && active_id.as_ref().is_some_and(|id| {
+                inner
+                    .parents
+                    .get(id)
+                    .is_some_and(|old| old.kind != ParentKind::Manual)
+            });
+        let should_activate = !occupied || preempt;
+        let outcome = if let Some(old_id) = replaced_old.as_ref() {
+            ParentEnqueueOutcome::ReplacedQueued {
+                old_run_id: old_id.clone(),
+                run_id: run_id.clone(),
+            }
+        } else {
+            ParentEnqueueOutcome::Queued {
+                run_id: run_id.clone(),
+            }
+        };
+
+        if let Some(old_id) = replaced_old.as_deref() {
+            if let Some(old) = inner.parents.get_mut(old_id) {
+                old.state = ParentState::Cancelled;
+                old.finished_at = Some(now);
+                old.cancel.cancel();
+                for child in old.children.values_mut() {
+                    if !is_child_terminal(&child.state) {
+                        child.state = ChildTaskState::Cancelled;
+                        child.task_id = None;
+                    }
+                }
+            }
+        }
+
+        if should_activate {
+            if preempt {
+                if let Some(active) = active_id {
+                    pause_parent_locked(&mut inner, &active);
+                }
+            }
+            parent.state = ParentState::Active;
+            parent.started_at = Some(now);
+            inner.parents.insert(run_id.clone(), parent);
+            inner.active_parent = Some(run_id.clone());
+            if let Some(old_id) = replaced_old.as_deref() {
+                inner.manual_queue.retain(|id| id != old_id);
+            }
+        } else {
+            let kind = parent.kind;
+            parent.state = ParentState::Queued;
+            inner.parents.insert(run_id.clone(), parent);
+            if let Some(old_id) = replaced_old.as_deref() {
+                if let Some(index) = inner.manual_queue.iter().position(|id| id == old_id) {
+                    inner.manual_queue[index] = run_id.clone();
+                } else {
+                    inner.manual_queue.push(run_id.clone());
+                }
+            } else if kind == ParentKind::Manual {
+                inner.manual_queue.push(run_id.clone());
+            } else {
+                inner.periodic_queue.push(run_id.clone());
+            }
+        }
+
+        advance_parents_locked(&mut inner, now);
+        drop(inner);
+        self.notify.notify_one();
+        outcome
+    }
+
+    /// 结束一个父运行并写入统计。
+    pub fn finish_parent(
+        &self,
+        run_id: &str,
+        state: ParentState,
+        stats: TaskStats,
+        now: i64,
+    ) -> bool {
+        let mut inner = lock_queue(&self.inner);
+        let Some(parent) = inner.parents.get_mut(run_id) else {
+            return false;
+        };
+        if is_parent_terminal(parent.state) || !is_parent_terminal(state) {
+            return false;
+        }
+        parent.state = state;
+        parent.finished_at = Some(now);
+        parent.stats = stats;
+        if state == ParentState::Cancelled {
+            parent.cancel.cancel();
+        }
+        let was_active = inner.active_parent.as_deref() == Some(run_id);
+        let was_paused = inner.paused_parent.as_deref() == Some(run_id);
+        inner.manual_queue.retain(|id| id != run_id);
+        inner.periodic_queue.retain(|id| id != run_id);
+        if was_active {
+            inner.active_parent = None;
+        }
+        if was_paused {
+            inner.paused_parent = None;
+        }
+        if was_active || (was_paused && inner.active_parent.is_none()) {
+            advance_parents_locked(&mut inner, now);
+        }
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    /// 取消父运行。返回受影响的父运行 id。
+    pub fn cancel_parent(&self, run_id: Option<&str>, now: i64) -> Option<Vec<String>> {
+        let mut inner = lock_queue(&self.inner);
+        let target = match run_id {
+            Some(id) => {
+                let parent = inner.parents.get(id)?;
+                if is_parent_terminal(parent.state) {
+                    return None;
+                }
+                id.to_string()
+            }
+            None => {
+                let active_manual = inner.active_parent.as_ref().filter(|id| {
+                    inner.parents.get(*id).is_some_and(|parent| {
+                        parent.state == ParentState::Active && parent.kind == ParentKind::Manual
+                    })
+                });
+                let paused_manual = inner.paused_parent.as_ref().filter(|id| {
+                    inner.parents.get(*id).is_some_and(|parent| {
+                        parent.state == ParentState::Paused && parent.kind == ParentKind::Manual
+                    })
+                });
+                active_manual.or(paused_manual)?.clone()
+            }
+        };
+        if !cancel_parent_locked(&mut inner, &target, now) {
+            return None;
+        }
+        drop(inner);
+        self.notify.notify_one();
+        Some(vec![target])
+    }
+
+    /// 取得一个父运行快照。
+    pub fn parent_snapshot(&self, run_id: &str, now: i64) -> Option<ParentSnapshot> {
+        let inner = lock_queue(&self.inner);
+        inner
+            .parents
+            .get(run_id)
+            .map(|parent| build_parent_snapshot(&inner, parent, now))
+    }
+
+    /// 取得全部父运行快照。
+    pub fn parent_runs(&self, now: i64) -> Vec<ParentSnapshot> {
+        let inner = lock_queue(&self.inner);
+        let mut ids: Vec<(i64, String)> = inner
+            .parents
+            .values()
+            .map(|parent| (parent.created_at, parent.run_id.clone()))
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|(_, id)| {
+                inner
+                    .parents
+                    .get(&id)
+                    .map(|parent| build_parent_snapshot(&inner, parent, now))
+            })
+            .collect()
+    }
+
+    /// 汇总一个父运行的全部子任务样本。
+    pub fn parent_samples(&self, run_id: &str) -> Option<Vec<SampleSummary>> {
+        let inner = lock_queue(&self.inner);
+        let parent = inner.parents.get(run_id)?;
+        let mut samples = Vec::new();
+        for child in parent.children.values() {
+            samples.extend(child.samples.iter().cloned());
+        }
+        Some(samples)
+    }
+
+    /// 当前活动或暂停的父运行 id。
+    pub fn active_parent_id(&self) -> Option<String> {
+        let inner = lock_queue(&self.inner);
+        if let Some(id) = inner.active_parent.as_ref() {
+            if inner
+                .parents
+                .get(id)
+                .is_some_and(|parent| parent.state == ParentState::Active)
+            {
+                return Some(id.clone());
+            }
+        }
+        if let Some(id) = inner.paused_parent.as_ref() {
+            if inner
+                .parents
+                .get(id)
+                .is_some_and(|parent| parent.state == ParentState::Paused)
+            {
+                return Some(id.clone());
+            }
+        }
+        None
     }
 }
 
@@ -1233,5 +2043,863 @@ mod tests {
         assert!(running.task.cancel.is_cancelled());
         assert_eq!(queue.snapshot(1000).queued, 0);
         assert_eq!(queue.snapshot(1000).running, 1, "运行任务等待 finish");
+    }
+
+    fn stats_with_tested(tested: usize) -> TaskStats {
+        TaskStats {
+            tested,
+            ..TaskStats::default()
+        }
+    }
+
+    fn report_for(
+        dispatched: &DispatchedTask,
+        disposition: TaskDisposition,
+        stats: TaskStats,
+        samples: Vec<SampleSummary>,
+    ) -> TaskReport {
+        let task = &dispatched.task;
+        TaskReport {
+            task_id: task.task_id.clone(),
+            generation: task.generation,
+            disposition,
+            stats,
+            samples,
+            note: None,
+        }
+    }
+
+    fn sample(slot: SlotKey) -> SampleSummary {
+        SampleSummary {
+            slot,
+            source_id: "s1".to_string(),
+            incarnation: "inc".to_string(),
+            generation: 1,
+            pending_id: None,
+            candidate_fingerprint: None,
+            gid: "g1".to_string(),
+            cid: "c1".to_string(),
+            source_key: "key".to_string(),
+            identity_key: "identity".to_string(),
+            guard_scope: GuardScope::Source,
+            outcome: SampleOutcome::Pass,
+            class: SampleClass::RealProbe,
+            measured_at: 1000,
+            attempts: 0,
+            probe_group: "probe".to_string(),
+            measurement: None,
+            invalid: false,
+            note: None,
+        }
+    }
+
+    fn detect_parent(
+        run_id: &str,
+        kind: ParentKind,
+        scope: RunScope,
+        trigger: RunTrigger,
+        slots: &[SlotKey],
+        now: i64,
+    ) -> ParentRun {
+        let mut children = BTreeMap::new();
+        for slot in slots {
+            children.insert(
+                slot.clone(),
+                ChildState {
+                    task_id: None,
+                    state: ChildTaskState::Pending,
+                    samples: Vec::new(),
+                },
+            );
+        }
+        let manual = kind == ParentKind::Manual;
+        ParentRun {
+            run_id: run_id.to_string(),
+            trigger,
+            scope,
+            kind,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            children,
+            stats: TaskStats::default(),
+            bypass_cache: manual,
+            include_not_due: manual,
+            measure_only: false,
+        }
+    }
+
+    #[test]
+    fn all_parent_children_dispatch_per_slot_and_ready_after_all_terminal() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let parent = detect_parent(
+            "run-all",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            &[s1.clone(), s2.clone()],
+            1000,
+        );
+        assert_eq!(
+            queue.register_parent(parent, vec![s1.clone(), s2.clone()], 1000),
+            ParentEnqueueOutcome::Queued {
+                run_id: "run-all".to_string()
+            }
+        );
+        let snap = queue.parent_snapshot("run-all", 1000).expect("父运行存在");
+        assert_eq!(snap.state, ParentState::Active);
+        assert_eq!(snap.children.len(), 2);
+        assert!(snap
+            .children
+            .iter()
+            .all(|child| child.state == ChildTaskState::Pending));
+        assert_eq!(queue.active_parent_id().as_deref(), Some("run-all"));
+
+        let first = queue.try_dispatch(1000).expect("第一个子任务");
+        let second = queue.try_dispatch(1000).expect("第二个子任务");
+        assert!(queue.try_dispatch(1000).is_none(), "两个槽各派发一个");
+        assert_eq!(first.task.kind, TaskKind::Detect);
+        assert_eq!(second.task.kind, TaskKind::Detect);
+        assert_eq!(first.task.parent_run_id.as_deref(), Some("run-all"));
+        let first_slot = first.task.slot.clone();
+        let second_slot = second.task.slot.clone();
+        assert_ne!(first_slot, second_slot);
+
+        let report1 = report_for(
+            &first,
+            TaskDisposition::Done,
+            stats_with_tested(1),
+            vec![sample(first_slot.clone())],
+        );
+        let outcome1 = queue.finish(&first.task.task_id, first.task.generation, report1, 1001);
+        assert!(outcome1.applied);
+        assert!(outcome1.parent_ready.is_none());
+        let snap = queue.parent_snapshot("run-all", 1001).expect("父运行存在");
+        assert_eq!(snap.state, ParentState::Active);
+        assert_eq!(snap.stats.tested, 1);
+        assert_eq!(
+            snap.children
+                .iter()
+                .find(|child| child.slot == first_slot)
+                .expect("第一个子任务")
+                .state,
+            ChildTaskState::Done
+        );
+        assert_eq!(
+            snap.children
+                .iter()
+                .find(|child| child.slot == second_slot)
+                .expect("第二个子任务")
+                .state,
+            ChildTaskState::Running
+        );
+
+        let report2 = report_for(
+            &second,
+            TaskDisposition::Done,
+            stats_with_tested(1),
+            vec![sample(second_slot.clone())],
+        );
+        let outcome2 = queue.finish(&second.task.task_id, second.task.generation, report2, 1002);
+        assert!(outcome2.applied);
+        assert_eq!(outcome2.parent_ready.as_deref(), Some("run-all"));
+        let snap = queue.parent_snapshot("run-all", 1002).expect("父运行存在");
+        assert_eq!(snap.state, ParentState::Active, "父状态仍 Active 等待提交");
+        assert_eq!(snap.stats.tested, 2);
+        assert!(snap
+            .children
+            .iter()
+            .all(|child| child.state == ChildTaskState::Done));
+        assert_eq!(queue.parent_samples("run-all").expect("样本存在").len(), 2);
+
+        let duplicate = queue.finish(
+            &second.task.task_id,
+            second.task.generation,
+            report_for(
+                &second,
+                TaskDisposition::Done,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1003,
+        );
+        assert!(!duplicate.applied);
+        assert!(duplicate.parent_ready.is_none());
+    }
+
+    #[test]
+    fn manual_parent_pauses_periodic_at_child_boundary_and_resumes() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let periodic = detect_parent(
+            "periodic",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            &[s1.clone(), s2.clone()],
+            1000,
+        );
+        assert_eq!(
+            queue.register_parent(periodic, vec![s1.clone(), s2.clone()], 1000),
+            ParentEnqueueOutcome::Queued {
+                run_id: "periodic".to_string()
+            }
+        );
+        let p1 = queue.try_dispatch(1000).expect("周期子任务 1");
+        let p2 = queue.try_dispatch(1000).expect("周期子任务 2");
+        assert_eq!(p1.task.parent_run_id.as_deref(), Some("periodic"));
+        assert_eq!(p2.task.parent_run_id.as_deref(), Some("periodic"));
+        let p1_slot = p1.task.slot.clone();
+        let p2_slot = p2.task.slot.clone();
+
+        let manual = detect_parent(
+            "manual",
+            ParentKind::Manual,
+            RunScope::Source("s1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        assert_eq!(
+            queue.register_parent(manual, vec![s1.clone()], 1010),
+            ParentEnqueueOutcome::Queued {
+                run_id: "manual".to_string()
+            }
+        );
+        let periodic_snap = queue
+            .parent_snapshot("periodic", 1010)
+            .expect("周期父运行存在");
+        assert_eq!(periodic_snap.state, ParentState::Paused);
+        assert_eq!(
+            queue
+                .parent_snapshot("manual", 1010)
+                .expect("手动父运行存在")
+                .state,
+            ParentState::Active
+        );
+        assert_eq!(queue.active_parent_id().as_deref(), Some("manual"));
+        assert!(
+            p1.task.yield_requested.is_cancelled(),
+            "周期子任务 1 被要求让出"
+        );
+        assert!(
+            p2.task.yield_requested.is_cancelled(),
+            "周期子任务 2 被要求让出"
+        );
+        assert!(queue.try_dispatch(1010).is_none(), "暂无空闲槽");
+
+        let yielded1 = queue.finish(
+            &p1.task.task_id,
+            p1.task.generation,
+            report_for(
+                &p1,
+                TaskDisposition::Yielded,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1011,
+        );
+        assert!(yielded1.applied);
+        assert!(yielded1.parent_ready.is_none());
+        let periodic_snap = queue
+            .parent_snapshot("periodic", 1011)
+            .expect("周期父运行存在");
+        for child in &periodic_snap.children {
+            if child.slot == p1_slot {
+                assert_eq!(
+                    child.state,
+                    ChildTaskState::Pending,
+                    "让出子任务回到 Pending"
+                );
+            } else if child.slot == p2_slot {
+                assert_eq!(child.state, ChildTaskState::Running);
+            }
+        }
+        let manual_task = queue.try_dispatch(1011).expect("手动子任务获得空槽");
+        assert_eq!(manual_task.task.parent_run_id.as_deref(), Some("manual"));
+        assert_eq!(manual_task.task.slot, p1_slot);
+
+        let yielded2 = queue.finish(
+            &p2.task.task_id,
+            p2.task.generation,
+            report_for(
+                &p2,
+                TaskDisposition::Yielded,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1012,
+        );
+        assert!(yielded2.applied);
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1012)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Paused,
+            "手动未结束前周期仍暂停"
+        );
+
+        let done = queue.finish(
+            &manual_task.task.task_id,
+            manual_task.task.generation,
+            report_for(
+                &manual_task,
+                TaskDisposition::Done,
+                stats_with_tested(1),
+                Vec::new(),
+            ),
+            1013,
+        );
+        assert!(done.applied);
+        assert_eq!(done.parent_ready.as_deref(), Some("manual"));
+        assert!(queue.finish_parent("manual", ParentState::Done, stats_with_tested(1), 1020));
+
+        let periodic_snap = queue
+            .parent_snapshot("periodic", 1020)
+            .expect("周期父运行存在");
+        assert_eq!(periodic_snap.state, ParentState::Active);
+        assert_eq!(
+            queue
+                .parent_snapshot("manual", 1020)
+                .expect("手动父运行存在")
+                .state,
+            ParentState::Done
+        );
+        assert_eq!(queue.active_parent_id().as_deref(), Some("periodic"));
+
+        let resumed1 = queue.try_dispatch(1020).expect("恢复子任务 1");
+        let resumed2 = queue.try_dispatch(1020).expect("恢复子任务 2");
+        assert_eq!(resumed1.task.parent_run_id.as_deref(), Some("periodic"));
+        assert_eq!(resumed2.task.parent_run_id.as_deref(), Some("periodic"));
+        assert_ne!(resumed1.task.task_id, p1.task.task_id);
+        assert_ne!(resumed2.task.task_id, p2.task.task_id);
+    }
+
+    #[test]
+    fn queued_manual_same_scope_replaces_old_request() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let s3 = source("s3");
+        let active = detect_parent(
+            "m-active",
+            ParentKind::Manual,
+            RunScope::Source("s1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1000,
+        );
+        queue.register_parent(active, vec![s1.clone()], 1000);
+
+        let old = detect_parent(
+            "m-old",
+            ParentKind::Manual,
+            RunScope::Group("g1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1001,
+        );
+        assert_eq!(
+            queue.register_parent(old, vec![s2.clone()], 1001),
+            ParentEnqueueOutcome::Queued {
+                run_id: "m-old".to_string()
+            }
+        );
+        let new = detect_parent(
+            "m-new",
+            ParentKind::Manual,
+            RunScope::Group("g1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1002,
+        );
+        assert_eq!(
+            queue.register_parent(new, vec![s2.clone()], 1002),
+            ParentEnqueueOutcome::ReplacedQueued {
+                old_run_id: "m-old".to_string(),
+                run_id: "m-new".to_string()
+            }
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("m-old", 1002)
+                .expect("旧运行仍可查")
+                .state,
+            ParentState::Cancelled
+        );
+        let snap_new = queue.parent_snapshot("m-new", 1002).expect("新运行存在");
+        assert_eq!(snap_new.state, ParentState::Queued);
+        assert_eq!(snap_new.queue_position, 1);
+
+        let other = detect_parent(
+            "m-other",
+            ParentKind::Manual,
+            RunScope::Source("s3".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s3),
+            1003,
+        );
+        assert_eq!(
+            queue.register_parent(other, vec![s3.clone()], 1003),
+            ParentEnqueueOutcome::Queued {
+                run_id: "m-other".to_string()
+            }
+        );
+        let snap_new = queue.parent_snapshot("m-new", 1005).expect("新运行存在");
+        assert_eq!(snap_new.state, ParentState::Queued);
+        assert_eq!(snap_new.queued_secs, 3);
+        assert_eq!(snap_new.queue_position, 1);
+        let snap_other = queue
+            .parent_snapshot("m-other", 1005)
+            .expect("不同范围运行存在");
+        assert_eq!(snap_other.state, ParentState::Queued);
+        assert_eq!(snap_other.queue_position, 2);
+        assert_eq!(
+            queue
+                .parent_snapshot("m-active", 1005)
+                .expect("活动运行存在")
+                .queue_position,
+            0
+        );
+    }
+
+    #[test]
+    fn cancel_parent_cancels_only_children_not_admission_tasks() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let sync = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1000);
+        queue.enqueue(sync.clone(), 1000);
+        let running_sync = queue.try_dispatch(1000).expect("派发同步");
+        assert_eq!(running_sync.task.task_id, sync.task_id);
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1000);
+        queue.enqueue(retry.clone(), 1000);
+
+        let manual = detect_parent(
+            "m",
+            ParentKind::Manual,
+            RunScope::Source("s1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        queue.register_parent(manual, vec![s1.clone()], 1010);
+        assert!(
+            running_sync.task.yield_requested.is_cancelled(),
+            "手动父运行要求同步任务让出"
+        );
+        assert_eq!(queue.snapshot(1010).queued, 2, "子任务与重试排队");
+
+        let cancelled = queue
+            .cancel_parent(Some("m"), 1020)
+            .expect("取消手动父运行");
+        assert_eq!(cancelled, vec!["m".to_string()]);
+        let snap = queue.parent_snapshot("m", 1020).expect("父运行存在");
+        assert_eq!(snap.state, ParentState::Cancelled);
+        assert_eq!(snap.children[0].state, ChildTaskState::Cancelled);
+        assert!(
+            !running_sync.task.cancel.is_cancelled(),
+            "不取消运行中的 admission_sync"
+        );
+        let queue_snap = queue.snapshot(1020);
+        assert_eq!(queue_snap.running, 1);
+        assert_eq!(queue_snap.queued, 1, "只移除父运行子任务");
+        assert_eq!(
+            queue_snap.slots[0].queued_kinds,
+            vec![TaskKind::AdmissionRetry]
+        );
+        assert!(queue.slot_busy(&s1));
+        assert!(queue.try_dispatch(1020).is_none(), "槽仍由同步任务占用");
+    }
+
+    #[test]
+    fn cancel_queued_manual_removes_it_without_touching_periodic() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let periodic = detect_parent(
+            "periodic",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            std::slice::from_ref(&s1),
+            1000,
+        );
+        queue.register_parent(periodic, vec![s1.clone()], 1000);
+        let m1 = detect_parent(
+            "m1",
+            ParentKind::Manual,
+            RunScope::Source("s2".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1001,
+        );
+        queue.register_parent(m1, vec![s2.clone()], 1001);
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1001)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Paused
+        );
+        let m2 = detect_parent(
+            "m2",
+            ParentKind::Manual,
+            RunScope::Group("g1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1002,
+        );
+        assert_eq!(
+            queue.register_parent(m2, vec![s2.clone()], 1002),
+            ParentEnqueueOutcome::Queued {
+                run_id: "m2".to_string()
+            }
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("m2", 1002)
+                .expect("排队手动存在")
+                .queue_position,
+            1
+        );
+        let m1_task = queue.try_dispatch(1002).expect("m1 子任务派发");
+        assert_eq!(m1_task.task.parent_run_id.as_deref(), Some("m1"));
+        queue.finish(
+            &m1_task.task.task_id,
+            m1_task.task.generation,
+            report_for(
+                &m1_task,
+                TaskDisposition::Done,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1003,
+        );
+        assert!(queue.finish_parent("m1", ParentState::Done, TaskStats::default(), 1010));
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1010)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Active,
+            "手动结束后恢复周期父运行"
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("m2", 1010)
+                .expect("排队手动存在")
+                .state,
+            ParentState::Queued
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("m2", 1010)
+                .expect("排队手动存在")
+                .queue_position,
+            1
+        );
+
+        let cancelled = queue.cancel_parent(Some("m2"), 1020).expect("取消排队手动");
+        assert_eq!(cancelled, vec!["m2".to_string()]);
+        assert_eq!(
+            queue
+                .parent_snapshot("m2", 1020)
+                .expect("排队手动存在")
+                .state,
+            ParentState::Cancelled
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1020)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Active
+        );
+        assert_eq!(queue.active_parent_id().as_deref(), Some("periodic"));
+        let periodic_task = queue.try_dispatch(1020).expect("周期子任务仍在");
+        assert_eq!(
+            periodic_task.task.parent_run_id.as_deref(),
+            Some("periodic")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_parent_yields_running_admission_sync() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let sync = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1000);
+        queue.enqueue(sync.clone(), 1000);
+        let running = queue.try_dispatch(1000).expect("同步任务运行");
+        assert_eq!(running.task.task_id, sync.task_id);
+
+        let manual = detect_parent(
+            "manual",
+            ParentKind::Manual,
+            RunScope::Source("s1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        assert_eq!(
+            queue.register_parent(manual, vec![s1.clone()], 1010),
+            ParentEnqueueOutcome::Queued {
+                run_id: "manual".to_string()
+            }
+        );
+        assert!(
+            running.task.yield_requested.is_cancelled(),
+            "同步任务收到让出请求"
+        );
+        assert!(!running.task.cancel.is_cancelled());
+        assert!(queue.try_dispatch(1010).is_none(), "旧批次仍占用槽");
+
+        let yielded = queue.finish(
+            &running.task.task_id,
+            running.task.generation,
+            report_for(
+                &running,
+                TaskDisposition::Yielded,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1011,
+        );
+        assert!(yielded.applied);
+        assert!(yielded.parent_ready.is_none());
+
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1011);
+        queue.enqueue(retry.clone(), 1011);
+        let manual_task = queue.try_dispatch(1011).expect("手动子任务先于重试");
+        assert_eq!(manual_task.task.parent_run_id.as_deref(), Some("manual"));
+        assert_eq!(manual_task.task.kind, TaskKind::Detect);
+        assert_eq!(manual_task.task.slot, s1);
+        queue.finish(
+            &manual_task.task.task_id,
+            manual_task.task.generation,
+            report_for(
+                &manual_task,
+                TaskDisposition::Done,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1012,
+        );
+        let retry_task = queue.try_dispatch(1012).expect("重试任务随后派发");
+        assert_eq!(retry_task.task.task_id, retry.task_id);
+    }
+
+    #[test]
+    fn pause_stops_new_children_but_keeps_parent_active_until_yielded() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let s3 = source("s3");
+        let periodic = detect_parent(
+            "periodic",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            &[s1.clone(), s2.clone()],
+            1000,
+        );
+        queue.register_parent(periodic, vec![s1.clone(), s2.clone()], 1000);
+        let running = queue.try_dispatch(1000).expect("一个周期子任务运行");
+        let running_slot = running.task.slot.clone();
+
+        let manual = detect_parent(
+            "manual",
+            ParentKind::Manual,
+            RunScope::Source("s3".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s3),
+            1010,
+        );
+        queue.register_parent(manual, vec![s3.clone()], 1010);
+
+        let periodic_snap = queue
+            .parent_snapshot("periodic", 1010)
+            .expect("周期父运行存在");
+        assert_eq!(periodic_snap.state, ParentState::Paused);
+        assert!(running.task.yield_requested.is_cancelled());
+        for child in &periodic_snap.children {
+            if child.slot == running_slot {
+                assert_eq!(child.state, ChildTaskState::Running);
+            } else {
+                assert_eq!(
+                    child.state,
+                    ChildTaskState::Pending,
+                    "暂停后未派发子任务回到 Pending"
+                );
+            }
+        }
+        let manual_task = queue.try_dispatch(1010).expect("手动子任务派发");
+        assert_eq!(manual_task.task.parent_run_id.as_deref(), Some("manual"));
+        assert!(
+            queue.try_dispatch(1010).is_none(),
+            "暂停期间不派发新的周期子任务"
+        );
+
+        let yielded = queue.finish(
+            &running.task.task_id,
+            running.task.generation,
+            report_for(
+                &running,
+                TaskDisposition::Yielded,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1011,
+        );
+        assert!(yielded.applied);
+        let periodic_snap = queue
+            .parent_snapshot("periodic", 1011)
+            .expect("周期父运行存在");
+        assert_eq!(
+            periodic_snap.state,
+            ParentState::Paused,
+            "仍等待手动父运行结束"
+        );
+        assert!(periodic_snap
+            .children
+            .iter()
+            .all(|child| child.state == ChildTaskState::Pending));
+        assert!(queue.try_dispatch(1011).is_none(), "让出后周期仍暂停");
+
+        let manual_done = queue.finish(
+            &manual_task.task.task_id,
+            manual_task.task.generation,
+            report_for(
+                &manual_task,
+                TaskDisposition::Done,
+                TaskStats::default(),
+                Vec::new(),
+            ),
+            1012,
+        );
+        assert_eq!(manual_done.parent_ready.as_deref(), Some("manual"));
+        assert!(queue.finish_parent("manual", ParentState::Done, TaskStats::default(), 1020));
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1020)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Active
+        );
+        let resumed1 = queue.try_dispatch(1020).expect("恢复周期子任务 1");
+        let resumed2 = queue.try_dispatch(1020).expect("恢复周期子任务 2");
+        assert_eq!(resumed1.task.parent_run_id.as_deref(), Some("periodic"));
+        assert_eq!(resumed2.task.parent_run_id.as_deref(), Some("periodic"));
+    }
+
+    #[test]
+    fn cancel_parent_none_cancels_only_active_manual() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let periodic = detect_parent(
+            "periodic",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            std::slice::from_ref(&s1),
+            1000,
+        );
+        queue.register_parent(periodic, vec![s1.clone()], 1000);
+        assert_eq!(
+            queue.cancel_parent(None, 1001),
+            None,
+            "活动周期父运行不被取消"
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1001)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Active
+        );
+
+        let manual = detect_parent(
+            "manual",
+            ParentKind::Manual,
+            RunScope::Source("s2".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1002,
+        );
+        queue.register_parent(manual, vec![s2.clone()], 1002);
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1002)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Paused
+        );
+        let cancelled = queue.cancel_parent(None, 1003).expect("取消活动手动父运行");
+        assert_eq!(cancelled, vec!["manual".to_string()]);
+        assert_eq!(
+            queue
+                .parent_snapshot("manual", 1003)
+                .expect("手动父运行存在")
+                .state,
+            ParentState::Cancelled
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1003)
+                .expect("周期父运行存在")
+                .state,
+            ParentState::Active,
+            "取消手动后恢复周期"
+        );
+    }
+
+    #[test]
+    fn parent_snapshot_queued_secs_freezes_after_start() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let s2 = source("s2");
+        let active = detect_parent(
+            "m-active",
+            ParentKind::Manual,
+            RunScope::Source("s1".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1000,
+        );
+        queue.register_parent(active, vec![s1.clone()], 1000);
+        let active_snap = queue
+            .parent_snapshot("m-active", 1005)
+            .expect("活动父运行存在");
+        assert_eq!(active_snap.queued_secs, 0, "立即激活等待时长为 0");
+
+        let queued = detect_parent(
+            "m-queued",
+            ParentKind::Manual,
+            RunScope::Source("s2".to_string()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s2),
+            1001,
+        );
+        queue.register_parent(queued, vec![s2.clone()], 1001);
+        let queued_snap = queue
+            .parent_snapshot("m-queued", 1010)
+            .expect("排队父运行存在");
+        assert_eq!(queued_snap.queued_secs, 9);
+
+        assert!(queue.finish_parent("m-active", ParentState::Done, TaskStats::default(), 1020));
+        let started_snap = queue
+            .parent_snapshot("m-queued", 1100)
+            .expect("启动父运行存在");
+        assert_eq!(started_snap.state, ParentState::Active);
+        assert_eq!(
+            started_snap.queued_secs, 19,
+            "启动后固定为 started_at - created_at"
+        );
     }
 }
