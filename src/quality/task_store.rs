@@ -1,5 +1,7 @@
 //! 质量任务队列的事务事实源：pending、账本与源状态。
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -654,23 +656,72 @@ impl TaskStore {
         next_due: i64,
         now: i64,
     ) -> Result<()> {
+        update_pending_fields_tx(tx, ids, "next_due = ?, updated_at = ?", next_due, now)
+    }
+
+    /// 将参与本次探测的 pending 行置为 `awaiting_probe` 并写入租约到期时间。
+    pub fn prepare_probe_tx(
+        tx: &Transaction<'_>,
+        ids: &[i64],
+        next_due: i64,
+        now: i64,
+    ) -> Result<()> {
+        update_pending_state_tx(tx, ids, "awaiting_probe", next_due, now)
+    }
+
+    /// 将未探测的 pending 行置为 `awaiting_retry`。保留 attempts 与 guard_scope。
+    pub fn retry_pending_tx(
+        tx: &Transaction<'_>,
+        ids: &[i64],
+        next_due: i64,
+        now: i64,
+    ) -> Result<()> {
+        update_pending_state_tx(tx, ids, "awaiting_retry", next_due, now)
+    }
+
+    /// 查询 pending 行的尝试次数。返回 `id -> attempts`。
+    pub fn pending_attempts(&self, ids: &[i64]) -> Result<HashMap<i64, u32>> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         let placeholders = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            concat!(
-                "UPDATE quality_pending SET next_due = ?1, updated_at = ?2 ",
-                "WHERE state = 'awaiting_probe' AND id IN ({})"
-            ),
-            placeholders
-        );
-        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 2);
-        values.push(rusqlite::types::Value::Integer(next_due));
-        values.push(rusqlite::types::Value::Integer(now));
-        values.extend(ids.iter().map(|id| rusqlite::types::Value::Integer(*id)));
-        tx.execute(&sql, rusqlite::params_from_iter(values))?;
-        Ok(())
+        let sql = format!("SELECT id, attempts FROM quality_pending WHERE id IN ({placeholders})");
+        let values = ids
+            .iter()
+            .map(|id| rusqlite::types::Value::Integer(*id))
+            .collect::<Vec<_>>();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                u32::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        let mut attempts = HashMap::new();
+        for row in rows {
+            let (id, value) = row?;
+            attempts.insert(id, value);
+        }
+        Ok(attempts)
+    }
+
+    /// 查询账本行。
+    pub fn ledger_get(
+        &self,
+        source_id: &str,
+        incarnation: &str,
+        candidate_fingerprint: &str,
+    ) -> Result<Option<LedgerRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let row = conn
+            .query_row(
+                LEDGER_GET_QUERY,
+                params![source_id, incarnation, candidate_fingerprint],
+                decode_ledger,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn set_pending_state_tx(
@@ -762,6 +813,57 @@ impl TaskStore {
         )?;
         Ok(())
     }
+}
+
+fn pending_in_clause(ids: &[i64]) -> String {
+    vec!["?"; ids.len()].join(",")
+}
+
+/// 更新持有探测租约的 pending 行字段。只影响 `awaiting_probe` 行。
+fn update_pending_fields_tx(
+    tx: &Transaction<'_>,
+    ids: &[i64],
+    assignments: &str,
+    first: i64,
+    second: i64,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "UPDATE quality_pending SET {assignments} WHERE state = 'awaiting_probe' AND id IN ({})",
+        pending_in_clause(ids)
+    );
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 2);
+    values.push(rusqlite::types::Value::Integer(first));
+    values.push(rusqlite::types::Value::Integer(second));
+    values.extend(ids.iter().map(|id| rusqlite::types::Value::Integer(*id)));
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(())
+}
+
+/// 更新 pending 行状态、到期时间与更新时间。保留 attempts 与 guard_scope。
+fn update_pending_state_tx(
+    tx: &Transaction<'_>,
+    ids: &[i64],
+    state: &str,
+    next_due: i64,
+    now: i64,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "UPDATE quality_pending SET state = ?, next_due = ?, updated_at = ? WHERE id IN ({})",
+        pending_in_clause(ids)
+    );
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 3);
+    values.push(rusqlite::types::Value::Text(state.to_string()));
+    values.push(rusqlite::types::Value::Integer(next_due));
+    values.push(rusqlite::types::Value::Integer(now));
+    values.extend(ids.iter().map(|id| rusqlite::types::Value::Integer(*id)));
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(())
 }
 
 fn all_pending_conn(conn: &Connection, filter_source: Option<&str>) -> Result<Vec<PendingRow>> {

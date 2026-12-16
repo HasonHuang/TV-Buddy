@@ -1,7 +1,7 @@
 //! 质量任务 worker 池、全局探测运行时与任务执行入口。
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, Weak,
@@ -10,23 +10,38 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use rusqlite::Transaction;
 use tokio::{
     sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     task::{Id, JoinError, JoinSet},
 };
 
 use crate::{
-    config::model::Config,
+    config::model::{Config, PlaylistSource, ProxyCfg},
+    http::routes::stream as stream_headers,
+    m3u,
     quality::{
-        admission::Candidate,
+        admission::{
+            candidate_rules, rule_hash, url_hash_hex, Candidate, CandidateScope, ProbeSignature,
+        },
         gate::{self, CandidateOutcome, RunMemo},
+        identity::{
+            self, candidate_fingerprint, encode_length_prefixed, sha256_hex, FingerprintInput,
+            PendingKind, PENDING_PAYLOAD_VERSION,
+        },
         probe::{self, ProbeGates},
         queue::{
-            CancelFlag, DispatchedTask, FinishOutcome, QualityQueue, Task, TaskDisposition,
-            TaskReport, TaskStats,
+            CancelFlag, DispatchedTask, FinishOutcome, QualityQueue, SampleClass, SampleOutcome,
+            SampleSummary, SlotKey, Task, TaskDisposition, TaskReport, TaskStats,
+        },
+        rules::{evaluate, Measurement, Reason, Verdict},
+        task_store::{
+            GuardScope, LedgerRow, LedgerStatus, PendingPayload, PendingRow, StoredMeasurement,
+            TaskStore, LEASE_SECS,
         },
     },
     state::AppState,
+    subscription,
 };
 
 /// 硬超时下限。软预算更大时以软预算为准。
@@ -679,6 +694,848 @@ pub async fn execute_task(_state: &Arc<AppState>, dispatched: DispatchedTask) ->
     }
 }
 
+/// 工作项类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkItemClass {
+    Materialized,
+    PendingNew,
+    PendingUrlChange,
+    ManualChannel,
+}
+
+/// 单个探测工作项。
+#[derive(Debug, Clone)]
+pub struct WorkItem {
+    pub candidate: Candidate,
+    pub pending_id: Option<i64>,
+    pub payload: Option<PendingPayload>,
+    pub identity_key: String,
+    pub candidate_fingerprint: Option<String>,
+    pub class: WorkItemClass,
+}
+
+/// 准入工作项构造结果。
+#[derive(Debug, Clone)]
+pub enum AdmissionWork {
+    Items(Vec<WorkItem>),
+    NeedsResync,
+}
+
+/// 探测停止原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Done,
+    Cancelled,
+    Yielded,
+    SoftBudget,
+    Truncated,
+    TimedOut,
+}
+
+/// 探测阶段结果。提交由后续阶段处理。
+#[derive(Debug, Clone)]
+pub struct ProbeOutcome {
+    pub samples: Vec<SampleSummary>,
+    pub remaining_pending_ids: Vec<i64>,
+    pub stop: StopReason,
+}
+
+/// 指纹用规范 URL：去首尾空白，保留 `$` 后缀原样。
+pub(crate) fn canonical_url(url: &str) -> &str {
+    url.trim()
+}
+
+/// 探测请求头摘要。名称与值按顺序编码。
+pub(crate) fn headers_digest(headers: &[(String, String)]) -> String {
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(1 + headers.len() * 2);
+    fields.push(b"headers");
+    for (name, value) in headers {
+        fields.push(name.as_bytes());
+        fields.push(value.as_bytes());
+    }
+    sha256_hex(&encode_length_prefixed(&fields))
+}
+
+/// 有效代理摘要。未配置代理返回空串。
+pub(crate) fn proxy_digest(proxy: Option<&ProxyCfg>) -> String {
+    let Some(proxy) = proxy else {
+        return String::new();
+    };
+    let mut fields: Vec<&[u8]> = vec![b"proxy", proxy.kind.as_bytes(), proxy.addr.as_bytes()];
+    match &proxy.user {
+        Some(user) => {
+            fields.push(b"user");
+            fields.push(user.as_bytes());
+        }
+        None => fields.push(b"no-user"),
+    }
+    match &proxy.pass {
+        Some(pass) => {
+            fields.push(b"pass");
+            fields.push(pass.as_bytes());
+        }
+        None => fields.push(b"no-pass"),
+    }
+    sha256_hex(&encode_length_prefixed(&fields))
+}
+
+/// 探测设施签名的稳定指纹。
+pub(crate) fn probe_fingerprint(probe: &ProbeSignature) -> String {
+    let values = [
+        probe.probe_mode.clone(),
+        probe.ffprobe.to_string(),
+        probe.ffprobe_ready.to_string(),
+        probe.ffprobe_sample_kb.to_string(),
+        probe.ffprobe_min_speed_mib_bits.to_string(),
+        probe.sample_segments.to_string(),
+        probe.sample_bytes_kb.to_string(),
+        probe.sample_secs_bits.to_string(),
+        probe.timeout_secs.to_string(),
+        probe.speed_timeout_secs.to_string(),
+        probe.max_playlist_kb.to_string(),
+        probe.ffprobe_timeout_secs.to_string(),
+        probe.max_ffprobe_per_run.to_string(),
+    ];
+    let encoded_fields: Vec<&[u8]> = values.iter().map(String::as_bytes).collect();
+    let mut payload = b"tvb-probe-fingerprint-v1".to_vec();
+    payload.extend_from_slice(&encode_length_prefixed(&encoded_fields));
+    sha256_hex(&payload)
+}
+
+/// 按当前配置与探测就绪状态计算候选指纹。
+pub(crate) fn candidate_fingerprint_for(
+    source_id: &str,
+    incarnation: &str,
+    identity_key: &str,
+    candidate: &Candidate,
+    config: &Config,
+    ffprobe_ready: bool,
+) -> String {
+    let probe = ProbeSignature::from_config(config, ffprobe_ready);
+    let rule = rule_hash(&candidate.rules, &probe);
+    let probe_value = probe_fingerprint(&probe);
+    let headers = headers_digest(&candidate.headers);
+    let proxy = proxy_digest(candidate.proxy.as_ref());
+    candidate_fingerprint(&FingerprintInput {
+        source_id,
+        incarnation,
+        identity_key,
+        canonical_url: canonical_url(&candidate.url),
+        headers_digest: &headers,
+        proxy_digest: &proxy,
+        rule_hash: &rule,
+        probe_fingerprint: &probe_value,
+    })
+}
+
+fn header_pairs(headers: &[serde_json::Value]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|entry| {
+            let table = entry.as_object()?;
+            let name = table.get("name")?.as_str()?.trim();
+            let value = table.get("value")?.as_str()?.trim();
+            (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn locate_existing<'a>(
+    config: &'a Config,
+    source: &PlaylistSource,
+    row: &PendingRow,
+) -> Option<(
+    &'a crate::config::model::Group,
+    &'a crate::config::model::Channel,
+)> {
+    let group = config
+        .groups
+        .iter()
+        .find(|group| group.id == row.existing_gid)?;
+    let channel = group
+        .channels
+        .iter()
+        .find(|channel| channel.id == row.existing_cid)?;
+    if !channel.source_id.is_empty() && channel.source_id != source.id {
+        return None;
+    }
+    if !row.existing_key.is_empty()
+        && !channel.source_key.is_empty()
+        && channel.source_key != row.existing_key
+    {
+        return None;
+    }
+    Some((group, channel))
+}
+
+fn group_matches_without_quality(
+    planned: &subscription::PlannedGroup,
+    stored: &subscription::PlannedGroup,
+) -> bool {
+    planned.original == stored.original
+        && planned.target == stored.target
+        && planned.name == stored.name
+        && planned.merge_id == stored.merge_id
+        && planned.count == stored.count
+}
+
+fn work_item_from_payload(
+    config: &Config,
+    source: &PlaylistSource,
+    row: &PendingRow,
+    payload: PendingPayload,
+    ffprobe_ready: bool,
+) -> anyhow::Result<Option<WorkItem>> {
+    let planned = &payload.channel;
+    let planned_group = &payload.group;
+    let existing = if row.kind == PendingKind::UrlChange {
+        match locate_existing(config, source, row) {
+            Some(found) => Some(found),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    let target = subscription::find_target_group(&config.groups, source, planned_group)
+        .map(|index| &config.groups[index]);
+    let mut rules = candidate_rules(config, source, existing, target);
+    if row.kind == PendingKind::UrlChange {
+        if let Some((group, channel)) = existing {
+            let mut next = channel.clone();
+            next.url = planned.url.clone();
+            rules = candidate_rules(config, source, Some((group, &next)), target);
+        }
+    }
+    if existing.is_none() {
+        rules.enabled = config.quality.enabled
+            && crate::quality::exempt::candidate(
+                source,
+                target,
+                &planned.source_group,
+                &planned.rule_key,
+                &planned.url,
+            )
+            .is_none();
+    }
+    let proxy = existing
+        .and_then(|(group, channel)| config.proxy_for(&group.id, &channel.id))
+        .or_else(|| target.and_then(|group| group.proxy.as_ref()))
+        .or(source.proxy.as_ref())
+        .cloned();
+    let header_group = existing.map(|(group, _)| group).or(target);
+    let channel_agent =
+        existing.and_then(|(_, channel)| stream_headers::user_agent(&channel.extra));
+    let headers = match header_group {
+        Some(group) => stream_headers::merge_upstream_headers(
+            &group.headers,
+            stream_headers::user_agent(&group.extra),
+            &planned.headers,
+            channel_agent,
+        ),
+        None => header_pairs(&planned.headers),
+    };
+    let candidate = Candidate {
+        key: row.planned_key.clone(),
+        scope: CandidateScope::Sync,
+        source_id: source.id.clone(),
+        source_key: row.planned_key.clone(),
+        gid: row.existing_gid.clone(),
+        cid: row.existing_cid.clone(),
+        name: planned.name.clone(),
+        target_group: planned_group.name.clone(),
+        url: planned.url.clone(),
+        existing_url: if row.kind == PendingKind::UrlChange {
+            existing.map(|(_, channel)| channel.url.clone())
+        } else {
+            None
+        },
+        headers,
+        proxy,
+        rules,
+        url_hash: url_hash_hex(&planned.url),
+        is_url_change: row.kind == PendingKind::UrlChange,
+        sync_follow: existing.is_none_or(|(_, channel)| channel.sync_follow),
+        offline_on_fail: existing
+            .is_some_and(|(group, channel)| config.offline_on_fail_for(&group.id, &channel.id)),
+        interval_secs: config.quality.interval_hours.saturating_mul(3_600),
+        previous_first_fail_at: None,
+    };
+    let identity_key =
+        identity::identity_key(row.kind, &row.planned_key, &row.existing_key).to_string();
+    let fingerprint = candidate_fingerprint_for(
+        &row.source_id,
+        &row.incarnation,
+        &identity_key,
+        &candidate,
+        config,
+        ffprobe_ready,
+    );
+    Ok(Some(WorkItem {
+        candidate,
+        pending_id: Some(row.id),
+        payload: Some(payload),
+        identity_key,
+        candidate_fingerprint: Some(fingerprint),
+        class: match row.kind {
+            PendingKind::New => WorkItemClass::PendingNew,
+            PendingKind::UrlChange => WorkItemClass::PendingUrlChange,
+        },
+    }))
+}
+
+/// 由 pending 行构造准入工作项。正文存在时重新规划并核对身份。
+pub fn build_admission_work(
+    config: &Config,
+    source: &PlaylistSource,
+    rows: &[PendingRow],
+    body: Option<&str>,
+    ffprobe_ready: bool,
+) -> anyhow::Result<AdmissionWork> {
+    for row in rows {
+        if row.payload_version != PENDING_PAYLOAD_VERSION {
+            return Ok(AdmissionWork::NeedsResync);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(AdmissionWork::Items(Vec::new()));
+    }
+    let mut items = Vec::with_capacity(rows.len());
+    match body {
+        Some(text) => {
+            let entries = m3u::parse(text);
+            let plan = subscription::plan(config, source, &entries);
+            let current_plan_hash = identity::plan_hash(config, source);
+            if rows.iter().any(|row| row.plan_hash != current_plan_hash) {
+                return Ok(AdmissionWork::NeedsResync);
+            }
+            let paired = subscription::pair_source_channels(config, &source.id, &plan);
+            let replacements = subscription::match_replacements(config, source, &plan, &paired);
+            let targets = gate::select_targets(config, source, &plan, None, 0);
+            let new_keys: HashSet<&str> = targets.new_all.iter().map(String::as_str).collect();
+            for row in rows {
+                let stored_payload: PendingPayload = match serde_json::from_str(&row.payload) {
+                    Ok(payload) => payload,
+                    Err(_) => return Ok(AdmissionWork::NeedsResync),
+                };
+                let Some(index) = plan
+                    .channels
+                    .iter()
+                    .position(|channel| channel.key == row.planned_key)
+                else {
+                    return Ok(AdmissionWork::NeedsResync);
+                };
+                let planned = &plan.channels[index];
+                let Some(group) = plan
+                    .groups
+                    .iter()
+                    .find(|group| group.target == planned.target)
+                else {
+                    return Ok(AdmissionWork::NeedsResync);
+                };
+                let paired_existing = paired.get(index).and_then(|entry| *entry);
+                match row.kind {
+                    PendingKind::New => {
+                        if paired_existing.is_some()
+                            || replacements.url_changes.contains_key(&row.planned_key)
+                            || !new_keys.contains(row.planned_key.as_str())
+                        {
+                            return Ok(AdmissionWork::NeedsResync);
+                        }
+                    }
+                    PendingKind::UrlChange => {
+                        let actual = if let Some((group, channel)) = paired_existing {
+                            if url_hash_hex(&channel.url) == url_hash_hex(&planned.url) {
+                                return Ok(AdmissionWork::NeedsResync);
+                            }
+                            Some((
+                                group.id.clone(),
+                                channel.id.clone(),
+                                channel.source_key.clone(),
+                            ))
+                        } else {
+                            replacements
+                                .url_changes
+                                .get(&row.planned_key)
+                                .map(|reference| {
+                                    (
+                                        reference.gid.clone(),
+                                        reference.cid.clone(),
+                                        reference.source_key.clone(),
+                                    )
+                                })
+                        };
+                        let Some((gid, cid, source_key)) = actual else {
+                            return Ok(AdmissionWork::NeedsResync);
+                        };
+                        if gid != row.existing_gid
+                            || cid != row.existing_cid
+                            || source_key != row.existing_key
+                        {
+                            return Ok(AdmissionWork::NeedsResync);
+                        }
+                    }
+                }
+                if planned != &stored_payload.channel
+                    || !group_matches_without_quality(group, &stored_payload.group)
+                {
+                    return Ok(AdmissionWork::NeedsResync);
+                }
+                let payload = PendingPayload {
+                    channel: planned.clone(),
+                    group: group.clone(),
+                };
+                match work_item_from_payload(config, source, row, payload, ffprobe_ready)? {
+                    Some(item) => items.push(item),
+                    None => return Ok(AdmissionWork::NeedsResync),
+                }
+            }
+        }
+        None => {
+            for row in rows {
+                let payload: PendingPayload = match serde_json::from_str(&row.payload) {
+                    Ok(payload) => payload,
+                    Err(_) => return Ok(AdmissionWork::NeedsResync),
+                };
+                match work_item_from_payload(config, source, row, payload, ffprobe_ready)? {
+                    Some(item) => items.push(item),
+                    None => return Ok(AdmissionWork::NeedsResync),
+                }
+            }
+        }
+    }
+    Ok(AdmissionWork::Items(items))
+}
+
+#[derive(Clone)]
+struct ProbeContext {
+    slot: SlotKey,
+    task_id: String,
+    incarnation: String,
+    generation: u64,
+    guard_scope: GuardScope,
+    bypass_cache: bool,
+    cancel: CancelFlag,
+    yield_requested: CancelFlag,
+}
+
+impl ProbeContext {
+    fn from_task(task: &Task) -> Self {
+        Self {
+            slot: task.slot.clone(),
+            task_id: task.task_id.clone(),
+            incarnation: task.incarnation.clone(),
+            generation: task.generation,
+            guard_scope: task.guard_scope,
+            bypass_cache: task.bypass_cache,
+            cancel: task.cancel.clone(),
+            yield_requested: task.yield_requested.clone(),
+        }
+    }
+}
+
+fn with_conn_tx<T>(
+    state: &AppState,
+    run: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut conn = state.conn.lock().unwrap_or_else(|error| error.into_inner());
+    let tx = conn.transaction()?;
+    let value = run(&tx)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn attempts_for(item: &WorkItem, attempts: &HashMap<i64, u32>) -> u32 {
+    item.pending_id
+        .and_then(|id| attempts.get(&id).copied())
+        .unwrap_or(0)
+}
+
+fn resolve_upstream_for(item: &WorkItem) -> bool {
+    matches!(
+        item.class,
+        WorkItemClass::Materialized | WorkItemClass::ManualChannel
+    )
+}
+
+fn stored_measurement(outcome: &CandidateOutcome) -> StoredMeasurement {
+    let measurement = &outcome.measurement;
+    StoredMeasurement {
+        reachable: measurement.reachable,
+        probe_error: measurement.probe_error,
+        error: measurement
+            .error
+            .as_deref()
+            .map(identity::sanitize_error_text),
+        http_status: measurement.http_status,
+        delay_ms: measurement.delay_ms.map(u64::from),
+        speed_mib: measurement.speed_mib,
+        width: measurement.width.map(u32::from),
+        height: measurement.height.map(u32::from),
+        bytes: outcome.bytes,
+        complete: !measurement.probe_error,
+    }
+}
+
+fn measurement_from_stored(stored: &StoredMeasurement) -> Measurement {
+    Measurement {
+        reachable: stored.reachable,
+        probe_error: stored.probe_error,
+        http_status: stored.http_status,
+        delay_ms: stored
+            .delay_ms
+            .map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
+        speed_mib: stored.speed_mib,
+        width: stored
+            .width
+            .map(|value| u16::try_from(value).unwrap_or(u16::MAX)),
+        height: stored
+            .height
+            .map(|value| u16::try_from(value).unwrap_or(u16::MAX)),
+        error: stored.error.clone(),
+    }
+}
+
+fn sample_outcome(probe_error: bool, verdict: &Verdict) -> SampleOutcome {
+    if probe_error || verdict.reason == Reason::ProbeError {
+        SampleOutcome::ProbeError
+    } else if verdict.ok {
+        SampleOutcome::Pass
+    } else {
+        SampleOutcome::Fail
+    }
+}
+
+fn ledger_reuse_sample(
+    state: &AppState,
+    ctx: &ProbeContext,
+    item: &WorkItem,
+    attempts: u32,
+    now: i64,
+) -> Option<SampleSummary> {
+    if ctx.bypass_cache || item.class == WorkItemClass::ManualChannel {
+        return None;
+    }
+    let fingerprint = item.candidate_fingerprint.as_deref()?;
+    if item.candidate.source_id.is_empty() || ctx.incarnation.is_empty() {
+        return None;
+    }
+    let row =
+        match state
+            .task_store
+            .ledger_get(&item.candidate.source_id, &ctx.incarnation, fingerprint)
+        {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(task_id = %ctx.task_id, %error, "读取探测账本失败");
+                return None;
+            }
+        };
+    let interval_secs = i64::try_from(item.candidate.interval_secs).unwrap_or(i64::MAX);
+    if row.checked_at.saturating_add(interval_secs) <= now {
+        return None;
+    }
+    let (class, outcome, measurement) = match row.status {
+        LedgerStatus::Admitted | LedgerStatus::Kept => {
+            let measurement = serde_json::from_str::<StoredMeasurement>(&row.measurement).ok();
+            (
+                SampleClass::LedgerVerdictReuse,
+                SampleOutcome::Pass,
+                measurement,
+            )
+        }
+        LedgerStatus::Measured => {
+            let stored = serde_json::from_str::<StoredMeasurement>(&row.measurement).ok()?;
+            if !stored.complete || stored.probe_error {
+                return None;
+            }
+            let measurement = measurement_from_stored(&stored);
+            let verdict = evaluate(&item.candidate.rules, &measurement);
+            let outcome = sample_outcome(measurement.probe_error, &verdict);
+            (SampleClass::LedgerMeasurementReuse, outcome, Some(stored))
+        }
+        _ => return None,
+    };
+    Some(SampleSummary {
+        slot: ctx.slot.clone(),
+        source_id: item.candidate.source_id.clone(),
+        incarnation: ctx.incarnation.clone(),
+        generation: ctx.generation,
+        pending_id: item.pending_id,
+        candidate_fingerprint: Some(fingerprint.to_string()),
+        gid: item.candidate.gid.clone(),
+        cid: item.candidate.cid.clone(),
+        source_key: item.candidate.source_key.clone(),
+        identity_key: item.identity_key.clone(),
+        guard_scope: ctx.guard_scope,
+        outcome,
+        class,
+        measured_at: row.checked_at,
+        attempts,
+        probe_group: fingerprint.to_string(),
+        measurement,
+        invalid: false,
+        note: None,
+    })
+}
+
+fn evaluate_stop_reason(
+    ctx: &ProbeContext,
+    budget: &TaskGroupBudget,
+    max_channels: usize,
+    processed: usize,
+    total: usize,
+) -> StopReason {
+    if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
+        return StopReason::Cancelled;
+    }
+    if ctx.yield_requested.is_cancelled() || budget.yield_requested.is_cancelled() {
+        return StopReason::Yielded;
+    }
+    if budget.time_exceeded() {
+        return StopReason::TimedOut;
+    }
+    if budget.soft_exceeded() {
+        return StopReason::SoftBudget;
+    }
+    if budget.byte_budget_exceeded()
+        || (max_channels > 0 && processed >= max_channels && processed < total)
+    {
+        return StopReason::Truncated;
+    }
+    StopReason::Done
+}
+
+enum BatchItemResult {
+    Reused(Box<SampleSummary>),
+    Probed {
+        outcome: Box<CandidateOutcome>,
+        stored: StoredMeasurement,
+    },
+}
+
+/// 执行一批探测并写入测量账本。不提交判定或配置。
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_task(
+    state: &Arc<AppState>,
+    task: &Task,
+    items: Vec<WorkItem>,
+    prober: Arc<dyn Prober>,
+    runtime: Arc<ProbeRuntime>,
+    budget: Arc<TaskGroupBudget>,
+    now: i64,
+) -> ProbeOutcome {
+    let state = state.clone();
+    let ctx = ProbeContext::from_task(task);
+    let all_pending_ids: Vec<i64> = items.iter().filter_map(|item| item.pending_id).collect();
+    if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
+        return ProbeOutcome {
+            samples: Vec::new(),
+            remaining_pending_ids: all_pending_ids,
+            stop: StopReason::Cancelled,
+        };
+    }
+    if !all_pending_ids.is_empty() {
+        let lease_until = now.saturating_add(LEASE_SECS);
+        if let Err(error) = with_conn_tx(&state, |tx| {
+            TaskStore::prepare_probe_tx(tx, &all_pending_ids, lease_until, now)
+        }) {
+            tracing::warn!(task_id = %ctx.task_id, %error, "写入探测租约失败");
+        }
+    }
+    let pending_attempts = if all_pending_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .task_store
+            .pending_attempts(&all_pending_ids)
+            .unwrap_or_else(|error| {
+                tracing::warn!(task_id = %ctx.task_id, %error, "读取 pending 尝试次数失败");
+                HashMap::new()
+            })
+    };
+    let config = state.snapshot();
+    let ffprobe_ready = if config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    let probe_signature = ProbeSignature::from_config(&config, ffprobe_ready);
+    let probe_fp = probe_fingerprint(&probe_signature);
+    let concurrency = usize::try_from(config.quality.concurrency)
+        .unwrap_or(1)
+        .clamp(1, 32);
+    let max_channels = budget.max_channels;
+    let memo = Arc::new(Mutex::new(RunMemo::default()));
+    let mut samples = Vec::new();
+    let mut processed = 0usize;
+    let mut batch_index = 0usize;
+    let mut stop = StopReason::Done;
+    while processed < items.len() {
+        let pre = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
+        if pre != StopReason::Done {
+            stop = pre;
+            break;
+        }
+        let remaining_limit = if max_channels == 0 {
+            usize::MAX
+        } else {
+            max_channels.saturating_sub(processed)
+        };
+        let batch_len = concurrency
+            .min(remaining_limit)
+            .min(items.len() - processed)
+            .max(1);
+        let batch: Vec<WorkItem> = items[processed..processed + batch_len].to_vec();
+        let futures = batch.iter().cloned().map(|item| {
+            let state = state.clone();
+            let prober = prober.clone();
+            let runtime = runtime.clone();
+            let budget = budget.clone();
+            let config = config.clone();
+            let memo = memo.clone();
+            let ctx = ctx.clone();
+            let attempts = attempts_for(&item, &pending_attempts);
+            async move {
+                if let Some(sample) = ledger_reuse_sample(&state, &ctx, &item, attempts, now) {
+                    return BatchItemResult::Reused(Box::new(sample));
+                }
+                let permit = runtime.acquire_probe().await;
+                let gates = ProbeGates {
+                    capture_semaphore: runtime.captures_arc(),
+                    ffprobe_semaphore: runtime.ffprobes_arc(),
+                    ffprobe_counter: budget.ffprobe_count.clone(),
+                    max_ffprobe_per_run: budget.max_ffprobe,
+                };
+                let request = ProbeRequest {
+                    candidate: item.candidate.clone(),
+                    config: config.clone(),
+                    resolve_upstream: resolve_upstream_for(&item),
+                    gates,
+                    cancel: ctx.cancel.clone(),
+                    yield_requested: ctx.yield_requested.clone(),
+                    memo: memo.clone(),
+                };
+                let outcome = prober.probe(&state, request).await;
+                drop(permit);
+                budget.add_bytes(outcome.bytes);
+                let stored = stored_measurement(&outcome);
+                BatchItemResult::Probed {
+                    outcome: Box::new(outcome),
+                    stored,
+                }
+            }
+        });
+        let results = futures_util::future::join_all(futures).await;
+        let batch_now = crate::schedule::now_epoch();
+        let mut ledger_rows = Vec::new();
+        for (index, (item, result)) in batch.iter().zip(results).enumerate() {
+            match result {
+                BatchItemResult::Reused(sample) => samples.push(*sample),
+                BatchItemResult::Probed { outcome, stored } => {
+                    let attempts = attempts_for(item, &pending_attempts);
+                    let class = if item.class == WorkItemClass::ManualChannel {
+                        SampleClass::ManualChannel
+                    } else {
+                        SampleClass::RealProbe
+                    };
+                    let verdict = if outcome.verdict.reason == Reason::Unknown {
+                        evaluate(&item.candidate.rules, &outcome.measurement)
+                    } else {
+                        outcome.verdict
+                    };
+                    let outcome_label = sample_outcome(outcome.measurement.probe_error, &verdict);
+                    let measurement = (class == SampleClass::ManualChannel).then(|| stored.clone());
+                    samples.push(SampleSummary {
+                        slot: ctx.slot.clone(),
+                        source_id: item.candidate.source_id.clone(),
+                        incarnation: ctx.incarnation.clone(),
+                        generation: ctx.generation,
+                        pending_id: item.pending_id,
+                        candidate_fingerprint: item.candidate_fingerprint.clone(),
+                        gid: item.candidate.gid.clone(),
+                        cid: item.candidate.cid.clone(),
+                        source_key: item.candidate.source_key.clone(),
+                        identity_key: item.identity_key.clone(),
+                        guard_scope: ctx.guard_scope,
+                        outcome: outcome_label,
+                        class,
+                        measured_at: batch_now,
+                        attempts,
+                        probe_group: format!("{}:{}:{}", ctx.task_id, batch_index, index),
+                        measurement,
+                        invalid: false,
+                        note: None,
+                    });
+                    if class != SampleClass::ManualChannel
+                        && !item.candidate.source_id.is_empty()
+                        && !ctx.incarnation.is_empty()
+                    {
+                        if let Some(fingerprint) = item.candidate_fingerprint.clone() {
+                            let rule = rule_hash(&item.candidate.rules, &probe_signature);
+                            let encoded =
+                                serde_json::to_string(&stored).unwrap_or_else(|_| "{}".to_string());
+                            ledger_rows.push(LedgerRow {
+                                source_id: item.candidate.source_id.clone(),
+                                incarnation: ctx.incarnation.clone(),
+                                candidate_fingerprint: fingerprint,
+                                source_key: item.candidate.source_key.clone(),
+                                url_hash: item.candidate.url_hash.clone(),
+                                rule_hash: rule,
+                                probe_fingerprint: probe_fp.clone(),
+                                status: LedgerStatus::Measured,
+                                attempts,
+                                checked_at: batch_now,
+                                next_check_at: 0,
+                                measurement: encoded,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let renew_due = batch_now.saturating_add(LEASE_SECS);
+        let write_result = with_conn_tx(&state, |tx| {
+            for row in &ledger_rows {
+                TaskStore::ledger_put_tx(tx, row)?;
+            }
+            if !all_pending_ids.is_empty() {
+                TaskStore::renew_lease_tx(tx, &all_pending_ids, renew_due, batch_now)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = write_result {
+            tracing::warn!(task_id = %ctx.task_id, %error, "写入探测测量失败");
+        }
+        processed += batch_len;
+        batch_index += 1;
+        let post = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
+        if post != StopReason::Done {
+            stop = post;
+            break;
+        }
+    }
+    let remaining_pending_ids: Vec<i64> = items[processed..]
+        .iter()
+        .filter_map(|item| item.pending_id)
+        .collect();
+    if stop != StopReason::Done
+        && stop != StopReason::Cancelled
+        && !remaining_pending_ids.is_empty()
+    {
+        let retry_now = crate::schedule::now_epoch();
+        if let Err(error) = with_conn_tx(&state, |tx| {
+            TaskStore::retry_pending_tx(tx, &remaining_pending_ids, retry_now, retry_now)
+        }) {
+            tracing::warn!(task_id = %ctx.task_id, %error, "回填剩余 pending 重试失败");
+        }
+    }
+    ProbeOutcome {
+        samples,
+        remaining_pending_ids,
+        stop,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,5 +1921,991 @@ mod tests {
         assert_eq!(snap.queued, 1, "stop 后不得派发新任务");
         assert!(queue.slot_busy(&slot2));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    use crate::{
+        config::model::{Channel, Group, PlaylistSource, QualityOverride},
+        quality::{
+            identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
+            queue::{SampleClass, SampleOutcome, SampleSummary},
+            rules::{Measurement, Verdict},
+            task_store::{
+                GuardScope, LedgerRow, LedgerStatus, NewPending, PendingPayload, PendingState,
+                StoredMeasurement, TaskStore, LEASE_SECS,
+            },
+        },
+        subscription::{PlannedChannel, PlannedGroup},
+    };
+
+    type LeaseSnapshot = Option<(LedgerStatus, i64, PendingState, i64)>;
+
+    struct ProbeFixture {
+        state: Arc<AppState>,
+        dir: std::path::PathBuf,
+        config: Arc<Config>,
+        source: PlaylistSource,
+        now: i64,
+    }
+
+    impl ProbeFixture {
+        fn new(concurrency: u32) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("tvb-worker-probe-{}", uuid::Uuid::new_v4()));
+            let mut config = Config::default();
+            config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+            config.quality.enabled = true;
+            config.quality.probe_mode = "reachability".into();
+            config.quality.concurrency = concurrency;
+            config.quality.interval_hours = 6;
+            config.playlist.sources.push(PlaylistSource {
+                id: "s1".into(),
+                enabled: true,
+                mode: "sync".into(),
+                ..PlaylistSource::default()
+            });
+            let state = Arc::new(
+                AppState::new(
+                    dir.join("tvb.db"),
+                    config,
+                    Arc::new(crate::logging::RingBuffer::default()),
+                )
+                .expect("创建测试状态"),
+            );
+            let config = state.snapshot();
+            let source = config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| source.id == "s1")
+                .expect("测试源")
+                .clone();
+            let now = crate::schedule::now_epoch();
+            Self {
+                state,
+                dir,
+                config,
+                source,
+                now,
+            }
+        }
+
+        fn seed_pending(&self, rows: &[NewPending]) -> Vec<crate::quality::task_store::PendingRow> {
+            {
+                let mut conn = self
+                    .state
+                    .conn
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let tx = conn.transaction().expect("事务");
+                TaskStore::replace_source_pending_tx(&tx, "s1", rows).expect("写入 pending");
+                tx.commit().expect("提交");
+            }
+            self.state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending")
+        }
+
+        fn work_items(&self, rows: &[crate::quality::task_store::PendingRow]) -> Vec<WorkItem> {
+            match build_admission_work(&self.config, &self.source, rows, None, false)
+                .expect("构造工作项")
+            {
+                AdmissionWork::Items(items) => items,
+                AdmissionWork::NeedsResync => panic!("测试工作项不应需要重新同步"),
+            }
+        }
+
+        fn task(&self) -> Task {
+            Task::admission_sync(
+                SlotKey::Source("s1".into()),
+                "s1",
+                "inc",
+                1,
+                None,
+                false,
+                self.now,
+            )
+        }
+
+        fn budget(&self, task: &Task) -> Arc<TaskGroupBudget> {
+            Arc::new(TaskGroupBudget::from_config(
+                &self.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            ))
+        }
+
+        fn put_ledger(&self, row: &LedgerRow) {
+            {
+                let mut conn = self
+                    .state
+                    .conn
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let tx = conn.transaction().expect("事务");
+                TaskStore::ledger_put_tx(&tx, row).expect("写入账本");
+                tx.commit().expect("提交");
+            }
+        }
+    }
+
+    impl Drop for ProbeFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn new_pending(key: &str, url: &str, attempts: u32, guard_scope: GuardScope) -> NewPending {
+        let payload = PendingPayload {
+            channel: PlannedChannel {
+                key: key.into(),
+                id_base: key.into(),
+                name: format!("频道{key}"),
+                source_name: format!("频道{key}"),
+                rule_key: key.into(),
+                output_hidden: false,
+                url: url.into(),
+                source_group: "体育".into(),
+                target: "group:体育".into(),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo: None,
+                headers: Vec::new(),
+                dash: false,
+            },
+            group: PlannedGroup {
+                original: "体育".into(),
+                target: "group:体育".into(),
+                name: "体育".into(),
+                merge_id: String::new(),
+                count: 1,
+                quality: None,
+            },
+        };
+        NewPending {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: PendingKind::New,
+            existing_gid: String::new(),
+            existing_cid: String::new(),
+            existing_key: String::new(),
+            existing_url_hash: String::new(),
+            planned_key: key.into(),
+            candidate_fingerprint: format!("pending-{key}"),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).expect("序列化载荷"),
+            plan_hash: String::new(),
+            state: PendingState::AwaitingProbe,
+            attempts,
+            guard_scope,
+            next_due: 0,
+        }
+    }
+
+    type ProbeHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+    struct FakeProber {
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        hook: Option<ProbeHook>,
+        bytes: u64,
+    }
+
+    impl FakeProber {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                barrier: None,
+                hook: None,
+                bytes: 1024,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Prober for FakeProber {
+        async fn probe(&self, _state: &Arc<AppState>, request: ProbeRequest) -> CandidateOutcome {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            if let Some(hook) = &self.hook {
+                hook(call);
+            }
+            tokio::task::yield_now().await;
+            let measurement = Measurement {
+                reachable: true,
+                probe_error: false,
+                http_status: Some(200),
+                delay_ms: Some(12),
+                speed_mib: Some(5.0),
+                width: None,
+                height: None,
+                error: None,
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let verdict = Verdict {
+                ok: true,
+                reachable: true,
+                reason: crate::quality::rules::Reason::Pass,
+            };
+            CandidateOutcome {
+                candidate: request.candidate,
+                measurement,
+                verdict,
+                bytes: self.bytes,
+                duration_ms: 1,
+            }
+        }
+    }
+
+    async fn run_probe(
+        fixture: &ProbeFixture,
+        items: Vec<WorkItem>,
+        task: &Task,
+        budget: Arc<TaskGroupBudget>,
+        fake: Arc<FakeProber>,
+    ) -> ProbeOutcome {
+        let prober: Arc<dyn Prober> = fake;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            probe_task(
+                &fixture.state,
+                task,
+                items,
+                prober,
+                fixture.state.probe_runtime.clone(),
+                budget,
+                fixture.now,
+            ),
+        )
+        .await
+        .expect("probe_task 超时")
+    }
+
+    #[tokio::test]
+    async fn probe_task_reaches_but_never_exceeds_global_concurrency() {
+        let fixture = ProbeFixture::new(2);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            new_pending("k3", "http://up/3.m3u8", 0, GuardScope::Source),
+            new_pending("k4", "http://up/4.m3u8", 0, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let task = fixture.task();
+        let budget = fixture.budget(&task);
+        let mut fake = FakeProber::new();
+        fake.barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let fake = Arc::new(fake);
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(
+            fake.max_active.load(Ordering::SeqCst),
+            2,
+            "必须达到且不超过全局并发"
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(outcome.samples.len(), 4);
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert!(outcome.remaining_pending_ids.is_empty());
+        let mut groups: Vec<String> = outcome
+            .samples
+            .iter()
+            .map(|sample| sample.probe_group.clone())
+            .collect();
+        groups.sort();
+        groups.dedup();
+        assert_eq!(groups.len(), 4, "每个真实探测必须使用独立 probe_group");
+    }
+
+    #[tokio::test]
+    async fn probe_task_writes_measured_ledger_and_renews_lease() {
+        let fixture = ProbeFixture::new(1);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 2, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let fingerprints: Vec<String> = items
+            .iter()
+            .map(|item| item.candidate_fingerprint.clone().expect("指纹"))
+            .collect();
+        let task = fixture.task();
+        let budget = fixture.budget(&task);
+        let snapshot_state = fixture.state.clone();
+        let snapshot: Arc<Mutex<LeaseSnapshot>> = Arc::new(Mutex::new(None));
+        let snapshot_writer = snapshot.clone();
+        let first_fp = fingerprints[0].clone();
+        let mut fake = FakeProber::new();
+        fake.hook = Some(Arc::new(move |call| {
+            if call != 1 {
+                return;
+            }
+            let ledger = snapshot_state
+                .task_store
+                .ledger_get("s1", "inc", &first_fp)
+                .expect("查询账本")
+                .expect("第一批测量行");
+            let pending = snapshot_state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending");
+            let remaining = pending
+                .iter()
+                .find(|row| row.planned_key == "k2")
+                .expect("k2");
+            *snapshot_writer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some((
+                ledger.status,
+                ledger.checked_at,
+                remaining.state,
+                remaining.next_due,
+            ));
+        }));
+        let fake = Arc::new(fake);
+        let config_before = serde_json::to_value(fixture.state.snapshot().as_ref()).expect("配置");
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert_eq!(outcome.samples.len(), 2);
+        let captured = snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .expect("第一批后快照");
+        assert_eq!(captured.0, LedgerStatus::Measured);
+        assert_eq!(captured.2, PendingState::AwaitingProbe);
+        assert!(
+            (captured.3 - captured.1 - LEASE_SECS).abs() <= 2,
+            "剩余 pending 租约必须以测量时间续期 180 秒: {captured:?}"
+        );
+        for (fingerprint, (key, attempts)) in fingerprints.iter().zip([("k1", 0u32), ("k2", 2u32)])
+        {
+            let row = fixture
+                .state
+                .task_store
+                .ledger_get("s1", "inc", fingerprint)
+                .expect("查询账本")
+                .expect("测量行");
+            let sample = outcome
+                .samples
+                .iter()
+                .find(|sample| sample.source_key == key)
+                .expect("对应样本");
+            assert_eq!(row.status, LedgerStatus::Measured);
+            assert_eq!(row.attempts, attempts);
+            assert_eq!(row.source_key, key);
+            assert_eq!(row.next_check_at, 0);
+            assert_eq!(row.checked_at, sample.measured_at);
+            assert!(row.checked_at >= fixture.now, "测量时间必须取当前 epoch");
+        }
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert!(pending
+            .iter()
+            .all(|row| row.state == PendingState::AwaitingProbe));
+        let config_after = serde_json::to_value(fixture.state.snapshot().as_ref()).expect("配置");
+        assert_eq!(config_before, config_after, "探测阶段不得改配置");
+        let result_count: i64 = {
+            let conn = fixture
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            conn.query_row("SELECT COUNT(*) FROM quality_results", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("结果计数")
+        };
+        assert_eq!(result_count, 0, "探测阶段不得写结果");
+    }
+
+    #[tokio::test]
+    async fn probe_task_cancel_keeps_pending_and_measurements() {
+        let fixture = ProbeFixture::new(1);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let fingerprints: Vec<String> = items
+            .iter()
+            .map(|item| item.candidate_fingerprint.clone().expect("指纹"))
+            .collect();
+        let task = fixture.task();
+        let cancel = task.cancel.clone();
+        let mut fake = FakeProber::new();
+        fake.hook = Some(Arc::new(move |call| {
+            if call == 0 {
+                cancel.cancel();
+            }
+        }));
+        let fake = Arc::new(fake);
+        let budget = fixture.budget(&task);
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprints[0])
+            .expect("查询账本")
+            .expect("已探测项测量行");
+        assert_eq!(ledger.status, LedgerStatus::Measured);
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprints[1])
+            .expect("查询账本")
+            .is_none());
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert!(
+            pending
+                .iter()
+                .all(|row| row.state == PendingState::AwaitingProbe),
+            "取消不得改剩余 pending 状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_task_yield_sets_remaining_pending_retry() {
+        let fixture = ProbeFixture::new(1);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 3, GuardScope::All),
+        ]);
+        let items = fixture.work_items(&rows);
+        let task = fixture.task();
+        let yield_flag = task.yield_requested.clone();
+        let mut fake = FakeProber::new();
+        fake.hook = Some(Arc::new(move |call| {
+            if call == 0 {
+                yield_flag.cancel();
+            }
+        }));
+        let fake = Arc::new(fake);
+        let budget = fixture.budget(&task);
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.stop, StopReason::Yielded);
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        let first = pending
+            .iter()
+            .find(|row| row.planned_key == "k1")
+            .expect("k1");
+        let second = pending
+            .iter()
+            .find(|row| row.planned_key == "k2")
+            .expect("k2");
+        assert_eq!(second.state, PendingState::AwaitingRetry);
+        assert!(
+            (second.next_due - fixture.now).abs() <= 2,
+            "让出后剩余行 next_due 必须为当前时间"
+        );
+        assert_eq!(second.attempts, 3, "让出不得改 attempts");
+        assert_eq!(second.guard_scope, GuardScope::All, "让出不得改 guard 范围");
+        assert_eq!(first.state, PendingState::AwaitingProbe);
+    }
+
+    #[tokio::test]
+    async fn probe_task_soft_budget_and_hard_timeout_stop_probing() {
+        // 软预算已过：直接停止并回填剩余 pending。
+        {
+            let fixture = ProbeFixture::new(1);
+            let rows = fixture.seed_pending(&[
+                new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+                new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut budget = TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            );
+            budget.soft_deadline = Some(Instant::now() - Duration::from_secs(1));
+            let fake = Arc::new(FakeProber::new());
+            let outcome = run_probe(&fixture, items, &task, Arc::new(budget), fake.clone()).await;
+            assert_eq!(outcome.stop, StopReason::SoftBudget);
+            assert_eq!(outcome.samples.len(), 0);
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(outcome.remaining_pending_ids, vec![rows[0].id, rows[1].id]);
+            let pending = fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending");
+            assert!(pending
+                .iter()
+                .all(|row| row.state == PendingState::AwaitingRetry));
+            assert!(pending
+                .iter()
+                .all(|row| (row.next_due - fixture.now).abs() <= 2));
+        }
+        // 硬超时已过：TimedOut。
+        {
+            let fixture = ProbeFixture::new(1);
+            let rows = fixture.seed_pending(&[
+                new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+                new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut budget = TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            );
+            budget.hard_deadline = Instant::now() - Duration::from_secs(1);
+            let fake = Arc::new(FakeProber::new());
+            let outcome = run_probe(&fixture, items, &task, Arc::new(budget), fake.clone()).await;
+            assert_eq!(outcome.stop, StopReason::TimedOut);
+            assert_eq!(outcome.samples.len(), 0);
+            assert_eq!(outcome.remaining_pending_ids, vec![rows[0].id, rows[1].id]);
+            let pending = fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending");
+            assert!(pending
+                .iter()
+                .all(|row| row.state == PendingState::AwaitingRetry));
+        }
+        // 频道上限触发截断：只探测第一批，剩余行回填重试。
+        {
+            let fixture = ProbeFixture::new(1);
+            let rows = fixture.seed_pending(&[
+                new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+                new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut budget = fixture.budget(&task);
+            Arc::get_mut(&mut budget).expect("独占预算").max_channels = 1;
+            let fake = Arc::new(FakeProber::new());
+            let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+            assert_eq!(outcome.stop, StopReason::Truncated);
+            assert_eq!(outcome.samples.len(), 1);
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+            let pending = fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending");
+            let first = pending
+                .iter()
+                .find(|row| row.planned_key == "k1")
+                .expect("k1");
+            let second = pending
+                .iter()
+                .find(|row| row.planned_key == "k2")
+                .expect("k2");
+            assert_eq!(first.state, PendingState::AwaitingProbe);
+            assert_eq!(second.state, PendingState::AwaitingRetry);
+        }
+        // 字节预算耗尽同样截断。
+        {
+            let fixture = ProbeFixture::new(1);
+            let rows = fixture.seed_pending(&[
+                new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+                new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut budget = TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            );
+            budget.max_bytes = 512;
+            let mut fake = FakeProber::new();
+            fake.bytes = 4096;
+            let fake = Arc::new(fake);
+            let outcome = run_probe(&fixture, items, &task, Arc::new(budget), fake.clone()).await;
+            assert_eq!(outcome.stop, StopReason::Truncated);
+            assert_eq!(outcome.samples.len(), 1);
+            assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+        }
+    }
+
+    fn pass_stored() -> StoredMeasurement {
+        StoredMeasurement {
+            reachable: true,
+            probe_error: false,
+            error: None,
+            http_status: Some(200),
+            delay_ms: Some(10),
+            speed_mib: Some(5.0),
+            width: None,
+            height: None,
+            bytes: 100,
+            complete: true,
+        }
+    }
+
+    struct ReuseResult {
+        calls: usize,
+        sample: SampleSummary,
+        checked_at: i64,
+        ledger_after: Option<LedgerRow>,
+    }
+
+    async fn probe_one_with_ledger(
+        status: Option<LedgerStatus>,
+        age_secs: i64,
+        stored: Option<StoredMeasurement>,
+        bypass_cache: bool,
+    ) -> ReuseResult {
+        let fixture = ProbeFixture::new(1);
+        let rows =
+            fixture.seed_pending(&[new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source)]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("候选指纹");
+        let checked_at = fixture.now - age_secs;
+        if let Some(status) = status {
+            let measurement = stored
+                .as_ref()
+                .map(|value| serde_json::to_string(value).expect("序列化测量"))
+                .unwrap_or_else(|| "{}".into());
+            fixture.put_ledger(&LedgerRow {
+                source_id: "s1".into(),
+                incarnation: "inc".into(),
+                candidate_fingerprint: fingerprint.clone(),
+                source_key: "k1".into(),
+                url_hash: items[0].candidate.url_hash.clone(),
+                rule_hash: String::new(),
+                probe_fingerprint: String::new(),
+                status,
+                attempts: 0,
+                checked_at,
+                next_check_at: 0,
+                measurement,
+            });
+        }
+        let mut task = fixture.task();
+        task.bypass_cache = bypass_cache;
+        let budget = fixture.budget(&task);
+        let fake = Arc::new(FakeProber::new());
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.samples.len(), 1);
+        let ledger_after = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本");
+        ReuseResult {
+            calls: fake.calls.load(Ordering::SeqCst),
+            sample: outcome.samples.into_iter().next().expect("样本"),
+            checked_at,
+            ledger_after,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_task_reuses_fresh_ledger_without_probe() {
+        let interval = 6 * 3_600;
+        for status in [LedgerStatus::Admitted, LedgerStatus::Kept] {
+            let result = probe_one_with_ledger(Some(status), 10, Some(pass_stored()), false).await;
+            assert_eq!(result.calls, 0, "{status:?} 新鲜判定不得调用 Prober");
+            assert_eq!(result.sample.class, SampleClass::LedgerVerdictReuse);
+            assert_eq!(result.sample.outcome, SampleOutcome::Pass);
+            assert_eq!(result.sample.measured_at, result.checked_at);
+            assert_eq!(
+                result.ledger_after.expect("账本").checked_at,
+                result.checked_at,
+                "账本复用不得重写测量行"
+            );
+        }
+        let result =
+            probe_one_with_ledger(Some(LedgerStatus::Measured), 10, Some(pass_stored()), false)
+                .await;
+        assert_eq!(result.calls, 0, "新鲜完整测量不得调用 Prober");
+        assert_eq!(result.sample.class, SampleClass::LedgerMeasurementReuse);
+        assert_eq!(result.sample.outcome, SampleOutcome::Pass);
+        assert_eq!(result.sample.measured_at, result.checked_at);
+        assert_eq!(
+            result.ledger_after.expect("账本").status,
+            LedgerStatus::Measured
+        );
+
+        // 失败类 verdict 不得复用。
+        let result =
+            probe_one_with_ledger(Some(LedgerStatus::Rejected), 10, Some(pass_stored()), false)
+                .await;
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.sample.class, SampleClass::RealProbe);
+
+        // 过期判定不得复用。
+        let result = probe_one_with_ledger(
+            Some(LedgerStatus::Admitted),
+            interval + 1,
+            Some(pass_stored()),
+            false,
+        )
+        .await;
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.sample.class, SampleClass::RealProbe);
+
+        // 不完整测量不得复用。
+        let mut incomplete = pass_stored();
+        incomplete.complete = false;
+        let result =
+            probe_one_with_ledger(Some(LedgerStatus::Measured), 10, Some(incomplete), false).await;
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.sample.class, SampleClass::RealProbe);
+
+        // 手动绕过缓存：两类复用都跳过。
+        let result =
+            probe_one_with_ledger(Some(LedgerStatus::Admitted), 10, Some(pass_stored()), true)
+                .await;
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.sample.class, SampleClass::RealProbe);
+        let result =
+            probe_one_with_ledger(Some(LedgerStatus::Measured), 10, Some(pass_stored()), true)
+                .await;
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.sample.class, SampleClass::RealProbe);
+    }
+
+    #[test]
+    fn admission_work_uses_payload_when_lazy_and_replans_with_body() {
+        let m3u = "#EXTM3U\n\
+#EXTINF:-1 tvg-id=\"c1\" group-title=\"体育\",频道一\n\
+#EXTVLCOPT:http-referer=https://example.test/ref\n\
+http://up/live.m3u8\n";
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.rules.min_speed_mib = 0.5;
+        let source = PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            quality: Some(QualityOverride {
+                min_speed_mib: Some(1.5),
+                ..QualityOverride::default()
+            }),
+            ..PlaylistSource::default()
+        };
+        config.playlist.sources.push(source.clone());
+        let entries = crate::m3u::parse(m3u);
+        let plan = crate::subscription::plan(&config, &source, &entries);
+        assert_eq!(plan.channels.len(), 1);
+        let planned = plan.channels[0].clone();
+        let group = plan.groups[0].clone();
+        let payload = PendingPayload {
+            channel: planned.clone(),
+            group: group.clone(),
+        };
+        let row = crate::quality::task_store::PendingRow {
+            id: 7,
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: PendingKind::New,
+            existing_gid: String::new(),
+            existing_cid: String::new(),
+            existing_key: String::new(),
+            existing_url_hash: String::new(),
+            planned_key: planned.key.clone(),
+            candidate_fingerprint: "pending-fp".into(),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).expect("序列化载荷"),
+            plan_hash: identity::plan_hash(&config, &source),
+            state: PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: GuardScope::Source,
+            next_due: 0,
+            updated_at: 0,
+        };
+
+        // 无正文（lazy）：直接使用 pending 载荷。
+        let AdmissionWork::Items(items) =
+            build_admission_work(&config, &source, std::slice::from_ref(&row), None, false)
+                .expect("惰性构造")
+        else {
+            panic!("lazy 应返回 Items");
+        };
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.class, WorkItemClass::PendingNew);
+        assert_eq!(item.pending_id, Some(7));
+        assert_eq!(item.candidate.key, planned.key);
+        assert_eq!(item.candidate.source_key, planned.key);
+        assert_eq!(item.candidate.url, planned.url);
+        assert_eq!(
+            item.candidate.headers,
+            vec![(
+                "Referer".to_string(),
+                "https://example.test/ref".to_string()
+            )]
+        );
+        assert_eq!(item.candidate.rules.min_speed_mib, 1.5);
+        assert!(item.candidate.rules.enabled);
+        assert_eq!(item.candidate.existing_url, None);
+        assert_eq!(item.candidate.gid, "");
+        assert_eq!(item.identity_key, planned.key);
+        assert!(item
+            .candidate_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| !fingerprint.is_empty()));
+        assert_eq!(item.payload.as_ref(), Some(&payload));
+
+        // 有正文且与 pending 一致：按正文重新规划。
+        let AdmissionWork::Items(replanned) = build_admission_work(
+            &config,
+            &source,
+            std::slice::from_ref(&row),
+            Some(m3u),
+            false,
+        )
+        .expect("重新规划") else {
+            panic!("匹配正文应返回 Items");
+        };
+        assert_eq!(replanned.len(), 1);
+        assert_eq!(replanned[0].candidate.url, planned.url);
+        assert_eq!(replanned[0].candidate.headers, item.candidate.headers);
+        assert_eq!(
+            replanned[0].candidate_fingerprint,
+            item.candidate_fingerprint
+        );
+
+        // 正文与 pending 不匹配：同 tvg-id 但 URL 变了，必须重新同步。
+        let changed = m3u.replace("http://up/live.m3u8", "http://up/other.m3u8");
+        let work = build_admission_work(
+            &config,
+            &source,
+            std::slice::from_ref(&row),
+            Some(&changed),
+            false,
+        )
+        .expect("重新规划");
+        assert!(matches!(work, AdmissionWork::NeedsResync));
+
+        // 计划哈希不一致。
+        let mut bad_hash = row.clone();
+        bad_hash.plan_hash = "other-plan".into();
+        let work = build_admission_work(&config, &source, &[bad_hash], Some(m3u), false)
+            .expect("重新规划");
+        assert!(matches!(work, AdmissionWork::NeedsResync));
+
+        // 不支持的载荷版本。
+        let mut old_payload = row.clone();
+        old_payload.payload_version = 0;
+        let work =
+            build_admission_work(&config, &source, &[old_payload], None, false).expect("构造");
+        assert!(matches!(work, AdmissionWork::NeedsResync));
+    }
+
+    #[test]
+    fn admission_work_builds_url_change_with_existing_channel_identity() {
+        let m3u = "#EXTM3U\n\
+#EXTINF:-1 tvg-id=\"c1\" group-title=\"体育\",频道一\n\
+http://up/new.m3u8\n";
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        let source = PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        };
+        config.playlist.sources.push(source.clone());
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "体育".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "体育".into(),
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道一".into(),
+                url: "http://up/old.m3u8".into(),
+                source_id: "s1".into(),
+                source_key: "id:c1".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let entries = crate::m3u::parse(m3u);
+        let plan = crate::subscription::plan(&config, &source, &entries);
+        assert_eq!(plan.channels.len(), 1);
+        let payload = PendingPayload {
+            channel: plan.channels[0].clone(),
+            group: plan.groups[0].clone(),
+        };
+        let old_url_hash = url_hash_hex("http://up/old.m3u8");
+        let row = crate::quality::task_store::PendingRow {
+            id: 9,
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: PendingKind::UrlChange,
+            existing_gid: "g1".into(),
+            existing_cid: "c1".into(),
+            existing_key: "id:c1".into(),
+            existing_url_hash: old_url_hash.clone(),
+            planned_key: plan.channels[0].key.clone(),
+            candidate_fingerprint: "pending-fp".into(),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).expect("序列化载荷"),
+            plan_hash: identity::plan_hash(&config, &source),
+            state: PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: GuardScope::Source,
+            next_due: 0,
+            updated_at: 0,
+        };
+        let AdmissionWork::Items(items) =
+            build_admission_work(&config, &source, std::slice::from_ref(&row), None, false)
+                .expect("lazy 构造")
+        else {
+            panic!("lazy 应返回 Items");
+        };
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.class, WorkItemClass::PendingUrlChange);
+        assert_eq!(item.candidate.gid, "g1");
+        assert_eq!(item.candidate.cid, "c1");
+        assert_eq!(
+            item.candidate.existing_url.as_deref(),
+            Some("http://up/old.m3u8")
+        );
+        assert!(item.candidate.is_url_change);
+        assert_eq!(item.identity_key, "id:c1");
+        assert_eq!(item.candidate.key, plan.channels[0].key);
+        assert_eq!(item.candidate.url, "http://up/new.m3u8");
+
+        let AdmissionWork::Items(replanned) =
+            build_admission_work(&config, &source, &[row], Some(m3u), false).expect("重新规划")
+        else {
+            panic!("正文一致应返回 Items");
+        };
+        assert_eq!(replanned.len(), 1);
+        assert_eq!(
+            replanned[0].candidate.existing_url,
+            item.candidate.existing_url
+        );
     }
 }
