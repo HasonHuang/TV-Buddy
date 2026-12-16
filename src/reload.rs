@@ -9,9 +9,9 @@ use crate::state::AppState;
 /// 从数据库重读配置并替换快照。失败保留当前快照。
 ///
 /// 返回 `Ok(true)` 表示已替换；`Ok(false)` 表示库里没有配置；
-/// `Err` 表示读取、补密或写回失败。调用方据此返回真实结果。
-pub fn reload(state: &AppState) -> anyhow::Result<bool> {
-    match state.reload_from_db() {
+/// `Err` 表示读取或质量联动副作用失败。调用方据此返回真实结果。
+pub async fn reload(state: &AppState) -> anyhow::Result<bool> {
+    match state.reload_from_db().await {
         Ok(true) => {
             tracing::info!("配置已重载");
             Ok(true)

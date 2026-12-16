@@ -3100,6 +3100,7 @@ async fn trip_sync_guard(fixture: &Fixture) -> String {
             source.url = changed;
             Ok(())
         })
+        .await
         .expect("改源");
     let report = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
         .await
@@ -3993,6 +3994,7 @@ async fn assets_map_lists_serves_and_removes_local_hls() {
             config.server.not_found_url = "http://placeholder.test/404.mp4".to_string();
             Ok(())
         })
+        .await
         .expect("写配置");
 
     let response = fixture
@@ -9531,6 +9533,7 @@ async fn sync_aborts_when_config_changes_during_gate() {
             config.quality.enabled = false;
             Ok(())
         })
+        .await
         .expect("改配置");
     let result = task.await.expect("同步任务");
     let error = result.expect_err("抓取后配置变化应让同步放弃本轮");
@@ -9631,6 +9634,7 @@ async fn sync_gate_admits_only_passing_channels() {
             source.url = removed_url;
             Ok(())
         })
+        .await
         .expect("改源");
     let _ = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
         .await
@@ -9754,6 +9758,7 @@ async fn gate_url_change_keeps_removed_result_reason() {
             source.url = changed;
             Ok(())
         })
+        .await
         .expect("改源");
     let _ = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
         .await
@@ -10389,6 +10394,7 @@ async fn sync_guard_pause_clears_after_next_sync() {
             source.url = original_url;
             Ok(())
         })
+        .await
         .expect("还原源");
     let report = tv_buddy::subscription::sync_source(&fixture.state, "gate", false)
         .await
@@ -10606,6 +10612,7 @@ async fn deleting_channel_and_group_clears_quality_results() {
             channel.source_key = "k1".into();
             Ok(())
         })
+        .await
         .expect("改频道");
     let entry = Entry {
         checked_at: 1,

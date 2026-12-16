@@ -71,6 +71,7 @@ pub async fn restore(
     }
     state
         .replace_config(restored.clone())
+        .await
         .map_err(|error| ApiError::internal(format!("写入配置失败: {error:#}")))?;
     state
         .epg_store

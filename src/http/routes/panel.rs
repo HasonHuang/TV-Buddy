@@ -260,7 +260,7 @@ pub async fn put_config(
         return Err(ApiError::bad_request(format!("配置不合法: {err}")));
     }
 
-    let revision = match state.save_config(config, expected) {
+    let revision = match state.save_config(config, expected).await {
         Ok(revision) => revision,
         Err(err) => {
             if let Some(stale) = err.downcast_ref::<config::StaleRevision>() {
@@ -326,7 +326,7 @@ pub async fn reload(
     PanelAuth(_): PanelAuth,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
-    match crate::reload::reload(&state) {
+    match crate::reload::reload(&state).await {
         Ok(true) => Ok(Json(json!({ "ok": true }))),
         Ok(false) => Err(ApiError::internal("数据库里没有配置")),
         Err(error) => Err(ApiError::internal(format!("重载失败: {error:#}"))),

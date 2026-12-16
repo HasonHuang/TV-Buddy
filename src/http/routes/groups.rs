@@ -129,6 +129,7 @@ pub async fn create_group(
             config.groups.push(group);
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     tracing::info!(group = %id, "新建分组");
     Ok(Json(json!({ "ok": true })))
@@ -164,6 +165,7 @@ pub async fn update_group(
             }
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if offline_changed || group_playback_changed {
         state.health.forget_group(&gid);
@@ -215,6 +217,7 @@ pub async fn delete_group(
             config.groups.retain(|item| item.id != gid);
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     state.health.forget_group(&gid);
     state.quality.forget_group(&gid);
@@ -316,6 +319,7 @@ pub async fn create_channel(
             group.channels.push(channel);
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     state.health.forget(&gid, &id);
     state.quality.forget(&gid, &id);
@@ -373,6 +377,7 @@ pub async fn update_channel(
             *slot = updated;
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if offline_changed || upstream_changed || resolver_changed {
         state.health.forget(&gid, &cid);
@@ -412,6 +417,7 @@ pub async fn delete_channel(
             group.channels.retain(|channel| channel.id != cid);
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     state.health.forget(&gid, &cid);
     state.quality.forget(&gid, &cid);
@@ -433,6 +439,7 @@ pub async fn detach_group(
             found = subscription::detach_group(config, &gid);
             Ok((Vec::new(), delete_keys))
         })
+        .await
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
     if !found {
         return Err(ApiError::not_found("Group not found"));
@@ -454,6 +461,7 @@ pub async fn detach_channel(
             found = subscription::detach_channel(config, &gid, &cid);
             Ok((Vec::new(), delete_keys))
         })
+        .await
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
     if !found {
         return Err(ApiError::not_found("Channel not found"));
@@ -463,7 +471,7 @@ pub async fn detach_channel(
 }
 
 /// 导入分组：`force = false` 跳过已存在的 id，`true` 覆盖。
-fn import(
+async fn import(
     state: Arc<AppState>,
     body: Value,
     force: bool,
@@ -539,6 +547,7 @@ fn import(
             }
             Ok((Vec::new(), delete_keys))
         })
+        .await
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
 
     // 覆盖导入可能换掉频道地址。丢掉旧探测结果，按在线处理到下一轮探测。
@@ -561,7 +570,7 @@ pub async fn import_groups(
     Query(params): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    import(state, body, false, include_synced(&params))
+    import(state, body, false, include_synced(&params)).await
 }
 
 /// `POST /api/panel/groups/import/force`——导入分组数组，id 重复的覆盖。
@@ -571,7 +580,7 @@ pub async fn import_groups_force(
     Query(params): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    import(state, body, true, include_synced(&params))
+    import(state, body, true, include_synced(&params)).await
 }
 
 fn include_synced(params: &HashMap<String, String>) -> bool {
@@ -800,6 +809,7 @@ pub async fn import_m3u(
             }
             Ok(())
         })
+        .await
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
 
     // 替换导入会换掉频道地址与设置。丢掉旧探测结果。

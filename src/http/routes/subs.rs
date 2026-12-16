@@ -824,6 +824,7 @@ pub async fn panel_content(
             };
             Ok((Vec::new(), delete_keys))
         })
+        .await
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     tracing::info!(source = %id, channels = count, to_manual, "订阅内容已清理");
     Ok(Json(json!({
@@ -860,6 +861,7 @@ pub async fn panel_backfill_mode(
             modes = result.1;
             Ok(())
         })
+        .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
 
     Ok(Json(json!({

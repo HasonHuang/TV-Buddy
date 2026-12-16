@@ -96,8 +96,8 @@ async fn tick(state: &Arc<AppState>) -> Result<()> {
             }
             match rule.action.as_str() {
                 "record" => create_record_task(state, &rule, channel, programme),
-                "start" => apply_livestream(state, &rule, channel, start, stop, true, now),
-                "stop" => apply_livestream(state, &rule, channel, start, stop, false, now),
+                "start" => apply_livestream(state, &rule, channel, start, stop, true, now).await,
+                "stop" => apply_livestream(state, &rule, channel, start, stop, false, now).await,
                 _ => {}
             }
         }
@@ -185,7 +185,7 @@ fn create_record_task(
     }
 }
 
-fn apply_livestream(
+async fn apply_livestream(
     state: &Arc<AppState>,
     rule: &Rule,
     channel: &crate::config::model::Channel,
@@ -204,16 +204,19 @@ fn apply_livestream(
     }
     let gid = rule.gid.clone();
     let cid = rule.cid.clone();
-    if let Err(error) = state.mutate(|config| {
-        let Some(group) = config.groups.iter_mut().find(|group| group.id == gid) else {
-            return Ok(());
-        };
-        let Some(channel) = group.channels.iter_mut().find(|channel| channel.id == cid) else {
-            return Ok(());
-        };
-        channel.livestream = desired;
-        Ok(())
-    }) {
+    if let Err(error) = state
+        .mutate(|config| {
+            let Some(group) = config.groups.iter_mut().find(|group| group.id == gid) else {
+                return Ok(());
+            };
+            let Some(channel) = group.channels.iter_mut().find(|channel| channel.id == cid) else {
+                return Ok(());
+            };
+            channel.livestream = desired;
+            Ok(())
+        })
+        .await
+    {
         tracing::warn!(%error, "关键字规则切换回看失败");
         return;
     }

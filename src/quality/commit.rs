@@ -1806,12 +1806,13 @@ mod tests {
             Ok(value)
         }
 
-        fn update_config(&self, change: impl FnOnce(&mut Config)) {
+        async fn update_config(&self, change: impl FnOnce(&mut Config)) {
             self.state
                 .mutate_admission(&[], |config| {
                     change(config);
                     Ok(Vec::new())
                 })
+                .await
                 .expect("更新配置");
         }
 
@@ -3031,9 +3032,11 @@ mod tests {
         let measured_at = fixture.now - 2;
         let samples = fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
         let old_fp = samples[0].candidate_fingerprint.clone().expect("旧指纹");
-        fixture.update_config(|config| {
-            config.quality.rules.min_speed_mib = 2.0;
-        });
+        fixture
+            .update_config(|config| {
+                config.quality.rules.min_speed_mib = 2.0;
+            })
+            .await;
         let task = admission_task(&fixture, "s1", "inc", 1);
         let report = commit_single(
             &fixture.state,
@@ -3114,18 +3117,20 @@ mod tests {
             measured_at: fixture.now - 1000,
             ..QualityResult::default()
         });
-        fixture.update_config(|config| {
-            let source = config
-                .playlist
-                .sources
-                .iter_mut()
-                .find(|source| source.id == "s1")
-                .unwrap();
-            source.quality_channels.insert(
-                format!("url:{}", crate::naming::address_hash("http://up/k1.m3u8")),
-                false,
-            );
-        });
+        fixture
+            .update_config(|config| {
+                let source = config
+                    .playlist
+                    .sources
+                    .iter_mut()
+                    .find(|source| source.id == "s1")
+                    .unwrap();
+                source.quality_channels.insert(
+                    format!("url:{}", crate::naming::address_hash("http://up/k1.m3u8")),
+                    false,
+                );
+            })
+            .await;
         let measured_at = fixture.now - 8;
         let samples = fixture.prepare_samples(
             &state,
@@ -3231,9 +3236,11 @@ mod tests {
         let measured_at = fixture.now - 5;
         let samples = fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
         let fingerprint = samples[0].candidate_fingerprint.clone().expect("指纹");
-        fixture.update_config(|config| {
-            config.groups[0].channels[0].url = "http://up/admin.m3u8".into();
-        });
+        fixture
+            .update_config(|config| {
+                config.groups[0].channels[0].url = "http://up/admin.m3u8".into();
+            })
+            .await;
         let task = admission_task(&fixture, "s1", "inc", 1);
         let report = commit_single(
             &fixture.state,
@@ -3375,15 +3382,17 @@ mod tests {
             fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
         let fp1 = samples1[0].candidate_fingerprint.clone().expect("指纹");
         let fp2 = samples2[0].candidate_fingerprint.clone().expect("指纹");
-        fixture.update_config(|config| {
-            let source = config
-                .playlist
-                .sources
-                .iter_mut()
-                .find(|source| source.id == "s2")
-                .unwrap();
-            source.enabled = false;
-        });
+        fixture
+            .update_config(|config| {
+                let source = config
+                    .playlist
+                    .sources
+                    .iter_mut()
+                    .find(|source| source.id == "s2")
+                    .unwrap();
+                source.enabled = false;
+            })
+            .await;
         let mut samples_by_slot = HashMap::new();
         samples_by_slot.insert(SlotKey::Source("s1".into()), samples1);
         samples_by_slot.insert(SlotKey::Source("s2".into()), samples2);
@@ -4198,17 +4207,19 @@ mod tests {
             measured_at,
             true,
         );
-        fixture.update_config(|config| {
-            let group = &mut config.groups[0];
-            group.channels[0].url = "http://up/changed.m3u8".into();
-            group.channels[1].headers = vec![json!({"name": "X-Test", "value": "1"})];
-            group.channels[2].proxy = Some(ProxyCfg {
-                kind: "http".into(),
-                addr: "127.0.0.1:8080".into(),
-                user: None,
-                pass: None,
-            });
-        });
+        fixture
+            .update_config(|config| {
+                let group = &mut config.groups[0];
+                group.channels[0].url = "http://up/changed.m3u8".into();
+                group.channels[1].headers = vec![json!({"name": "X-Test", "value": "1"})];
+                group.channels[2].proxy = Some(ProxyCfg {
+                    kind: "http".into(),
+                    addr: "127.0.0.1:8080".into(),
+                    user: None,
+                    pass: None,
+                });
+            })
+            .await;
         let mut map = HashMap::new();
         map.insert(SlotKey::Source("s1".into()), vec![s1, s2, s3]);
         let (_run_id, report) =

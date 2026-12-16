@@ -3339,6 +3339,7 @@ http://up/new.m3u8\n";
                 });
                 Ok(Vec::new())
             })
+            .await
             .expect("添加手动频道");
         let queue = fixture.state.quality_queue.clone();
         let run_id = format!("run-{}", uuid::Uuid::new_v4());

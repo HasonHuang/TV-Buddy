@@ -841,6 +841,7 @@ pub async fn convert(
     }
     let local = paths::static_path(&format!("/assets/convert/{digest}/index.m3u8"));
     set_asset_map(&state, &url, Some(&local))
+        .await
         .map_err(|error| ApiError::internal(format!("写配置失败: {error:#}")))?;
     Ok(Json(json!({
         "ok": true,
@@ -943,42 +944,49 @@ async fn run_ffmpeg(
     }
 }
 
-fn set_asset_map(state: &Arc<AppState>, url: &str, local: Option<&str>) -> anyhow::Result<()> {
-    state.mutate(|config| {
-        let assets = config
-            .extra
-            .entry("assets".to_string())
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if !assets.is_object() {
-            *assets = serde_json::Value::Object(Default::default());
-        }
-        let table = assets.as_object_mut().expect("assets 表");
-        let map = table
-            .entry("map".to_string())
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if !map.is_object() {
-            *map = serde_json::Value::Object(Default::default());
-        }
-        let map = map.as_object_mut().expect("map 表");
-        match local {
-            Some(local) => {
-                map.insert(
-                    url.to_string(),
-                    serde_json::Value::String(local.to_string()),
-                );
+async fn set_asset_map(
+    state: &Arc<AppState>,
+    url: &str,
+    local: Option<&str>,
+) -> anyhow::Result<()> {
+    state
+        .mutate(|config| {
+            let assets = config
+                .extra
+                .entry("assets".to_string())
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            if !assets.is_object() {
+                *assets = serde_json::Value::Object(Default::default());
             }
-            None => {
-                map.remove(url);
+            let table = assets.as_object_mut().expect("assets 表");
+            let map = table
+                .entry("map".to_string())
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            if !map.is_object() {
+                *map = serde_json::Value::Object(Default::default());
             }
-        }
-        Ok(())
-    })
+            let map = map.as_object_mut().expect("map 表");
+            match local {
+                Some(local) => {
+                    map.insert(
+                        url.to_string(),
+                        serde_json::Value::String(local.to_string()),
+                    );
+                }
+                None => {
+                    map.remove(url);
+                }
+            }
+            Ok(())
+        })
+        .await
 }
 
 async fn remove_asset_url(state: &Arc<AppState>, url: &str) -> Result<Json<Value>, ApiError> {
     let config = state.snapshot();
     let local = config.asset_local(url);
     set_asset_map(state, url, None)
+        .await
         .map_err(|error| ApiError::internal(format!("写配置失败: {error:#}")))?;
     if let Some(local) = local.as_deref() {
         if let Some(relative) = local.strip_prefix("/static/assets/") {

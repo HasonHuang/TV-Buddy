@@ -17,9 +17,38 @@ use crate::{
     config::Config,
     logging::RingBuffer,
     proxy::{AddressCache, SegmentIndex, TtlCache},
+    quality::store::QualityResult,
     stats::Stats,
     watchdog::Watchdog,
 };
+
+/// 配置写入模式。质量联动钩子按模式决定源代次与队列清理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigWriteMode {
+    /// 编辑类写入。按配置差异决定每个源的影响。
+    Edit,
+    /// 整份替换。例如备份恢复。
+    ReplaceAll,
+}
+
+/// 一次配置写入在事务内产生的附加输出。
+#[derive(Debug, Default)]
+pub struct MutationOutput {
+    /// 要写入的质量结果。
+    pub results: Vec<QualityResult>,
+    /// 要删除的质量结果键。
+    pub delete_keys: Vec<String>,
+    /// 要写入质量 meta 的键值。
+    pub meta: Vec<(String, String)>,
+}
+
+/// 保存前的版本检查方式。
+enum RevisionCheck {
+    /// 不检查版本。
+    Skip,
+    /// 按 `save_if_revision` 语义检查。`None` 表示调用方未给出版本。
+    Expected(Option<u64>),
+}
 
 /// 上游请求总超时。
 ///
@@ -324,23 +353,43 @@ impl AppState {
         self.config.load_full()
     }
 
-    /// 从数据库重读并替换快照。写锁内完成，避免与保存交错。
+    /// 从数据库重读并替换快照。
     ///
+    /// 锁顺序：`admission_lock` → `write_lock` → 连接锁。
+    /// 对比内存快照与库内配置，执行替换与质量联动副作用。不写配置行。
     /// 返回 `Ok(false)` 表示库里没有配置。此时保留当前快照。
-    pub fn reload_from_db(&self) -> anyhow::Result<bool> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        match self.config_store.load()? {
-            Some(mut config) => {
-                if crate::sign::needs_secret(&config) {
-                    crate::sign::ensure_secret(&mut config);
-                    let revision = self.config_store.save(&config)?;
-                    config.revision = revision;
-                }
-                self.replace(config);
-                Ok(true)
-            }
-            None => Ok(false),
+    pub async fn reload_from_db(&self) -> anyhow::Result<bool> {
+        let ffprobe_ready = self.ffprobe_ready().await;
+        let _admission = self.admission_lock.lock().await;
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(mut next) = self.config_store.load()? else {
+            return Ok(false);
+        };
+        let old = (*self.snapshot()).clone();
+        let mode = ConfigWriteMode::Edit;
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut out = MutationOutput::default();
+        // 钩子调用点（Task 13）：以 `mode` 对比 `old` 与 `next`，
+        // 调用 quality::hooks::apply_config_effects 并合并副作用到 `out`。
+        // 钩子可以修改 `next`（flush）。
+        let _ = (&old, &mut next, mode, ffprobe_ready, &mut out);
+        for key in &out.delete_keys {
+            self.quality_store.delete_tx(&tx, key)?;
         }
+        self.quality_store.upsert_many_tx(&tx, &out.results)?;
+        for (key, value) in &out.meta {
+            self.quality_store.meta_set_tx(&tx, key, value)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        // 提交后守卫回调调用点（Task 13）：事务已提交且仍持有 admission_lock 时
+        // 调用 quality::hooks::apply_post_commit(self, &effects, &next)。
+        self.replace(next);
+        Ok(true)
     }
 
     /// 选择频道上游客户端。
@@ -507,24 +556,144 @@ impl AppState {
         self.channel_keys.load().contains(key)
     }
 
-    /// 保存整份配置。与 [`AppState::mutate`] 共用写锁，避免并发丢更新。
+    /// 外部配置写入口。锁顺序：`admission_lock` → `write_lock` → 连接锁。
     ///
-    /// `expected` 非零且与库中版本不同时返回 [`crate::config::StaleRevision`]。
-    /// 每次成功写入都自增版本，并返回新值。
-    pub fn save_config(&self, config: Config, expected: Option<u64>) -> anyhow::Result<u64> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (revision, saved) = self.config_store.save_if_revision(&config, expected)?;
+    /// 事务内留出钩子调用点；Task 13 接入 quality::hooks::apply_config_effects。
+    /// 提交后在仍持有 admission_lock 时调用守卫回调取消任务（Task 13 接入）。
+    pub async fn mutate_config_with_hook<F>(
+        &self,
+        mode: ConfigWriteMode,
+        change: F,
+    ) -> anyhow::Result<Vec<QualityResult>>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<MutationOutput>,
+    {
+        // ffprobe 探测属于进程 I/O。取锁前读取，避免持锁等待。
+        let ffprobe_ready = self.ffprobe_ready().await;
+        let _admission = self.admission_lock.lock().await;
+        let (_, results) =
+            self.write_config_inner(mode, ffprobe_ready, RevisionCheck::Skip, change)?;
+        Ok(results)
+    }
+
+    /// 调用方已持有 admission_lock。不取 admission_lock。
+    ///
+    /// 供同步、引擎与提交等内部路径使用。
+    pub fn mutate_config_locked<F>(
+        &self,
+        mode: ConfigWriteMode,
+        change: F,
+    ) -> anyhow::Result<Vec<QualityResult>>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<MutationOutput>,
+    {
+        let ffprobe_ready = self.ffprobe_ready_cached();
+        let (_, results) =
+            self.write_config_inner(mode, ffprobe_ready, RevisionCheck::Skip, change)?;
+        Ok(results)
+    }
+
+    /// 读取已缓存的 ffprobe 可用性。未知或正在更新时返回 `false`。
+    fn ffprobe_ready_cached(&self) -> bool {
+        self.ffprobe_ready
+            .try_read()
+            .ok()
+            .and_then(|guard| *guard)
+            .unwrap_or(false)
+    }
+
+    /// 事务内执行配置写入。调用方持有 `admission_lock`。
+    ///
+    /// 锁顺序：`write_lock` → 连接锁。版本检查与钩子调用点都在事务内。
+    fn write_config_inner<F>(
+        &self,
+        mode: ConfigWriteMode,
+        ffprobe_ready: bool,
+        revision_check: RevisionCheck,
+        change: F,
+    ) -> anyhow::Result<(u64, Vec<QualityResult>)>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<MutationOutput>,
+    {
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db_config = self.config_store.load_tx(&tx)?;
+        // 版本检查必须在闭包、钩子与任何副作用之前完成。
+        if let RevisionCheck::Expected(expected) = revision_check {
+            let current = db_config
+                .as_ref()
+                .map(|config| config.revision)
+                .unwrap_or(0);
+            match expected {
+                Some(expected) if expected == current => {}
+                _ => return Err(anyhow::Error::new(crate::config::StaleRevision(current))),
+            }
+        }
+        let old = match &db_config {
+            Some(config) => config.clone(),
+            None => (*self.snapshot()).clone(),
+        };
+        let mut next = old.clone();
+        let mut out = change(&mut next)?;
+        // 钩子调用点（Task 13）：保存前以 `old`、`next`、`mode`、`ffprobe_ready`
+        // 调用 quality::hooks::apply_config_effects，合并副作用到 `out`。
+        // `next` 可能被钩子修改（flush），保存必须发生在钩子之后。
+        let _ = (&old, mode, ffprobe_ready, &mut out);
+        // 落库只归一化一次。用实际保存的配置替换快照，避免内存与数据库不一致。
+        let (new_revision, saved) = self.config_store.save_tx(&tx, &next)?;
+        for key in &out.delete_keys {
+            self.quality_store.delete_tx(&tx, key)?;
+        }
+        self.quality_store.upsert_many_tx(&tx, &out.results)?;
+        for (key, value) in &out.meta {
+            self.quality_store.meta_set_tx(&tx, key, value)?;
+        }
+        tx.commit()?;
+        // 提交后守卫回调调用点（Task 13）：事务已提交且仍持有 admission_lock 时
+        // 调用 quality::hooks::apply_post_commit(self, &effects, &saved)。
         self.replace(saved);
+        Ok((new_revision, out.results))
+    }
+
+    /// 保存整份配置。与 [`AppState::mutate`] 共用锁顺序，避免并发丢更新。
+    ///
+    /// `expected` 与库中版本不同时返回 [`crate::config::StaleRevision`]。
+    /// 版本检查在钩子与任何副作用之前完成。每次成功写入都自增版本，并返回新值。
+    pub async fn save_config(&self, config: Config, expected: Option<u64>) -> anyhow::Result<u64> {
+        let ffprobe_ready = self.ffprobe_ready().await;
+        let _admission = self.admission_lock.lock().await;
+        let (revision, _) = self.write_config_inner(
+            ConfigWriteMode::Edit,
+            ffprobe_ready,
+            RevisionCheck::Expected(expected),
+            move |next| {
+                *next = config;
+                Ok(MutationOutput::default())
+            },
+        )?;
         Ok(revision)
     }
 
     /// 整份替换配置，跳过 `revision` 校验。用于备份恢复等显式覆盖操作。
     ///
-    /// 与 [`AppState::save_config`] 共用写锁。写入后返回新版本并替换快照。
-    pub fn replace_config(&self, config: Config) -> anyhow::Result<u64> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (revision, saved) = self.config_store.save_full(&config)?;
-        self.replace(saved);
+    /// 与 [`AppState::save_config`] 共用锁顺序，使用 [`ConfigWriteMode::ReplaceAll`]。
+    /// 写入后返回新版本并替换快照。
+    pub async fn replace_config(&self, config: Config) -> anyhow::Result<u64> {
+        let ffprobe_ready = self.ffprobe_ready().await;
+        let _admission = self.admission_lock.lock().await;
+        let (revision, _) = self.write_config_inner(
+            ConfigWriteMode::ReplaceAll,
+            ffprobe_ready,
+            RevisionCheck::Skip,
+            move |next| {
+                *next = config;
+                Ok(MutationOutput::default())
+            },
+        )?;
         Ok(revision)
     }
 
@@ -532,83 +701,123 @@ impl AppState {
     ///
     /// 以数据库为唯一事实源，避免内存态覆盖外部直改
     /// （管理 CLI 也写同一个库）。
-    pub fn mutate<F>(&self, change: F) -> anyhow::Result<()>
+    pub async fn mutate<F>(&self, change: F) -> anyhow::Result<()>
     where
         F: FnOnce(&mut Config) -> anyhow::Result<()>,
     {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // 记录损坏时直接报错，不能用内存快照覆盖掉它。
-        let mut config = match self.config_store.load()? {
-            Some(from_db) => from_db,
-            None => (*self.snapshot()).clone(),
-        };
-        change(&mut config)?;
-        let (_, saved) = self.config_store.save_full(&config)?;
-        self.replace(saved);
+        self.mutate_config_with_hook(ConfigWriteMode::Edit, move |config| {
+            change(config)?;
+            Ok(MutationOutput::default())
+        })
+        .await?;
         Ok(())
     }
 
     /// 改配置并原子写入质量结果。
     ///
     /// 闭包在事务内执行。闭包返回的结果与实际成员变更一起提交。
-    /// 调用方负责先拿 [`AppState::admission_lock`]。
-    pub fn mutate_admission<F>(
+    pub async fn mutate_admission<F>(
         &self,
         meta: &[(String, String)],
         change: F,
-    ) -> anyhow::Result<Vec<crate::quality::store::QualityResult>>
+    ) -> anyhow::Result<Vec<QualityResult>>
     where
-        F: FnOnce(&mut Config) -> anyhow::Result<Vec<crate::quality::store::QualityResult>>,
+        F: FnOnce(&mut Config) -> anyhow::Result<Vec<QualityResult>>,
     {
-        self.mutate_admission_with_delete(meta, &[], change)
+        let meta = meta.to_vec();
+        self.mutate_config_with_hook(ConfigWriteMode::Edit, move |config| {
+            let results = change(config)?;
+            Ok(MutationOutput {
+                results,
+                meta,
+                ..MutationOutput::default()
+            })
+        })
+        .await
     }
 
     /// 同 [`Self::mutate_admission`]，并在同一事务里删除指定结果键。
-    pub fn mutate_admission_with_delete<F>(
+    pub async fn mutate_admission_with_delete<F>(
         &self,
         meta: &[(String, String)],
         delete_keys: &[String],
         change: F,
-    ) -> anyhow::Result<Vec<crate::quality::store::QualityResult>>
+    ) -> anyhow::Result<Vec<QualityResult>>
     where
-        F: FnOnce(&mut Config) -> anyhow::Result<Vec<crate::quality::store::QualityResult>>,
+        F: FnOnce(&mut Config) -> anyhow::Result<Vec<QualityResult>>,
     {
+        let meta = meta.to_vec();
         let delete_keys = delete_keys.to_vec();
-        self.mutate_admission_full(meta, move |config| Ok((change(config)?, delete_keys)))
+        self.mutate_config_with_hook(ConfigWriteMode::Edit, move |config| {
+            let results = change(config)?;
+            Ok(MutationOutput {
+                results,
+                delete_keys,
+                meta,
+            })
+        })
+        .await
     }
 
     /// 同 [`Self::mutate_admission`]，闭包同时返回要删除的结果键。
-    pub fn mutate_admission_full<F>(
+    pub async fn mutate_admission_full<F>(
         &self,
         meta: &[(String, String)],
         change: F,
-    ) -> anyhow::Result<Vec<crate::quality::store::QualityResult>>
+    ) -> anyhow::Result<Vec<QualityResult>>
     where
-        F: FnOnce(
-            &mut Config,
-        )
-            -> anyhow::Result<(Vec<crate::quality::store::QualityResult>, Vec<String>)>,
+        F: FnOnce(&mut Config) -> anyhow::Result<(Vec<QualityResult>, Vec<String>)>,
     {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
-        let mut config = match self.config_store.load_tx(&tx)? {
-            Some(from_db) => from_db,
-            None => (*self.snapshot()).clone(),
-        };
-        let (results, delete_keys) = change(&mut config)?;
-        // 落库只归一化一次。用实际保存的配置替换快照，避免内存与数据库不一致。
-        let (_, saved) = self.config_store.save_tx(&tx, &config)?;
-        for key in &delete_keys {
-            self.quality_store.delete_tx(&tx, key)?;
-        }
-        self.quality_store.upsert_many_tx(&tx, &results)?;
-        for (key, value) in meta {
-            self.quality_store.meta_set_tx(&tx, key, value)?;
-        }
-        tx.commit()?;
-        self.replace(saved);
-        Ok(results)
+        let meta = meta.to_vec();
+        self.mutate_config_with_hook(ConfigWriteMode::Edit, move |config| {
+            let (results, delete_keys) = change(config)?;
+            Ok(MutationOutput {
+                results,
+                delete_keys,
+                meta,
+            })
+        })
+        .await
+    }
+
+    /// 调用方已持有 admission_lock。不取 admission_lock。
+    pub fn mutate_admission_locked<F>(
+        &self,
+        meta: &[(String, String)],
+        change: F,
+    ) -> anyhow::Result<Vec<QualityResult>>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<Vec<QualityResult>>,
+    {
+        let meta = meta.to_vec();
+        self.mutate_config_locked(ConfigWriteMode::Edit, move |config| {
+            let results = change(config)?;
+            Ok(MutationOutput {
+                results,
+                meta,
+                ..MutationOutput::default()
+            })
+        })
+    }
+
+    /// 同 [`Self::mutate_admission_full`]，调用方已持有 admission_lock。
+    pub fn mutate_admission_full_locked<F>(
+        &self,
+        meta: &[(String, String)],
+        change: F,
+    ) -> anyhow::Result<Vec<QualityResult>>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<(Vec<QualityResult>, Vec<String>)>,
+    {
+        let meta = meta.to_vec();
+        self.mutate_config_locked(ConfigWriteMode::Edit, move |config| {
+            let (results, delete_keys) = change(config)?;
+            Ok(MutationOutput {
+                results,
+                delete_keys,
+                meta,
+            })
+        })
     }
 
     /// 提交质量结果与 meta，不改配置，但与配置写入共用写锁。
@@ -732,8 +941,8 @@ mod tests {
     }
 
     /// 内存快照必须与落库结果一致：不安全组合在替换前也已修复。
-    #[test]
-    fn mutate_admission_replaces_normalized_config() {
+    #[tokio::test]
+    async fn mutate_admission_replaces_normalized_config() {
         let (state, dir) = test_state();
         state
             .mutate_admission_full(&[], |config| {
@@ -758,6 +967,7 @@ mod tests {
                 });
                 Ok((Vec::new(), Vec::new()))
             })
+            .await
             .unwrap();
         let snapshot = state.snapshot();
         let group = snapshot.group("g").expect("分组");
@@ -765,8 +975,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn mutate_admission_commits_config_and_results() {
+    #[tokio::test]
+    async fn mutate_admission_commits_config_and_results() {
         let (state, dir) = test_state();
         let item = QualityResult {
             key: "sync:s:c".into(),
@@ -781,6 +991,7 @@ mod tests {
                 });
                 Ok(vec![item])
             })
+            .await
             .unwrap();
         assert_eq!(written.len(), 1);
         assert!(state.snapshot().group("g").is_some());
@@ -796,8 +1007,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn mutate_admission_rolls_back_on_closure_error() {
+    #[tokio::test]
+    async fn mutate_admission_rolls_back_on_closure_error() {
         let (state, dir) = test_state();
         let error = state
             .mutate_admission(&[], |config| {
@@ -807,14 +1018,15 @@ mod tests {
                 });
                 anyhow::bail!("stop");
             })
+            .await
             .unwrap_err();
         assert!(error.to_string().contains("stop"));
         assert!(state.snapshot().group("g").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn mutate_admission_rolls_back_on_invalid_config() {
+    #[tokio::test]
+    async fn mutate_admission_rolls_back_on_invalid_config() {
         let (state, dir) = test_state();
         let error = state
             .mutate_admission(&[], |config| {
@@ -824,6 +1036,7 @@ mod tests {
                     ..QualityResult::default()
                 }])
             })
+            .await
             .unwrap_err();
         assert!(!error.to_string().is_empty());
         assert!(state.quality_store.get("sync:s:c").unwrap().is_none());
@@ -919,5 +1132,175 @@ mod tests {
     fn ffprobe_version_marker_is_required() {
         assert!(ffprobe_version_ok(b"ffprobe version 6.1"));
         assert!(!ffprobe_version_ok(b"ffmpeg version 6.1"));
+    }
+
+    #[tokio::test]
+    async fn mutate_config_with_hook_waits_for_admission_lock() {
+        let (state, dir) = test_state();
+        // 预热 ffprobe 缓存，避免把首次探测耗时算进等待窗口。
+        let _ = state.ffprobe_ready().await;
+        let guard = state.admission_lock.clone().lock_owned().await;
+        let task_state = state.clone();
+        let mut handle = tokio::spawn(async move {
+            task_state
+                .mutate(|config| {
+                    config.groups.push(Group {
+                        id: "g".into(),
+                        ..Group::default()
+                    });
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !handle.is_finished(),
+            "持有 admission_lock 时写配置必须等待"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .expect("释放锁后应完成")
+            .expect("任务未 panic")
+            .expect("写配置成功");
+        assert!(state.snapshot().group("g").is_some());
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(saved.group("g").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_config_locked_does_not_wait_for_admission_lock() {
+        let (state, dir) = test_state();
+        let _guard = state.admission_lock.lock().await;
+        state
+            .mutate_config_locked(ConfigWriteMode::Edit, |config| {
+                config.groups.push(Group {
+                    id: "locked".into(),
+                    ..Group::default()
+                });
+                Ok(MutationOutput::default())
+            })
+            .unwrap();
+        assert!(state.snapshot().group("locked").is_some());
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(saved.group("locked").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn save_config_revision_conflict_leaves_database_unchanged() {
+        let (state, dir) = test_state();
+        let before = state.config_store.load().unwrap().expect("初始配置");
+        // 种子 pending 与结果，确认版本冲突不改动质量数据。
+        {
+            let mut conn = state.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            crate::quality::task_store::TaskStore::replace_source_pending_tx(
+                &tx,
+                "s1",
+                &[crate::quality::task_store::NewPending {
+                    source_id: "s1".into(),
+                    incarnation: "inc".into(),
+                    generation: 1,
+                    kind: crate::quality::identity::PendingKind::New,
+                    existing_gid: String::new(),
+                    existing_cid: String::new(),
+                    existing_key: String::new(),
+                    existing_url_hash: String::new(),
+                    planned_key: "k1".into(),
+                    candidate_fingerprint: "fp".into(),
+                    payload_version: 1,
+                    payload: "{}".into(),
+                    plan_hash: "plan".into(),
+                    state: crate::quality::task_store::PendingState::AwaitingProbe,
+                    attempts: 0,
+                    guard_scope: crate::quality::task_store::GuardScope::Source,
+                    next_due: 0,
+                }],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "sync:s1:k1".into(),
+                action: "admitted".into(),
+                ..QualityResult::default()
+            })
+            .unwrap();
+        let mut next = before.clone();
+        next.server.bind = "127.0.0.1:1".into();
+        let stale = state
+            .save_config(next, Some(before.revision + 1))
+            .await
+            .unwrap_err();
+        assert!(stale
+            .downcast_ref::<crate::config::StaleRevision>()
+            .is_some());
+        let after = state.config_store.load().unwrap().expect("库内配置");
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.server.bind, before.server.bind);
+        assert_eq!(state.snapshot().server.bind, before.server.bind);
+        let pending = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].planned_key, "k1");
+        assert!(state.quality_store.get("sync:s1:k1").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_mutations_serialize_without_lost_update() {
+        let (state, dir) = test_state();
+        let before = state
+            .config_store
+            .load()
+            .unwrap()
+            .expect("初始配置")
+            .revision;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let first = {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                state
+                    .mutate(|config| {
+                        config.groups.push(Group {
+                            id: "a".into(),
+                            ..Group::default()
+                        });
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        let second = {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                state
+                    .mutate(|config| {
+                        config.groups.push(Group {
+                            id: "b".into(),
+                            ..Group::default()
+                        });
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let snapshot = state.snapshot();
+        assert!(snapshot.group("a").is_some());
+        assert!(snapshot.group("b").is_some());
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(saved.group("a").is_some());
+        assert!(saved.group("b").is_some());
+        assert_eq!(saved.revision, before + 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

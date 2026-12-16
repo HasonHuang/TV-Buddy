@@ -218,6 +218,7 @@ pub async fn livestream_switch(
             found = true;
             Ok(())
         })
+        .await
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     if !found {
         return Err(ApiError::not_found("Channel not found"));

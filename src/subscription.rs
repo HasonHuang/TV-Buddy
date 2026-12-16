@@ -1824,7 +1824,7 @@ pub async fn sync_locked(
 
     let expected = source.clone();
     let mut applied: Option<ApplyStats> = None;
-    let result = state.mutate_admission(&[], |config| {
+    let result = state.mutate_admission_locked(&[], |config| {
         if config.revision != revision {
             bail!("配置已变更，下一轮重试");
         }

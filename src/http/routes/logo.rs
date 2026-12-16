@@ -288,6 +288,7 @@ pub async fn apply(
             );
             Ok(())
         })
+        .await
         .map_err(|error| {
             let message = format!("{error:#}");
             if message.contains("not found") {

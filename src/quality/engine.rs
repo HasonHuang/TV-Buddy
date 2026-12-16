@@ -575,7 +575,7 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
         })?
     } else {
         let mut accepted = Vec::new();
-        state.mutate_admission(&meta, |config| {
+        state.mutate_admission_locked(&meta, |config| {
             for removal in &removals {
                 if removal_allowed(config, removal) {
                     if let Some(group) = config.group_mut(&removal.gid) {

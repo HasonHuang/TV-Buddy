@@ -64,6 +64,7 @@ pub async fn update(
             config.playlist = cfg.clone();
             Ok(())
         })
+        .await
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     for id in entered_sync {
         state.sources.update_status(&id, |status| {
@@ -96,6 +97,7 @@ pub async fn update_settings(
             apply_global_settings(&mut config.playlist, &cfg);
             Ok(())
         })
+        .await
         .map_err(map_internal)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -149,6 +151,7 @@ pub async fn create_source(
             config.playlist.sources.push(source.clone());
             Ok(())
         })
+        .await
         .map_err(map_internal)?;
     Ok(Json(json!({ "ok": true, "source": source })))
 }
@@ -266,6 +269,7 @@ pub async fn update_source(
             }
             Ok((Vec::new(), delete_keys))
         })
+        .await
         .map_err(map_internal)?;
     for (gid, cid) in forget_channels {
         state.quality.forget(&gid, &cid);
@@ -409,6 +413,7 @@ pub async fn disable_source(
             }
             Ok(results)
         })
+        .await
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     if !keep_channels {
         for (gid, _, cid, _, _, _, _) in removed {
@@ -450,6 +455,7 @@ pub async fn enable_source(
             source.enabled = true;
             Ok(())
         })
+        .await
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     let queued = source.mode == "sync";
     if queued {
@@ -581,6 +587,7 @@ pub async fn delete_source(
             }
             Ok((results, delete_keys))
         })
+        .await
         .map_err(map_internal)?;
     state.sources.update_status(&id, clear_gate);
     state.preview_snapshots.clear_source(&id);
