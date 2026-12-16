@@ -1110,6 +1110,10 @@ pub struct QualityCfg {
     pub gate_time_budget_secs: u64,
     pub timeout_secs: u64,
     pub concurrency: u32,
+    /// 同时处理的槽任务数。默认 2，范围 1–8。
+    pub worker_count: u32,
+    /// 队列回滚开关。当前默认关闭。
+    pub queue_enabled: bool,
     pub speed_timeout_secs: u64,
     /// 启用 ffprobe 分辨率识别。只在完整档生效。
     pub ffprobe: bool,
@@ -1151,6 +1155,8 @@ impl Default for QualityCfg {
             gate_time_budget_secs: 0,
             timeout_secs: 10,
             concurrency: 2,
+            worker_count: 2,
+            queue_enabled: false,
             speed_timeout_secs: 10,
             ffprobe: false,
             ffprobe_timeout_secs: 5,

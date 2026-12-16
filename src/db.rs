@@ -161,7 +161,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
              rule_hash TEXT NOT NULL DEFAULT '',
              run_id TEXT NOT NULL DEFAULT '',
              updated_at_ms BIGINT NOT NULL,
-             url TEXT NOT NULL DEFAULT ''
+             url TEXT NOT NULL DEFAULT '',
+             measured_at INTEGER,
+             cached INTEGER NOT NULL DEFAULT 0,
+             source_generation INTEGER NOT NULL DEFAULT 0,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             guard_scope TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS quality_results_checked_idx
              ON quality_results (checked_at);
@@ -173,11 +178,105 @@ fn init_schema(conn: &Connection) -> Result<()> {
              key TEXT PRIMARY KEY NOT NULL,
              value TEXT NOT NULL,
              updated_at_ms BIGINT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS quality_pending (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_id TEXT NOT NULL,
+             incarnation TEXT NOT NULL,
+             generation INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             existing_gid TEXT NOT NULL DEFAULT '',
+             existing_cid TEXT NOT NULL DEFAULT '',
+             existing_key TEXT NOT NULL DEFAULT '',
+             existing_url_hash TEXT NOT NULL DEFAULT '',
+             planned_key TEXT NOT NULL,
+             candidate_fingerprint TEXT NOT NULL,
+             payload_version INTEGER NOT NULL DEFAULT 1,
+             payload TEXT NOT NULL,
+             plan_hash TEXT NOT NULL,
+             state TEXT NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             guard_scope TEXT NOT NULL DEFAULT 'source',
+             next_due INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS quality_pending_identity
+             ON quality_pending(source_id, incarnation, kind,
+                                existing_gid, existing_cid, planned_key);
+         CREATE INDEX IF NOT EXISTS quality_pending_due
+             ON quality_pending(state, next_due);
+         CREATE INDEX IF NOT EXISTS quality_pending_source
+             ON quality_pending(source_id, state);
+         CREATE TABLE IF NOT EXISTS quality_ledger (
+             source_id TEXT NOT NULL,
+             incarnation TEXT NOT NULL,
+             candidate_fingerprint TEXT NOT NULL,
+             source_key TEXT NOT NULL,
+             url_hash TEXT NOT NULL,
+             rule_hash TEXT NOT NULL,
+             probe_fingerprint TEXT NOT NULL,
+             status TEXT NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             checked_at INTEGER NOT NULL,
+             next_check_at INTEGER NOT NULL,
+             measurement TEXT NOT NULL,
+             PRIMARY KEY (source_id, incarnation, candidate_fingerprint)
+         );
+         CREATE INDEX IF NOT EXISTS quality_ledger_prune ON quality_ledger(checked_at);
+         CREATE TABLE IF NOT EXISTS quality_source_state (
+             source_id TEXT PRIMARY KEY,
+             incarnation TEXT NOT NULL,
+             generation INTEGER NOT NULL,
+             plan_hash TEXT NOT NULL DEFAULT '',
+             resync_due INTEGER NOT NULL DEFAULT 0,
+             recovery_attempts INTEGER NOT NULL DEFAULT 0,
+             recovery_next_due INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
          );",
     )
     .context("建表失败")?;
     // 旧库补列。已有该列时跳过。
     ensure_column(conn, "quality_results", "url", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "quality_results", "measured_at", "INTEGER")?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "cached",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "source_generation",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "attempts",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "guard_scope",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    backfill_quality_results(conn)?;
+    Ok(())
+}
+
+/// 回填旧结果行的新列。
+///
+/// 旧行没有测量时间。代次为 0。判定范围按单源处理。
+fn backfill_quality_results(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE quality_results
+         SET measured_at = checked_at, cached = 0, source_generation = 0,
+             attempts = 0, guard_scope = 'source'
+         WHERE measured_at IS NULL",
+    )
+    .context("回填 quality_results 失败")?;
     Ok(())
 }
 
@@ -264,5 +363,83 @@ mod tests {
             .any(|message| message.contains("sudo chown -R 10001:10001 <宿主目录>")));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quality_queue_schema_created() {
+        let dir = temp_dir();
+        let conn = connect(&dir.join("db.sqlite")).expect("打开");
+        let conn = conn.lock().expect("锁");
+        for table in ["quality_pending", "quality_ledger", "quality_source_state"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "缺表 {table}");
+        }
+        for index in [
+            "quality_pending_identity",
+            "quality_pending_due",
+            "quality_pending_source",
+            "quality_ledger_prune",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "缺索引 {index}");
+        }
+    }
+
+    #[test]
+    fn quality_results_columns_added_and_backfilled() {
+        let dir = temp_dir();
+        let path = dir.join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE quality_results (
+                    key TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL,
+                    source_id TEXT NOT NULL DEFAULT '', source_key TEXT NOT NULL DEFAULT '',
+                    gid TEXT NOT NULL DEFAULT '', cid TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+                    target_group TEXT NOT NULL DEFAULT '', url_hash TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL, reason TEXT NOT NULL, ok INTEGER NOT NULL DEFAULT 0,
+                    delay_ms INTEGER, speed_kib INTEGER, width INTEGER, height INTEGER,
+                    http_status INTEGER, checked_at INTEGER NOT NULL,
+                    next_check_at INTEGER NOT NULL DEFAULT 0, first_fail_at INTEGER,
+                    rule_hash TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+                    updated_at_ms BIGINT NOT NULL, url TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO quality_results (key, scope, action, reason, checked_at, updated_at_ms)
+                VALUES ('k1', 'sync', 'admitted', 'pass', 100, 1);",
+            )
+            .unwrap();
+        }
+        let conn = connect(&path).unwrap();
+        connect(&path).expect("重复打开幂等");
+        let conn = conn.lock().unwrap();
+        let row: (i64, i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT measured_at, cached, source_generation, attempts, guard_scope
+                 FROM quality_results WHERE key = 'k1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, (100, 0, 0, 0, "source".into()));
     }
 }

@@ -175,6 +175,9 @@ fn validate_quality(quality: &crate::config::model::QualityCfg) -> anyhow::Resul
     if !(1..=32).contains(&quality.concurrency) {
         bail!("quality.concurrency 必须在 1–32 之间");
     }
+    if !(1..=8).contains(&quality.worker_count) {
+        bail!("quality.worker_count 必须在 1–8 之间");
+    }
     if !(1..=120).contains(&quality.timeout_secs) {
         bail!("quality.timeout_secs 必须在 1–120 之间");
     }
@@ -883,5 +886,19 @@ mod tests {
             validate(&config).is_err(),
             "跨层组合后 min 大于 max 必须拒绝"
         );
+    }
+
+    #[test]
+    fn quality_runtime_defaults_and_bounds() {
+        let config = crate::config::model::Config::default();
+        assert_eq!(config.quality.worker_count, 2);
+        assert!(!config.quality.queue_enabled);
+        let mut bad = config.clone();
+        bad.quality.worker_count = 0;
+        assert!(crate::config::validate(&bad).is_err());
+        bad.quality.worker_count = 9;
+        assert!(crate::config::validate(&bad).is_err());
+        bad.quality.worker_count = 8;
+        assert!(crate::config::validate(&bad).is_ok());
     }
 }
