@@ -115,6 +115,19 @@ impl QualityStore {
         .map_err(Into::into)
     }
 
+    /// 某源全部结果里的最大源代次。没有结果时返回 0。
+    pub fn max_source_generation(&self, source_id: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let value: Option<i64> = conn.query_row(
+            "SELECT MAX(source_generation) FROM quality_results WHERE source_id = ?1",
+            params![source_id],
+            |row| row.get(0),
+        )?;
+        Ok(value
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0))
+    }
+
     pub fn list(&self, filter: &QualityFilter) -> Result<(usize, Vec<QualityResult>)> {
         let (where_sql, values) = filter_sql(filter);
         let limit = if filter.limit == 0 {

@@ -794,8 +794,10 @@ fn memo_fingerprint(url: &str, candidate: &Candidate, mode: ProbeMode) -> u64 {
 /// Host 缓存 key 的域分隔与版本前缀。
 const HOST_CACHE_KEY_DOMAIN: &str = "quality-host-cache:v1";
 
-/// Host 缓存键。输入 origin（scheme/host/port）、实际档位、分辨率上限、
-/// 全部探测限制（不含 `ffprobe_path`）、规范化请求头与代理身份。
+/// Host 缓存键。输入 origin（scheme/host/port）、URL 鉴权身份、实际档位、
+/// 分辨率上限、全部探测限制（不含 `ffprobe_path`）、规范化请求头与代理身份。
+///
+/// 鉴权字段逐项长度前缀编码，不记录也不输出原始值。
 fn host_cache_key(candidate: &Candidate, prepared: &PreparedProbe) -> Option<String> {
     let parsed = url::Url::parse(&prepared.probe_url).ok()?;
     let host = parsed.host_str()?;
@@ -803,6 +805,8 @@ fn host_cache_key(candidate: &Candidate, prepared: &PreparedProbe) -> Option<Str
     builder.push(parsed.scheme());
     builder.push(host);
     builder.push(parsed.port_or_known_default().unwrap_or(0).to_be_bytes());
+    builder.push(parsed.username());
+    builder.push(parsed.password().unwrap_or(""));
     cache::push_probe_mode(&mut builder, prepared.mode);
     cache::push_max_resolution_px(&mut builder, candidate.rules.max_resolution_px);
     cache::push_probe_limits(&mut builder, &prepared.limits);
@@ -1487,9 +1491,31 @@ mod tests {
         assert_eq!(
             host_cache_key(&base, &prepared).expect("Host key").as_str(),
             concat!(
-                "2c4c52c8", "c4917575", "5eca7180", "84d9fa88", "fd4512bd", "2fe76de4", "8d0dc778",
-                "1b3aa388"
+                "206c36a8", "4cc7425b", "4ff64b48", "1c5aecb7", "5e9977d9", "e011bcb0", "a9c51cfe",
+                "0254cdaa"
             )
+        );
+    }
+
+    #[test]
+    fn host_cache_key_distinguishes_url_credentials() {
+        let key = |url: &str| prepared_for_url(url).host_key.expect("Host key 应存在");
+        let plain = key("http://up/live.m3u8");
+        let left = key("http://alice:pw-a@up/live.m3u8");
+        let other_pass = key("http://alice:pw-b@up/live.m3u8");
+        let other_user = key("http://bob:pw-a@up/live.m3u8");
+        assert_eq!(
+            left,
+            key("http://alice:pw-a@up/live.m3u8"),
+            "相同 URL 鉴权身份稳定"
+        );
+        assert_ne!(plain, left, "URL 鉴权身份必须进入 Host key");
+        assert_ne!(left, other_pass, "URL 密码不同不得共享 Host 测量");
+        assert_ne!(left, other_user, "URL 用户名不同不得共享 Host 测量");
+        assert_eq!(
+            left,
+            key("http://alice:pw-a@up/other.m3u8"),
+            "同 host 同鉴权的路径不计"
         );
     }
 

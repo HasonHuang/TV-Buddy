@@ -501,6 +501,36 @@ impl TaskStore {
         }
     }
 
+    /// 只提升源代次到给定下限，并同步保留 pending 行代次。
+    ///
+    /// 源状态不存在或当前代次已经不低于下限时返回 `Ok(false)`。
+    pub fn raise_source_generation(
+        &self,
+        source_id: &str,
+        generation: u64,
+        now: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut state) = source_state_conn(&tx, source_id)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if state.generation >= generation {
+            tx.commit()?;
+            return Ok(false);
+        }
+        state.generation = generation;
+        state.updated_at = now;
+        Self::put_source_state_tx(&tx, &state)?;
+        tx.execute(
+            "UPDATE quality_pending SET generation = ?1 WHERE source_id = ?2",
+            params![i64::try_from(generation).unwrap_or(i64::MAX), source_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn ledger_prune_batch(&self, cutoff: i64, limit: usize) -> Result<usize> {
         let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);

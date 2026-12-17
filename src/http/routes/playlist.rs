@@ -331,6 +331,7 @@ pub async fn disable_source(
         .get("keep_channels")
         .and_then(Value::as_bool)
         .ok_or_else(|| ApiError::bad_request("keep_channels 必须是布尔值"))?;
+    let _admission = state.admission_lock.lock().await;
     let snapshot = state.snapshot();
     if !snapshot
         .playlist
@@ -367,13 +368,20 @@ pub async fn disable_source(
                 })
         })
         .collect();
-    let results: Vec<_> = if keep_channels {
-        Vec::new()
+    let now = crate::schedule::now_epoch();
+    let (generation, results) = if keep_channels {
+        (None, Vec::new())
     } else {
-        removed
+        // 停用事件使源代次递增；结果代次必须高于旧结果才能覆盖旧准入行。
+        let prior = state.task_store.source_generation_for(&id);
+        let max_existing = state
+            .quality_store
+            .max_source_generation(&id)
+            .map_err(map_internal)?;
+        let generation = prior.max(max_existing).saturating_add(1);
+        let results = removed
             .iter()
             .map(|(gid, group_name, cid, name, source_key, url_hash, url)| {
-                let checked_at = crate::schedule::now_epoch();
                 crate::quality::store::QualityResult {
                     key: format!("sync:{id}:{source_key}"),
                     scope: "sync".into(),
@@ -388,19 +396,20 @@ pub async fn disable_source(
                     action: "removed".into(),
                     reason: "source_disabled".into(),
                     ok: false,
-                    checked_at,
-                    measured_at: checked_at,
+                    checked_at: now,
+                    measured_at: now,
                     cached: false,
-                    source_generation: 0,
+                    source_generation: generation,
                     attempts: 0,
                     guard_scope: "source".into(),
                     ..Default::default()
                 }
             })
-            .collect()
+            .collect();
+        (Some(generation), results)
     };
     state
-        .mutate_admission(&[], |config| {
+        .mutate_admission_locked(&[], |config| {
             let source = config
                 .playlist
                 .sources
@@ -413,8 +422,13 @@ pub async fn disable_source(
             }
             Ok(results)
         })
-        .await
-        .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+        .map_err(map_internal)?;
+    if let Some(generation) = generation {
+        state
+            .task_store
+            .raise_source_generation(&id, generation, now)
+            .map_err(map_internal)?;
+    }
     if !keep_channels {
         for (gid, _, cid, _, _, _, _) in removed {
             state.quality.forget(&gid, &cid);
@@ -492,6 +506,7 @@ pub async fn delete_source(
     let keep = params
         .get("keep_content")
         .map(|value| !(value == "0" || value == "false"));
+    let _admission = state.admission_lock.lock().await;
     let snapshot = state.snapshot();
     if !snapshot.playlist.sources.iter().any(|item| item.id == id) {
         return Err(ApiError::not_found("订阅源不存在"));
@@ -501,9 +516,20 @@ pub async fn delete_source(
         return Err(content_exists(content));
     }
     let to_manual = keep.unwrap_or(true);
+    let removal_generation = if to_manual {
+        0
+    } else {
+        // 源删除同样使代次前移，保证写出的 source_removed 覆盖旧队列结果。
+        let prior = state.task_store.source_generation_for(&id);
+        let max_existing = state
+            .quality_store
+            .max_source_generation(&id)
+            .map_err(map_internal)?;
+        prior.max(max_existing).saturating_add(1)
+    };
     let mut detached = 0;
     state
-        .mutate_admission_full(&[], |config| {
+        .mutate_admission_full_locked(&[], |config| {
             let now = crate::schedule::now_epoch();
             let channels: Vec<(String, String, String, String, String, String, String)> = config
                 .groups
@@ -578,7 +604,7 @@ pub async fn delete_source(
                         checked_at: now,
                         measured_at: now,
                         cached: false,
-                        source_generation: 0,
+                        source_generation: removal_generation,
                         attempts: 0,
                         guard_scope: "source".into(),
                         ..Default::default()
@@ -587,7 +613,6 @@ pub async fn delete_source(
             }
             Ok((results, delete_keys))
         })
-        .await
         .map_err(map_internal)?;
     state.sources.update_status(&id, clear_gate);
     state.preview_snapshots.clear_source(&id);
@@ -629,4 +654,247 @@ fn normalize_source(source: &mut PlaylistSource) -> Result<(), ApiError> {
 
 fn map_internal(error: anyhow::Error) -> ApiError {
     ApiError::internal(format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, path::PathBuf, sync::Arc};
+
+    use axum::extract::{Path, Query, State};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        config::model::{Channel, Config, Group, PlaylistSource},
+        quality::{
+            admission::url_hash_hex,
+            store::QualityResult,
+            task_store::{SourceState, TaskStore},
+        },
+    };
+
+    struct Fixture {
+        state: Arc<AppState>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let dir = std::env::temp_dir().join(format!("tvb-playlist-{}", uuid::Uuid::new_v4()));
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            name: "上游".into(),
+            url: "http://up/list.m3u8".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "分组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "分组".into(),
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道".into(),
+                url: "http://up/c1.m3u8".into(),
+                source_id: "s1".into(),
+                source_key: "k1".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        Fixture { state, dir }
+    }
+
+    fn seed_source_state(state: &AppState, generation: u64) {
+        let config = state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("源");
+        let plan_hash = crate::quality::identity::plan_hash(&config, source);
+        let now = crate::schedule::now_epoch();
+        state
+            .task_store
+            .with_tx(|tx| {
+                TaskStore::put_source_state_tx(
+                    tx,
+                    &SourceState {
+                        source_id: "s1".into(),
+                        incarnation: "inc".into(),
+                        generation,
+                        plan_hash,
+                        resync_due: 0,
+                        recovery_attempts: 0,
+                        recovery_next_due: 0,
+                        updated_at: now,
+                    },
+                )
+            })
+            .expect("写入源状态");
+    }
+
+    fn seed_admitted_result(state: &AppState, generation: u64, checked_at: i64) {
+        let url = "http://up/c1.m3u8";
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "sync:s1:k1".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "k1".into(),
+                gid: "g1".into(),
+                cid: "c1".into(),
+                name: "频道".into(),
+                target_group: "分组".into(),
+                url_hash: url_hash_hex(url),
+                url: url.into(),
+                action: "admitted".into(),
+                reason: "pass".into(),
+                ok: true,
+                checked_at,
+                measured_at: checked_at,
+                source_generation: generation,
+                guard_scope: "source".into(),
+                ..QualityResult::default()
+            })
+            .expect("写入旧结果");
+    }
+
+    #[tokio::test]
+    async fn disable_source_removal_supersedes_generation() {
+        let fixture = fixture();
+        let state = fixture.state.clone();
+        let old = crate::schedule::now_epoch() - 60;
+        // 只播种旧代次结果，验证补出的代次仍能覆盖旧队列行。
+        seed_admitted_result(&state, 2, old);
+
+        let response = disable_source(
+            PanelAuth("token".into()),
+            State(state.clone()),
+            Path("s1".into()),
+            Json(json!({ "keep_channels": false })),
+        )
+        .await
+        .expect("停用源");
+        assert_eq!(response.0["ok"], true);
+        assert!(!state.snapshot().playlist.sources[0].enabled);
+        assert!(state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.source_id != "s1"));
+        let result = state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("读取结果")
+            .expect("结果仍存在");
+        assert_eq!(result.action, "removed");
+        assert_eq!(result.reason, "source_disabled");
+        assert_eq!(result.source_generation, 3);
+        assert_eq!(state.task_store.source_generation_for("s1"), 3);
+    }
+
+    #[tokio::test]
+    async fn delete_source_removal_supersedes_generation() {
+        let fixture = fixture();
+        let state = fixture.state.clone();
+        let old = crate::schedule::now_epoch() - 60;
+        seed_source_state(&state, 2);
+        seed_admitted_result(&state, 2, old);
+
+        let mut params = HashMap::new();
+        params.insert("keep_content".to_string(), "0".to_string());
+        let _ = delete_source(
+            PanelAuth("token".into()),
+            State(state.clone()),
+            Path("s1".into()),
+            Query(params),
+        )
+        .await
+        .expect("删除源");
+        assert!(state
+            .snapshot()
+            .playlist
+            .sources
+            .iter()
+            .all(|source| source.id != "s1"));
+        assert!(state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.source_id != "s1"));
+        let result = state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("读取结果")
+            .expect("removal 结果应 supersede 旧准入行");
+        assert_eq!(result.action, "source_removed");
+        assert_eq!(result.reason, "source_removed");
+        assert!(result.source_generation > 2, "代次必须高于旧队列行");
+        assert!(state.task_store.source_state("s1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_source_detach_visible_manual_result() {
+        let fixture = fixture();
+        let state = fixture.state.clone();
+        let old = crate::schedule::now_epoch() - 60;
+        seed_source_state(&state, 2);
+        seed_admitted_result(&state, 2, old);
+
+        let mut params = HashMap::new();
+        params.insert("keep_content".to_string(), "1".to_string());
+        let _ = delete_source(
+            PanelAuth("token".into()),
+            State(state.clone()),
+            Path("s1".into()),
+            Query(params),
+        )
+        .await
+        .expect("删除源并转手工");
+        let config = state.snapshot();
+        let channel = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.id == "c1")
+            .expect("频道保留为手工");
+        assert!(channel.source_id.is_empty());
+        assert!(
+            state.quality_store.get("sync:s1:k1").unwrap().is_none(),
+            "转手工应清理旧同步结果键"
+        );
+        let manual = state
+            .quality_store
+            .get("channel:g1/c1")
+            .expect("读取手工结果")
+            .expect("手工 kept 结果可见");
+        assert_eq!(manual.action, "kept");
+        assert_eq!(manual.reason, "source_removed");
+        assert_eq!(manual.scope, "manual");
+        assert_eq!(manual.source_generation, 0);
+    }
 }

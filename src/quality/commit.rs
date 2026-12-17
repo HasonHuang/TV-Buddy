@@ -147,6 +147,8 @@ struct ProcessOutput {
     stats: TaskStats,
     samples: Vec<SampleSummary>,
     manual_entries: Vec<(String, String, Entry)>,
+    guard_tripped: bool,
+    guard_sources: Vec<String>,
 }
 
 struct ValidationCtx<'a> {
@@ -239,6 +241,12 @@ pub async fn commit_single(
     });
     match result {
         Ok(mut output) => {
+            apply_guard_source_status(
+                &state.sources,
+                &output.guard_sources,
+                output.guard_tripped,
+                now,
+            );
             for (gid, cid, entry) in output.manual_entries.drain(..) {
                 state.quality.put(&gid, &cid, entry);
             }
@@ -350,6 +358,12 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
     });
     match result {
         Ok(mut output) => {
+            apply_guard_source_status(
+                &state.sources,
+                &output.guard_sources,
+                output.guard_tripped,
+                now,
+            );
             for (gid, cid, entry) in output.manual_entries.drain(..) {
                 state.quality.put(&gid, &cid, entry);
             }
@@ -483,57 +497,38 @@ fn process_commit(
     let mut tested = 0usize;
     let mut removals = 0usize;
     for validation in &validations {
-        match validation {
-            Validation::Manual(resolved) => {
-                if resolved.sample.outcome != SampleOutcome::ProbeError
-                    && matches!(
-                        resolved.sample.class,
-                        SampleClass::RealProbe
-                            | SampleClass::LedgerMeasurementReuse
-                            | SampleClass::ManualChannel
-                    )
-                    && seen_probe_groups.insert((
-                        resolved.sample.source_id.clone(),
-                        resolved.sample.probe_group.clone(),
-                    ))
-                {
-                    tested += 1;
-                }
+        if let Validation::Sync(resolved) = validation {
+            if resolved.flush || paused_sources.contains(&resolved.sample.source_id) {
+                continue;
             }
-            Validation::Sync(resolved) => {
-                if resolved.flush || paused_sources.contains(&resolved.sample.source_id) {
-                    continue;
-                }
-                if resolved.sample.outcome == SampleOutcome::ProbeError
-                    || matches!(
-                        resolved.sample.class,
-                        SampleClass::LedgerVerdictReuse
-                            | SampleClass::CacheReuse
-                            | SampleClass::HostReuse
-                    )
-                {
-                    continue;
-                }
-                let real_measurement = matches!(
+            if !is_removal_candidate(resolved) {
+                continue;
+            }
+            if resolved.sample.outcome == SampleOutcome::ProbeError
+                || matches!(
                     resolved.sample.class,
-                    SampleClass::RealProbe | SampleClass::LedgerMeasurementReuse
-                );
-                if real_measurement
-                    && seen_probe_groups.insert((
-                        resolved.sample.source_id.clone(),
-                        resolved.sample.probe_group.clone(),
-                    ))
-                {
-                    tested += 1;
-                }
-                if real_measurement
-                    && resolved.sample.outcome == SampleOutcome::Fail
-                    && is_removal_candidate(resolved)
-                {
-                    removals += 1;
-                }
+                    SampleClass::LedgerVerdictReuse
+                        | SampleClass::CacheReuse
+                        | SampleClass::HostReuse
+                )
+            {
+                continue;
             }
-            Validation::Drop(_) | Validation::MeasuredOnly => {}
+            let real_measurement = matches!(
+                resolved.sample.class,
+                SampleClass::RealProbe | SampleClass::LedgerMeasurementReuse
+            );
+            if real_measurement
+                && seen_probe_groups.insert((
+                    resolved.sample.source_id.clone(),
+                    resolved.sample.probe_group.clone(),
+                ))
+            {
+                tested += 1;
+            }
+            if real_measurement && resolved.sample.outcome == SampleOutcome::Fail {
+                removals += 1;
+            }
         }
     }
     let base_channels = engine::guard_base_channels(config, params.base_scope());
@@ -568,6 +563,38 @@ fn process_commit(
             }
         }
     };
+    let mut guard_sources: Vec<String> = validations
+        .iter()
+        .filter_map(|validation| match validation {
+            Validation::Sync(resolved)
+                if !resolved.flush
+                    && !paused_sources.contains(&resolved.sample.source_id)
+                    && resolved.sample.outcome != SampleOutcome::ProbeError
+                    && !resolved.sample.source_id.is_empty() =>
+            {
+                Some(resolved.sample.source_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    guard_sources.sort();
+    guard_sources.dedup();
+    // 只有触发安全阀或全量校验才更新全局记录。
+    // 小范围校验不触发安全阀时，不能清除其他范围留下的告警。
+    if guard_tripped || matches!(params.base_scope(), RunScope::All) {
+        let tripped_at = if guard_tripped {
+            now.to_string()
+        } else {
+            String::new()
+        };
+        let tripped_kind = if guard_tripped {
+            crate::quality::GUARD_TRIPPED_QUALITY
+        } else {
+            ""
+        };
+        quality_store.meta_set_tx(tx, "guard_tripped_at", &tripped_at)?;
+        quality_store.meta_set_tx(tx, crate::quality::GUARD_TRIPPED_KIND, tripped_kind)?;
+    }
     if guard_tripped {
         tracing::warn!(
             tested,
@@ -646,9 +673,58 @@ fn process_commit(
             stats,
             samples: outputs,
             manual_entries,
+            guard_tripped,
+            guard_sources,
         },
         dirty,
     ))
+}
+
+/// 把 guard 结果写入源状态缓存。触发时标记受影响源，恢复时清除旧标记。
+fn apply_guard_source_status(
+    sources: &crate::source_cache::SourceCache,
+    source_ids: &[String],
+    tripped: bool,
+    now: i64,
+) {
+    if source_ids.is_empty() {
+        return;
+    }
+    let existing = sources.statuses();
+    for source_id in source_ids {
+        if tripped {
+            let already = existing.get(source_id).is_some_and(|status| {
+                status.gate_paused
+                    && status.gate_pause_reason == "guard"
+                    && status.gate_phase == "paused"
+            });
+            if already {
+                continue;
+            }
+            sources.update_status(source_id, |status| {
+                status.gate_phase = "paused".into();
+                status.gate_paused = true;
+                status.gate_pause_reason = "guard".into();
+                status.gate_last_at = u64::try_from(now).unwrap_or(0);
+            });
+        } else {
+            let pending = existing
+                .get(source_id)
+                .is_some_and(|status| status.gate_paused && status.gate_pause_reason == "guard");
+            if !pending {
+                continue;
+            }
+            sources.update_status(source_id, |status| {
+                if status.gate_paused && status.gate_pause_reason == "guard" {
+                    status.gate_paused = false;
+                    status.gate_pause_reason.clear();
+                    if status.gate_phase == "paused" {
+                        status.gate_phase.clear();
+                    }
+                }
+            });
+        }
+    }
 }
 
 fn is_removal_candidate(resolved: &ResolvedSync) -> bool {
@@ -1207,12 +1283,16 @@ fn measurement_from_ledger(
         let json = serde_json::to_string(&stored)?;
         return Ok((stored, json));
     }
+    if let Some(stored) = sample.measurement.clone() {
+        let json = serde_json::to_string(&stored)?;
+        return Ok((stored, json));
+    }
     if let Some(row) = ledger_row {
         if let Ok(stored) = serde_json::from_str::<StoredMeasurement>(&row.measurement) {
             return Ok((stored, row.measurement.clone()));
         }
     }
-    let stored = sample.measurement.clone().unwrap_or_default();
+    let stored = StoredMeasurement::default();
     let json = serde_json::to_string(&stored)?;
     Ok((stored, json))
 }
@@ -3011,6 +3091,414 @@ mod tests {
             assert_eq!(row.attempts, 1);
             assert_eq!(row.next_due, fixture.now + 60);
         }
+        let tripped_at = fixture
+            .state
+            .quality_store
+            .meta_get("guard_tripped_at")
+            .expect("查询 guard_tripped_at");
+        assert_eq!(
+            tripped_at.as_deref(),
+            Some(fixture.now.to_string().as_str())
+        );
+        let tripped_kind = fixture
+            .state
+            .quality_store
+            .meta_get(crate::quality::GUARD_TRIPPED_KIND)
+            .expect("查询 guard_tripped_kind");
+        assert_eq!(
+            tripped_kind.as_deref(),
+            Some(crate::quality::GUARD_TRIPPED_QUALITY)
+        );
+        let source_status = fixture
+            .state
+            .sources
+            .statuses()
+            .remove("s1")
+            .expect("源状态存在");
+        assert!(source_status.gate_paused);
+        assert_eq!(source_status.gate_pause_reason, "guard");
+        assert_eq!(source_status.gate_phase, "paused");
+
+        *fixture.state.ffprobe_ready.write().await = Some(false);
+        let body = crate::http::routes::quality::status(
+            crate::http::ext::PanelAuth(String::new()),
+            axum::extract::State(fixture.state.clone()),
+        )
+        .await
+        .0;
+        assert_eq!(body["guard"]["tripped"], json!(true));
+        assert_eq!(body["guard"]["quality_tripped"], json!(true));
+        assert_eq!(body["guard"]["sync_tripped"], json!(true));
+
+        fixture
+            .state
+            .quality_store
+            .meta_set("guard_tripped_at", "")
+            .expect("重置 guard_tripped_at");
+        fixture
+            .state
+            .quality_store
+            .meta_set(crate::quality::GUARD_TRIPPED_KIND, "")
+            .expect("重置 guard_tripped_kind");
+        assert!(fixture.state.sources.clear_guard_pause(), "清除源暂停标记");
+        let body = crate::http::routes::quality::status(
+            crate::http::ext::PanelAuth(String::new()),
+            axum::extract::State(fixture.state.clone()),
+        )
+        .await
+        .0;
+        assert_eq!(body["guard"]["tripped"], json!(false));
+        assert_eq!(body["guard"]["quality_tripped"], json!(false));
+        assert_eq!(body["guard"]["sync_tripped"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn all_scope_recovery_clears_guard_meta_and_source_pause() {
+        let mut config = base_config();
+        config.quality.min_remove_count = 1;
+        config.quality.max_remove_ratio = 0.5;
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1")],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let set_tripped = || {
+            fixture
+                .state
+                .quality_store
+                .meta_set("guard_tripped_at", "123")
+                .expect("写 guard_tripped_at");
+            fixture
+                .state
+                .quality_store
+                .meta_set(
+                    crate::quality::GUARD_TRIPPED_KIND,
+                    crate::quality::GUARD_TRIPPED_QUALITY,
+                )
+                .expect("写 guard_tripped_kind");
+            fixture.state.sources.update_status("s1", |status| {
+                status.gate_phase = "paused".into();
+                status.gate_paused = true;
+                status.gate_pause_reason = "guard".into();
+            });
+        };
+        set_tripped();
+        let measured_at = fixture.now - 4;
+        let (sample, _fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            std::slice::from_ref(&sample),
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(
+            fixture
+                .state
+                .quality_store
+                .meta_get(crate::quality::GUARD_TRIPPED_KIND)
+                .expect("查询 guard_tripped_kind")
+                .as_deref(),
+            Some(crate::quality::GUARD_TRIPPED_QUALITY),
+            "小范围未触发安全阀不得清除全量告警"
+        );
+        let status = fixture
+            .state
+            .sources
+            .statuses()
+            .remove("s1")
+            .expect("源状态");
+        assert!(!status.gate_paused, "源恢复后清除 guard 暂停标记");
+        assert!(status.gate_pause_reason.is_empty());
+
+        set_tripped();
+        let (sample, _fp) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            true,
+        );
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) = feed_parent(&fixture, RunScope::All, false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(
+            fixture
+                .state
+                .quality_store
+                .meta_get("guard_tripped_at")
+                .expect("查询 guard_tripped_at")
+                .as_deref(),
+            Some(""),
+            "全量校验未触发安全阀时清除旧触发时间"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .quality_store
+                .meta_get(crate::quality::GUARD_TRIPPED_KIND)
+                .expect("查询 guard_tripped_kind")
+                .as_deref(),
+            Some(""),
+            "全量校验未触发安全阀时清除旧告警"
+        );
+        let status = fixture
+            .state
+            .sources
+            .statuses()
+            .remove("s1")
+            .expect("源状态");
+        assert!(!status.gate_paused);
+        assert!(status.gate_pause_reason.is_empty());
+        assert_ne!(status.gate_phase, "paused");
+    }
+
+    #[tokio::test]
+    async fn guard_denominator_excludes_manual_samples() {
+        let mut config = base_config();
+        config.quality.min_remove_count = 5;
+        config.quality.max_remove_ratio = 0.75;
+        let sync_channels: Vec<Channel> = (0..10)
+            .map(|index| {
+                sync_channel(
+                    "s1",
+                    &format!("c{index}"),
+                    &format!("k{index}"),
+                    &format!("http://up/old{index}.m3u8"),
+                    &format!("频道{index}"),
+                )
+            })
+            .collect();
+        config
+            .groups
+            .push(sync_group("g1", "s1", "体育", sync_channels));
+        let manual_channels: Vec<Channel> = (0..20)
+            .map(|index| Channel {
+                id: format!("m{index}"),
+                name: format!("手动{index}"),
+                url: format!("http://up/m{index}.m3u8"),
+                ..Channel::default()
+            })
+            .collect();
+        config.groups.push(Group {
+            id: "gm".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: manual_channels,
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let pending_rows: Vec<_> = (0..10)
+            .map(|index| {
+                pending_url_change(
+                    &state,
+                    "g1",
+                    &format!("c{index}"),
+                    &format!("k{index}"),
+                    &format!("http://up/old{index}.m3u8"),
+                    &format!("k{index}"),
+                    &format!("http://up/new{index}.m3u8"),
+                    "体育",
+                )
+            })
+            .collect();
+        let rows = fixture.seed_pending("s1", &pending_rows);
+        let measured_at = fixture.now - 3;
+        let samples =
+            fixture.prepare_samples(&state, &rows, &[SampleOutcome::Fail; 10], measured_at);
+        let mut map = HashMap::new();
+        map.insert(SlotKey::Source("s1".into()), samples);
+        for index in 0..20 {
+            let cid = format!("m{index}");
+            map.insert(
+                SlotKey::ManualChannel {
+                    gid: "gm".into(),
+                    cid: cid.clone(),
+                },
+                vec![manual_sample(
+                    "gm",
+                    &cid,
+                    SampleOutcome::Pass,
+                    measured_at - index,
+                )],
+            );
+        }
+        let (_run_id, report) = feed_parent(&fixture, RunScope::All, false, map).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        for index in 0..10 {
+            let result = fixture
+                .result(&format!("sync:s1:k{index}"))
+                .expect("先验结果");
+            assert_eq!(
+                result.action, "removal_paused",
+                "手动通过样本不得稀释安全阀分母"
+            );
+        }
+        let snapshot = fixture.state.snapshot();
+        assert_eq!(
+            snapshot
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .filter(|channel| channel.source_id == "s1")
+                .count(),
+            10,
+            "安全阀触发时不得移出同步频道"
+        );
+        assert!(fixture.result("channel:gm/m0").is_some());
+    }
+
+    #[tokio::test]
+    async fn guard_denominator_excludes_new_candidates() {
+        let mut config = base_config();
+        config.quality.min_remove_count = 5;
+        config.quality.max_remove_ratio = 0.75;
+        let sync_channels: Vec<Channel> = (0..10)
+            .map(|index| {
+                sync_channel(
+                    "s1",
+                    &format!("c{index}"),
+                    &format!("k{index}"),
+                    &format!("http://up/old{index}.m3u8"),
+                    &format!("频道{index}"),
+                )
+            })
+            .collect();
+        config
+            .groups
+            .push(sync_group("g1", "s1", "体育", sync_channels));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let mut pending_rows: Vec<_> = (0..10)
+            .map(|index| {
+                pending_url_change(
+                    &state,
+                    "g1",
+                    &format!("c{index}"),
+                    &format!("k{index}"),
+                    &format!("http://up/old{index}.m3u8"),
+                    &format!("k{index}"),
+                    &format!("http://up/new{index}.m3u8"),
+                    "体育",
+                )
+            })
+            .collect();
+        pending_rows.extend((0..20).map(|index| {
+            pending_new(
+                &state,
+                &format!("new{index}"),
+                &format!("http://up/newcand{index}.m3u8"),
+                &format!("新组{index}"),
+            )
+        }));
+        let rows = fixture.seed_pending("s1", &pending_rows);
+        let mut outcomes = vec![SampleOutcome::Fail; 10];
+        outcomes.extend(vec![SampleOutcome::Pass; 20]);
+        let measured_at = fixture.now - 3;
+        let samples = fixture.prepare_samples(&state, &rows, &outcomes, measured_at);
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &samples,
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        for index in 0..10 {
+            let result = fixture
+                .result(&format!("sync:s1:k{index}"))
+                .expect("URL 变化结果");
+            assert_eq!(
+                result.action, "removal_paused",
+                "新候选通过样本不得稀释安全阀分母"
+            );
+        }
+        for index in 0..20 {
+            let result = fixture
+                .result(&format!("sync:s1:new{index}"))
+                .expect("新候选结果");
+            assert_eq!(result.action, "held", "安全阀触发时新候选不得准入");
+        }
+        let snapshot = fixture.state.snapshot();
+        assert_eq!(
+            snapshot
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .filter(|channel| channel.source_id == "s1")
+                .count(),
+            10,
+            "新候选未准入且旧频道未移出"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_probe_fresh_measurement_overrides_stale_ledger() {
+        let fixture = Fixture::new(base_config());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let measured_at = fixture.now - 4;
+        let samples = fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
+        let fingerprint = samples[0].candidate_fingerprint.clone().expect("候选指纹");
+        let fresh = StoredMeasurement {
+            reachable: true,
+            probe_error: false,
+            error: None,
+            http_status: Some(206),
+            delay_ms: Some(42),
+            speed_mib: Some(9.5),
+            width: Some(1920),
+            height: Some(1080),
+            bytes: 2048,
+            complete: true,
+        };
+        let mut sample = samples[0].clone();
+        sample.measurement = Some(fresh);
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            std::slice::from_ref(&sample),
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("sync:s1:k1").expect("结果");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.delay_ms, Some(42), "结果使用本次真实测量延迟");
+        assert_eq!(result.speed_kib, Some(9_728), "结果使用本次真实测量速率");
+        assert_eq!(result.width, Some(1920));
+        assert_eq!(result.height, Some(1080));
+        assert_eq!(result.http_status, Some(206));
+        let ledger = fixture.ledger("s1", "inc", &fingerprint).expect("账本");
+        let stored: StoredMeasurement =
+            serde_json::from_str(&ledger.measurement).expect("解析账本测量");
+        assert_eq!(stored.delay_ms, Some(42));
+        assert_eq!(stored.speed_mib, Some(9.5));
     }
 
     #[tokio::test]
@@ -3890,6 +4378,7 @@ mod tests {
         assert_eq!(report.disposition, TaskDisposition::Done);
         assert_eq!(report.stats.real_probes, 1);
         assert_eq!(report.stats.admitted, 1);
+        assert_eq!(report.stats.bytes, 512, "真实探测字节进入任务统计");
         let channel = fixture
             .state
             .snapshot()

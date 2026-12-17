@@ -239,7 +239,7 @@ pub fn apply_config_effects(
                     .cloned()
                     .unwrap_or_default();
                 let state = fresh_state(&plan.source_id, &plan_hash, now, now);
-                TaskStore::put_source_state_tx(tx, &state)?;
+                put_fresh_state_tx(tx, &state)?;
                 bumped.insert(plan.source_id.clone());
             }
             BaseKind::Disabled => {
@@ -270,7 +270,7 @@ pub fn apply_config_effects(
                     .cloned()
                     .unwrap_or_default();
                 let state = fresh_state(&plan.source_id, &plan_hash, now, now);
-                TaskStore::put_source_state_tx(tx, &state)?;
+                put_fresh_state_tx(tx, &state)?;
                 bumped.insert(plan.source_id.clone());
                 effects.cache_epoch_bump = true;
                 push_cancelled(&mut effects.cancelled_sources, &plan.source_id);
@@ -545,7 +545,7 @@ fn apply_replace_all(
     for source in &ctx.new.playlist.sources {
         let plan_hash = identity::plan_hash(ctx.new, source);
         let state = fresh_state(&source.id, &plan_hash, now, now);
-        TaskStore::put_source_state_tx(tx, &state)?;
+        put_fresh_state_tx(tx, &state)?;
     }
     effects.cancel_all = true;
     effects.cache_epoch_bump = true;
@@ -563,6 +563,18 @@ fn fresh_state(source_id: &str, plan_hash: &str, resync_due: i64, now: i64) -> S
         recovery_next_due: 0,
         updated_at: now,
     }
+}
+
+/// 写入全新源状态，并清除该源旧代次结果。
+///
+/// 新 incarnation 从 generation=1 开始。旧代次结果会在 upsert 比较中
+/// 阻止新结果写入，因此必须在同一事务内先删除。手动结果不在清理范围。
+pub(crate) fn put_fresh_state_tx(tx: &Transaction<'_>, state: &SourceState) -> anyhow::Result<()> {
+    tx.execute(
+        "DELETE FROM quality_results WHERE source_id = ?1 AND scope != 'manual'",
+        rusqlite::params![state.source_id.as_str()],
+    )?;
+    TaskStore::put_source_state_tx(tx, state)
 }
 
 fn bump_once_tx(
@@ -592,7 +604,7 @@ fn apply_bump_tx(
 ) -> anyhow::Result<u64> {
     if TaskStore::source_state_tx(tx, source_id)?.is_none() {
         let state = fresh_state(source_id, plan_hash, 0, now);
-        TaskStore::put_source_state_tx(tx, &state)?;
+        put_fresh_state_tx(tx, &state)?;
         bumped.insert(source_id.to_string());
         return Ok(1);
     }
@@ -1230,7 +1242,7 @@ fn flush_all_pending_tx(
         let existed = TaskStore::source_state_tx(tx, &source_id)?.is_some();
         if !existed {
             let state = fresh_state(&source_id, &plan_hash, 0, now);
-            TaskStore::put_source_state_tx(tx, &state)?;
+            put_fresh_state_tx(tx, &state)?;
             bumped.insert(source_id.clone());
         } else if !bumped.contains(&source_id) {
             bump_once_tx(tx, &source_id, None, now, bumped)?;
@@ -1273,7 +1285,7 @@ fn reenable_quality_tx(
         }
         if TaskStore::source_state_tx(tx, source_id)?.is_none() {
             let state = fresh_state(source_id, plan_hash, 0, now);
-            TaskStore::put_source_state_tx(tx, &state)?;
+            put_fresh_state_tx(tx, &state)?;
             bumped.insert(source_id.clone());
         } else {
             bump_once_tx(tx, source_id, None, now, bumped)?;
@@ -1680,6 +1692,28 @@ mod tests {
         }
     }
 
+    fn generation_result(
+        key: &str,
+        source_id: &str,
+        generation: u64,
+        measured_at: i64,
+    ) -> QualityResult {
+        QualityResult {
+            key: key.into(),
+            scope: "sync".into(),
+            source_id: source_id.into(),
+            source_key: key.rsplit(':').next().unwrap_or_default().into(),
+            action: "admitted".into(),
+            ok: true,
+            reason: "pass".into(),
+            checked_at: measured_at,
+            measured_at,
+            source_generation: generation,
+            guard_scope: "source".into(),
+            ..QualityResult::default()
+        }
+    }
+
     fn cached_probe() -> CachedProbe {
         CachedProbe {
             measurement: StoredMeasurement {
@@ -1857,7 +1891,8 @@ mod tests {
         );
         fixture.seed_ledger(&ledger_row("s1", "inc-old", "fp-s1"));
         fixture.seed_ledger(&ledger_row("s2", "inc-s2", "fp-s2"));
-        fixture.seed_result(&admitted_result("sync:s1:k1"));
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+        fixture.seed_result(&generation_result("sync:s2:k2", "s2", 2, 1_000));
 
         let mut new = old.clone();
         new.playlist.sources[0].url = "http://up/other.m3u".into();
@@ -1876,7 +1911,22 @@ mod tests {
         assert!(fixture.ledger("s1", "inc-old", "fp-s1").is_none());
         assert!(effects.cache_epoch_bump, "URL 替换递增缓存代次");
         assert!(effects.cancelled_sources.contains(&"s1".to_string()));
-        assert!(fixture.results.get("sync:s1:k1").unwrap().is_some());
+        assert!(
+            fixture.results.get("sync:s1:k1").unwrap().is_none(),
+            "重建源的旧代次结果必须删除"
+        );
+        assert!(
+            fixture.results.get("sync:s2:k2").unwrap().is_some(),
+            "其他源结果保留"
+        );
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 1, 500));
+        let renewed = fixture
+            .results
+            .get("sync:s1:k1")
+            .expect("读取重建结果")
+            .expect("generation=1 结果应写入");
+        assert_eq!(renewed.source_generation, 1);
+        assert_eq!(renewed.measured_at, 500);
 
         // 同批编辑中的其他源隔离：状态、pending、账本均保持不变。
         let s2 = fixture.state("s2").expect("s2 状态");
@@ -2347,7 +2397,8 @@ mod tests {
         );
         fixture.seed_ledger(&ledger_row("s1", "old-inc-s1", "fp-s1"));
         fixture.seed_ledger(&ledger_row("s2", "old-inc-s2", "fp-s2"));
-        fixture.seed_result(&admitted_result("sync:s1:k1"));
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 5, 1_000));
+        fixture.seed_result(&generation_result("sync:s2:k2", "s2", 5, 1_000));
 
         let mut new = base_config();
         new.playlist.sources[0].url = "http://up/restored.m3u".into();
@@ -2370,8 +2421,173 @@ mod tests {
         assert!(fixture.all_ledger_rows().is_empty());
         assert!(effects.cancel_all);
         assert!(effects.cache_epoch_bump);
-        assert!(fixture.results.get("sync:s1:k1").unwrap().is_some());
+        assert!(fixture.results.get("sync:s1:k1").unwrap().is_none());
+        assert!(fixture.results.get("sync:s2:k2").unwrap().is_none());
         assert!(effects.delete_keys.is_empty());
+
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 1, 500));
+        let renewed = fixture
+            .results
+            .get("sync:s1:k1")
+            .expect("读取重建结果")
+            .expect("generation=1 结果应写入");
+        assert_eq!(renewed.source_generation, 1);
+        assert_eq!(renewed.measured_at, 500);
+    }
+
+    #[test]
+    fn reenable_quality_missing_state_clears_stale_results() {
+        let mut old = base_config();
+        old.quality.enabled = false;
+        let fixture = Fixture::new();
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+        fixture.seed_result(&generation_result("sync:s2:k2", "s2", 2, 1_000));
+
+        let mut new = old.clone();
+        new.quality.enabled = true;
+
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        let s1 = fixture.state("s1").expect("s1 状态");
+        assert_eq!(s1.generation, 1, "缺失状态建 generation=1");
+        assert!(fixture.results.get("sync:s1:k1").unwrap().is_none());
+        assert!(fixture.results.get("sync:s2:k2").unwrap().is_none());
+        assert!(effects.results.is_empty());
+
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 1, 500));
+        let renewed = fixture
+            .results
+            .get("sync:s1:k1")
+            .expect("读取重建结果")
+            .expect("generation=1 结果应写入");
+        assert_eq!(renewed.source_generation, 1);
+        assert_eq!(renewed.measured_at, 500);
+    }
+
+    #[test]
+    fn new_source_and_missing_state_bump_clear_stale_results() {
+        // BaseKind::New：新增或同 id 重建的源。
+        {
+            let old = base_config();
+            let old_s1 = old.playlist.sources[0].clone();
+            let old_s2 = old.playlist.sources[1].clone();
+            let fixture = Fixture::new();
+            fixture.seed_state(&state_row(
+                "s1",
+                "inc-s1",
+                2,
+                &identity::plan_hash(&old, &old_s1),
+            ));
+            fixture.seed_state(&state_row(
+                "s2",
+                "inc-s2",
+                2,
+                &identity::plan_hash(&old, &old_s2),
+            ));
+            fixture.seed_result(&generation_result("sync:s3:k3", "s3", 2, 1_000));
+            fixture.seed_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+
+            let mut new = old.clone();
+            new.playlist
+                .sources
+                .push(source_cfg("s3", "http://up/list3.m3u"));
+
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+            assert!(effects.cancelled_sources.is_empty());
+            assert_eq!(fixture.state("s3").expect("新源状态").generation, 1);
+            assert!(fixture.results.get("sync:s3:k3").unwrap().is_none());
+            assert!(
+                fixture.results.get("sync:s1:k1").unwrap().is_some(),
+                "其他源结果保留"
+            );
+            fixture.seed_result(&generation_result("sync:s3:k3", "s3", 1, 500));
+            let renewed = fixture
+                .results
+                .get("sync:s3:k3")
+                .expect("读取新结果")
+                .expect("generation=1 结果应写入");
+            assert_eq!(renewed.source_generation, 1);
+        }
+        // apply_bump_tx 状态缺失：规划变化建 generation=1。
+        {
+            let old = base_config();
+            let old_s2 = old.playlist.sources[1].clone();
+            let fixture = Fixture::new();
+            fixture.seed_state(&state_row(
+                "s2",
+                "inc-s2",
+                2,
+                &identity::plan_hash(&old, &old_s2),
+            ));
+            fixture.seed_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+            fixture.seed_result(&generation_result("sync:s2:k2", "s2", 2, 1_000));
+
+            let mut new = old.clone();
+            new.groups[0].channels[0].url = "http://up/changed.m3u8".into();
+
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+            let s1 = fixture.state("s1").expect("s1 状态");
+            assert_eq!(s1.generation, 1);
+            assert_eq!(s1.resync_due, NOW);
+            assert!(effects.cancelled_sources.contains(&"s1".to_string()));
+            assert!(fixture.results.get("sync:s1:k1").unwrap().is_none());
+            assert!(fixture.results.get("sync:s2:k2").unwrap().is_some());
+            fixture.seed_result(&generation_result("sync:s1:k1", "s1", 1, 500));
+            let renewed = fixture
+                .results
+                .get("sync:s1:k1")
+                .expect("读取新结果")
+                .expect("generation=1 结果应写入");
+            assert_eq!(renewed.source_generation, 1);
+        }
+    }
+
+    #[test]
+    fn quality_disabled_missing_state_flush_clears_stale_results() {
+        let old = base_config();
+        let old_s1 = old.playlist.sources[0].clone();
+        let synthetic = state_row("s1", "old-inc", 2, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(
+                &synthetic,
+                "k1",
+                "http://up/k1.m3u8",
+                "新组",
+                2,
+            )],
+        );
+        fixture.seed_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+        fixture.seed_result(&generation_result("sync:s2:k2", "s2", 2, 1_000));
+
+        let mut new = old.clone();
+        new.quality.enabled = false;
+
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        let s1 = fixture.state("s1").expect("s1 状态");
+        assert_eq!(s1.generation, 1);
+        assert!(fixture.results.get("sync:s1:k1").unwrap().is_none());
+        assert!(fixture.results.get("sync:s2:k2").unwrap().is_none());
+        let flushed = effects
+            .results
+            .iter()
+            .find(|result| result.key == "sync:s1:k1")
+            .expect("flush 结果");
+        assert_eq!(flushed.source_generation, 1);
+        assert_eq!(flushed.measured_at, NOW);
+
+        fixture.seed_result(flushed);
+        let stored = fixture
+            .results
+            .get("sync:s1:k1")
+            .expect("读取 flush 结果")
+            .expect("generation=1 flush 结果应写入");
+        assert_eq!(stored.source_generation, 1);
+        assert_eq!(stored.measured_at, NOW);
     }
 
     #[test]

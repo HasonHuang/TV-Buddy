@@ -3784,10 +3784,18 @@ export function QualityPage({
   };
 
   const cancel = async () => {
+    const runId = status?.running ? status.run?.run_id : undefined;
+    if (!runId) {
+      // 运行可能在确认框打开期间结束；不发送无目标取消请求。
+      ok('当前没有可取消的任务');
+      setConfirmCancel(false);
+      await load();
+      return;
+    }
     setBusy('cancel');
     try {
-      await cancelQuality();
-      ok('取消中，已完成的结果保留');
+      const result = await cancelQuality(runId);
+      ok(result.running ? '取消中，已完成的结果保留' : '当前没有可取消的任务');
       await load();
       broadcastQualityChanged();
     } catch (error) {

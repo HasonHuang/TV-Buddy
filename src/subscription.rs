@@ -2005,15 +2005,28 @@ struct SyncCommitOutcome {
     existing: usize,
 }
 
+/// 读取同步提交所需的 ffprobe 可用性。
+///
+/// 调用方必须在取得 `admission_lock` 前调用，避免持锁做进程 I/O。
+/// 未启用 ffprobe 时直接返回 `false`，不做可用性探测。
+async fn sync_ffprobe_ready(state: &AppState, config: &Config) -> bool {
+    if config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    }
+}
+
 /// 在调用方已持 `admission_lock` 时提交队列同步。
 ///
+/// 调用方在锁外算好 `ffprobe_ready` 传入；本函数不做阻塞等待。
 /// 自行取 `write_lock` 与连接锁并开事务。不调用外部配置钩子入口。
-async fn sync_commit(
+fn sync_commit(
     state: &Arc<AppState>,
     id: &str,
     fetched: SyncFetch,
+    ffprobe_ready: bool,
 ) -> anyhow::Result<SyncCommitOutcome> {
-    let ffprobe_ready = state.ffprobe_ready().await;
     let now = crate::schedule::now_epoch();
     let SyncFetch {
         config: fetched_config,
@@ -2283,6 +2296,7 @@ async fn sync_queue_path(
         }
     }
 
+    let ffprobe_ready = sync_ffprobe_ready(state, config.as_ref()).await;
     let fetched = SyncFetch {
         config: (*config).clone(),
         source: source.clone(),
@@ -2294,7 +2308,7 @@ async fn sync_queue_path(
     };
     let result = {
         let _admission = state.admission_lock.lock().await;
-        sync_commit(state, id, fetched).await
+        sync_commit(state, id, fetched, ffprobe_ready)
     };
     let outcome = match result {
         Ok(outcome) => outcome,
@@ -2533,6 +2547,15 @@ pub async fn sync_locked(
     }
     // 探测结束后才拿准入锁。锁内只做结果提交与成员变更。
     let _admission = state.admission_lock.lock().await;
+    let state_generation = state.task_store.source_generation_for(id);
+    let max_existing = state
+        .quality_store
+        .max_source_generation(id)
+        .unwrap_or_else(|error| {
+            tracing::warn!(source = id, %error, "读取源结果代次失败");
+            0
+        });
+    let removal_generation = state_generation.max(max_existing).saturating_add(1);
     let (plan, gate_results, mut gate_stats, gate_cursor, gate_truncated, gate_remaining) =
         match gate {
             GateOutcome::Paused {
@@ -2700,7 +2723,7 @@ pub async fn sync_locked(
                     checked_at,
                     measured_at: checked_at,
                     cached: false,
-                    source_generation: 0,
+                    source_generation: removal_generation,
                     attempts: 0,
                     guard_scope: "source".into(),
                     ..QualityResult::default()
@@ -2714,6 +2737,13 @@ pub async fn sync_locked(
         let message = format!("{error:#}");
         finish_error(state, id, message.clone());
         return Err(error);
+    }
+    if let Err(error) =
+        state
+            .task_store
+            .raise_source_generation(id, removal_generation, now_secs() as i64)
+    {
+        tracing::warn!(source = id, %error, "对齐源代次失败");
     }
     let stats = applied.unwrap_or_default();
     // 键迁移后把旧结果行搬到新键，避免结果页出现重复或过期准入。
@@ -6009,8 +6039,9 @@ mod tests {
         id: &str,
         fetched: SyncFetch,
     ) -> anyhow::Result<SyncCommitOutcome> {
+        let ffprobe_ready = sync_ffprobe_ready(state, state.snapshot().as_ref()).await;
         let _admission = state.admission_lock.lock().await;
-        sync_commit(state, id, fetched).await
+        sync_commit(state, id, fetched, ffprobe_ready)
     }
 
     async fn commit_snapshot(
@@ -6909,6 +6940,101 @@ mod tests {
             .find(|channel| channel.name == "A")
             .expect("旧门控应立即写入频道");
         assert_eq!(channel.url, format!("{base}/media.m3u8"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_sync_removed_result_uses_source_generation() {
+        let base = serve_queue_playlist().await;
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = false;
+        config.quality.probe_mode = "reachability".into();
+        let mut source = source();
+        source.url = format!("{base}/list.m3u8");
+        config.playlist.sources = vec![source];
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "组".into(),
+            channels: vec![Channel {
+                id: "old".into(),
+                name: "旧".into(),
+                url: "http://up/old.m3u8".into(),
+                source_id: "s1".into(),
+                source_key: "oldkey".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let snapshot = state.snapshot();
+        let mut row = source_state_for(&snapshot, &snapshot.playlist.sources[0], 2, now);
+        row.incarnation = "inc".into();
+        put_source_state(&state, &row);
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "sync:s1:oldkey".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "oldkey".into(),
+                gid: "g".into(),
+                cid: "old".into(),
+                name: "旧".into(),
+                target_group: "组".into(),
+                url_hash: url_hash_hex("http://up/old.m3u8"),
+                url: "http://up/old.m3u8".into(),
+                action: "admitted".into(),
+                reason: "pass".into(),
+                ok: true,
+                checked_at: now - 60,
+                measured_at: now - 60,
+                source_generation: 2,
+                guard_scope: "source".into(),
+                ..QualityResult::default()
+            })
+            .expect("写入旧结果");
+
+        let report = sync_source(&state, "s1", false).await.expect("旧路径同步");
+        assert!(!report.blocked);
+        let removed = state
+            .quality_store
+            .get("sync:s1:oldkey")
+            .expect("读取结果")
+            .expect("source_removed 必须覆盖旧代次准入行");
+        assert_eq!(removed.action, "source_removed");
+        assert_eq!(removed.reason, "source_removed");
+        assert!(
+            removed.source_generation > 2,
+            "移除结果必须使用高于旧队列行的真实代次"
+        );
+        assert_eq!(
+            removed.source_generation,
+            state.task_store.source_generation_for("s1"),
+            "结果代次与源状态代次一致"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_ffprobe_ready_skips_lookup_when_disabled() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        *state.ffprobe_ready.write().await = None;
+        let mut config = (*state.snapshot()).clone();
+        config.quality.ffprobe = false;
+        assert!(!sync_ffprobe_ready(&state, &config).await);
+        assert!(
+            state.ffprobe_ready.read().await.is_none(),
+            "关闭 ffprobe 不得在同步路径触发可用性检测"
+        );
+        config.quality.ffprobe = true;
+        *state.ffprobe_ready.write().await = Some(true);
+        assert!(sync_ffprobe_ready(&state, &config).await);
         let _ = std::fs::remove_dir_all(dir);
     }
 

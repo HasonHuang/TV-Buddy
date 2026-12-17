@@ -296,16 +296,17 @@ fn failure_report(task: &Task, note: &str) -> TaskReport {
     }
 }
 
-/// 结束一个已派发但未能执行的任务，释放槽。
-fn finish_failed_dispatch(shared: &PoolShared, dispatched: DispatchedTask, note: &str) {
+/// 结束一个已派发但未能执行的任务，释放槽并触发父运行后续。
+async fn finish_failed_dispatch(shared: &PoolShared, dispatched: DispatchedTask, note: &str) {
     let task = dispatched.task;
     let report = failure_report(&task, note);
-    let _ = shared.queue.finish(
+    let outcome = shared.queue.finish(
         &task.task_id,
         task.generation,
         report,
         crate::schedule::now_epoch(),
     );
+    shared.runner.after_finish(&outcome, &shared.queue).await;
 }
 
 /// 一个 worker 的派发器侧状态。
@@ -427,7 +428,7 @@ impl DispatcherState {
     }
 
     /// 给空闲 worker 派发任务。没有待派发任务或收到停止请求时停止。
-    fn dispatch(&mut self, shared: &Arc<PoolShared>) {
+    async fn dispatch(&mut self, shared: &Arc<PoolShared>) {
         if shared.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -453,7 +454,7 @@ impl DispatcherState {
             if tx.send(WorkerCommand::Task(Box::new(dispatched))).is_err() {
                 let current = lock_current(&shared.current).remove(&worker_id);
                 if let Some(dispatched) = current {
-                    finish_failed_dispatch(shared, dispatched, "worker 通道已关闭");
+                    finish_failed_dispatch(shared, dispatched, "worker 通道已关闭").await;
                 }
                 if let Some(entry) = self.workers.get_mut(&worker_id) {
                     entry.retiring = true;
@@ -494,7 +495,11 @@ impl DispatcherState {
     }
 
     /// 处理 join 结果。panic 时清理当前任务槽并补派 worker。
-    fn handle_join(&mut self, shared: &Arc<PoolShared>, joined: Result<(Id, u64), JoinError>) {
+    async fn handle_join(
+        &mut self,
+        shared: &Arc<PoolShared>,
+        joined: Result<(Id, u64), JoinError>,
+    ) {
         match joined {
             Ok((task_id, worker_id)) => {
                 self.join_workers.remove(&task_id);
@@ -515,7 +520,7 @@ impl DispatcherState {
                     }
                     let current = lock_current(&shared.current).remove(&worker_id);
                     if let Some(dispatched) = current {
-                        finish_failed_dispatch(shared, dispatched, "worker 异常退出");
+                        finish_failed_dispatch(shared, dispatched, "worker 异常退出").await;
                     }
                 }
             }
@@ -582,7 +587,7 @@ async fn dispatcher_loop(shared: Arc<PoolShared>) {
         } else {
             state.retire_excess(&shared);
             state.ensure_workers(&shared);
-            state.dispatch(&shared);
+            state.dispatch(&shared).await;
         }
         let wake = tokio::select! {
             _ = shared.wake.notified() => DispatcherWake::Control,
@@ -596,7 +601,7 @@ async fn dispatcher_loop(shared: Arc<PoolShared>) {
             DispatcherWake::Event(WorkerEvent::Finished { worker_id }) => {
                 state.handle_finished(worker_id);
             }
-            DispatcherWake::Join(joined) => state.handle_join(&shared, joined),
+            DispatcherWake::Join(joined) => state.handle_join(&shared, joined).await,
         }
     }
 }
@@ -682,10 +687,12 @@ impl TaskRunner for RealTaskRunner {
             return;
         };
         let now = crate::schedule::now_epoch();
-        let parent_kind = queue
-            .parent_snapshot(run_id, now)
-            .map(|snapshot| snapshot.kind);
-        let report = crate::quality::commit::commit_parent(&state, run_id, now).await;
+        let parent_before = queue.parent_snapshot(run_id, now);
+        let parent_kind = parent_before.as_ref().map(|snapshot| snapshot.kind);
+        let mut report = crate::quality::commit::commit_parent(&state, run_id, now).await;
+        if let Some(before) = parent_before {
+            report.stats.bytes = report.stats.bytes.saturating_add(before.stats.bytes);
+        }
         let finished = match report.disposition {
             TaskDisposition::Done => {
                 queue.finish_parent(run_id, ParentState::Done, report.stats.clone(), now)
@@ -959,7 +966,7 @@ async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> Task
         items,
         prober,
         state.probe_runtime.clone(),
-        budget,
+        budget.clone(),
         now,
     )
     .await;
@@ -973,6 +980,10 @@ async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> Task
     let mut report =
         crate::quality::commit::commit_single(state, task, &outcome.samples, outcome.stop, now)
             .await;
+    report.stats.bytes = report
+        .stats
+        .bytes
+        .saturating_add(budget.spent_bytes.load(Ordering::SeqCst));
     if report.disposition != TaskDisposition::Failed {
         match outcome.stop {
             StopReason::Cancelled => report.disposition = TaskDisposition::Superseded,
@@ -1108,7 +1119,7 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
         items,
         prober,
         state.probe_runtime.clone(),
-        budget,
+        budget.clone(),
         now,
     )
     .await;
@@ -1122,6 +1133,7 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
     let mut stats = TaskStats::default();
     crate::quality::commit::fill_probe_counts(&mut stats, &outcome.samples);
     stats.tested = outcome.samples.len();
+    stats.bytes = budget.spent_bytes.load(Ordering::SeqCst);
     let disposition = match outcome.stop {
         StopReason::Cancelled => TaskDisposition::Superseded,
         StopReason::Yielded => TaskDisposition::Yielded,
@@ -2525,7 +2537,10 @@ pub async fn probe_task(
                     };
                     let outcome_label =
                         sample_outcome(result.outcome.measurement.probe_error, &verdict);
-                    let measurement = (item.class == WorkItemClass::ManualChannel || result.cached)
+                    // 实测样本必须带本次测量；账本写入失败时提交不得退回旧账本。
+                    let measurement = (result.cached
+                        || result.class == SampleClass::RealProbe
+                        || item.class == WorkItemClass::ManualChannel)
                         .then(|| stored.clone());
                     let sample_index = samples.len();
                     samples.push(SampleSummary {
@@ -2897,6 +2912,85 @@ mod tests {
         .await;
         assert!(!queue.slot_busy(&slot), "崩溃后槽必须释放");
         pool.stop();
+    }
+
+    struct PanicParentRunner {
+        state: Weak<AppState>,
+        after_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskRunner for PanicParentRunner {
+        async fn run(&self, _dispatched: DispatchedTask) -> TaskReport {
+            panic!("测试子任务崩溃");
+        }
+
+        async fn after_finish(&self, outcome: &FinishOutcome, queue: &Arc<QualityQueue>) {
+            self.after_calls.fetch_add(1, Ordering::SeqCst);
+            let runner = RealTaskRunner {
+                state: self.state.clone(),
+            };
+            runner.after_finish(outcome, queue).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_panic_on_parent_child_commits_parent_terminal_state() {
+        let fixture = DetectFixture::new(detect_config());
+        let queue = fixture.state.quality_queue.clone();
+        let slot = SlotKey::Source("s1".into());
+        let run_id = format!("run-panic-{}", uuid::Uuid::new_v4());
+        let parent = crate::quality::queue::ParentRun {
+            run_id: run_id.clone(),
+            trigger: crate::quality::engine::RunTrigger::Schedule,
+            scope: crate::quality::state::RunScope::Source("s1".into()),
+            kind: ParentKind::Periodic,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: fixture.now,
+            started_at: None,
+            finished_at: None,
+            children: std::collections::BTreeMap::new(),
+            stats: TaskStats::default(),
+            bypass_cache: false,
+            include_not_due: false,
+            measure_only: false,
+        };
+        queue.register_parent(parent, vec![slot.clone()], fixture.now);
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(PanicParentRunner {
+            state: Arc::downgrade(&fixture.state),
+            after_calls: after_calls.clone(),
+        });
+        let pool = WorkerPool::start(queue.clone(), runner, 1);
+        wait_until(|| {
+            queue
+                .parent_snapshot(&run_id, crate::schedule::now_epoch())
+                .is_some_and(|snapshot| snapshot.state == ParentState::Done)
+                && after_calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let snapshot = queue
+            .parent_snapshot(&run_id, fixture.now)
+            .expect("父运行存在");
+        assert_eq!(
+            snapshot.state,
+            ParentState::Done,
+            "最后一个子任务崩溃后父运行必须提交并进入终态"
+        );
+        assert_eq!(snapshot.children.len(), 1);
+        assert_eq!(
+            snapshot.children[0].state,
+            crate::quality::queue::ChildTaskState::Failed
+        );
+        assert_eq!(
+            after_calls.load(Ordering::SeqCst),
+            1,
+            "after_finish 只调用一次"
+        );
+        assert!(!queue.slot_busy(&slot), "崩溃槽必须释放");
+        pool.stop();
+        wait_until(|| pool.current_workers() == 0).await;
     }
 
     #[tokio::test]
@@ -4877,10 +4971,18 @@ http://up/new.m3u8\n";
         .await;
         assert_eq!(snapshot.state, ParentState::Done);
         assert_eq!(snapshot.stats.admitted, 1, "单个子任务只提交一次");
+        assert_eq!(snapshot.stats.bytes, 1024, "真实探测字节进入父运行统计");
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         let result = fixture.result("sync:s1:k1").expect("物化频道结果");
         assert_eq!(result.action, "admitted");
         assert_eq!(result.scope, "sync");
+        let summary: serde_json::Value = serde_json::from_str(
+            &fixture
+                .meta("last_run_summary")
+                .expect("周期写入 last_run_summary"),
+        )
+        .expect("解析运行摘要");
+        assert_eq!(summary["bytes"], 1024, "运行摘要包含真实探测字节");
         let last_run = fixture
             .meta("last_run_at")
             .expect("周期写入 last_run_at")
@@ -5702,6 +5804,76 @@ http://up/new.m3u8\n";
         )
         .await;
         (outcome, report)
+    }
+
+    #[tokio::test]
+    async fn real_probe_fresh_measurement_overrides_stale_ledger_row() {
+        let fixture = ProbeFixture::new(1);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("候选指纹");
+        let probe = ProbeSignature::from_config(fixture.config.as_ref(), false);
+        let stale = StoredMeasurement {
+            reachable: false,
+            probe_error: false,
+            error: Some("旧测量".into()),
+            http_status: Some(503),
+            delay_ms: Some(999),
+            speed_mib: Some(1.0),
+            width: Some(320),
+            height: Some(240),
+            bytes: 7,
+            complete: true,
+        };
+        fixture.put_ledger(&LedgerRow {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            candidate_fingerprint: fingerprint.clone(),
+            source_key: "k1".into(),
+            url_hash: items[0].candidate.url_hash.clone(),
+            rule_hash: rule_hash(&items[0].candidate.rules, &probe),
+            probe_fingerprint: probe_fingerprint(&probe),
+            status: LedgerStatus::Measured,
+            attempts: 0,
+            checked_at: fixture.now - 10 * 3_600,
+            next_check_at: 0,
+            measurement: serde_json::to_string(&stale).expect("序列化旧测量"),
+        });
+        let task = fixture.task();
+        let fake = Arc::new(FakeProber::new());
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "过期账本必须真实探测");
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(outcome.samples.len(), 1);
+        let sample = &outcome.samples[0];
+        assert_eq!(sample.class, SampleClass::RealProbe);
+        let fresh = sample
+            .measurement
+            .as_ref()
+            .expect("真实探测样本必须携带本次测量");
+        assert_eq!(fresh.delay_ms, Some(12));
+        assert_eq!(fresh.speed_mib, Some(5.0));
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.delay_ms, Some(12), "结果不得使用旧账本延迟");
+        assert_eq!(result.speed_kib, Some(5 * 1024), "结果不得使用旧账本速率");
+        assert_eq!(result.http_status, Some(200));
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本")
+            .expect("账本已更新");
+        let stored: StoredMeasurement =
+            serde_json::from_str(&ledger.measurement).expect("解析账本测量");
+        assert_eq!(stored.delay_ms, Some(12));
+        assert_eq!(stored.speed_mib, Some(5.0));
     }
 
     #[tokio::test]

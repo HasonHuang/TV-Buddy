@@ -169,6 +169,14 @@ pub struct AppState {
     write_lock: Mutex<()>,
 }
 
+/// 代理客户端缓存键。
+///
+/// 复用质量门控的规范代理身份：长度前缀 + SHA-256，避免 `|` 分隔符碰撞。
+/// 无代理或无效代理统一为 `direct`。
+fn proxy_client_cache_key(proxy: Option<&crate::config::model::ProxyCfg>) -> String {
+    crate::quality::gate::proxy_identity(proxy)
+}
+
 impl AppState {
     pub fn new(db_path: PathBuf, config: Config, logs: Arc<RingBuffer>) -> anyhow::Result<Self> {
         let ttl = Duration::from_secs(config.panel.session_ttl.max(60));
@@ -374,12 +382,15 @@ impl AppState {
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let Some(mut next) = self.config_store.load()? else {
+        let Some(loaded) = self.config_store.load()? else {
             return Ok(false);
         };
         // 保持旧语义：签名开启但密钥为空时在内存补密钥。
-        // 钩子未修改配置时不写配置行；flush 修改了配置时在同一事务内保存。
+        // 补密钥也是一次配置修改，必须落库；钩子未修改且密钥未变时不写配置行。
+        let mut next = loaded;
+        let before_secret = next.clone();
         crate::sign::ensure_secret(&mut next);
+        let secret_changed = !crate::quality::hooks::config_equal(&before_secret, &next);
         let before_hook = next.clone();
         let old = (*self.snapshot()).clone();
         let mode = ConfigWriteMode::Edit;
@@ -406,7 +417,7 @@ impl AppState {
         for (key, value) in &out.meta {
             self.quality_store.meta_set_tx(&tx, key, value)?;
         }
-        let saved = if crate::quality::hooks::config_equal(&before_hook, &next) {
+        let saved = if !secret_changed && crate::quality::hooks::config_equal(&before_hook, &next) {
             None
         } else {
             let (_, saved) = self.config_store.save_tx(&tx, &next)?;
@@ -445,7 +456,7 @@ impl AppState {
         };
         let user = proxy.username().unwrap_or("");
         let pass = proxy.password().unwrap_or("");
-        let key = format!("{addr}|{user}|{pass}");
+        let key = proxy_client_cache_key(Some(proxy));
         {
             let cache = self
                 .proxy_clients
@@ -499,16 +510,7 @@ impl AppState {
     }
 
     fn probe_client(&self, proxy: Option<&crate::config::model::ProxyCfg>) -> reqwest::Client {
-        let key = proxy
-            .map(|proxy| {
-                format!(
-                    "{}|{}|{}",
-                    proxy.url().unwrap_or_default(),
-                    proxy.username().unwrap_or(""),
-                    proxy.password().unwrap_or("")
-                )
-            })
-            .unwrap_or_else(|| "direct".to_string());
+        let key = proxy_client_cache_key(proxy);
         {
             let cache = self
                 .probe_clients
@@ -1879,6 +1881,108 @@ mod tests {
         assert!(saved.group("a").is_some());
         assert!(saved.group("b").is_some());
         assert_eq!(saved.revision, before + 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reload_from_db_persists_generated_slice_secret() {
+        let (state, dir) = test_state();
+        let revision_before = state
+            .config_store
+            .load()
+            .unwrap()
+            .expect("初始配置")
+            .revision;
+        // 模拟旧库：签名开启但落库密钥为空。
+        let mut raw = (*state.snapshot()).clone();
+        raw.auth.token_enabled = true;
+        raw.auth.slice_sign_enabled = true;
+        raw.auth.slice_sign_secret.clear();
+        {
+            let conn = state.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE settings SET value = ?1 WHERE key = ?2",
+                rusqlite::params![serde_json::to_string(&raw).unwrap(), crate::db::CONFIG_KEY],
+            )
+            .unwrap();
+        }
+
+        assert!(state.reload_from_db().await.unwrap());
+        let first = state.config_store.load().unwrap().expect("库内配置");
+        assert!(
+            !first.auth.slice_sign_secret.is_empty(),
+            "reload 必须持久化补出的切片签名密钥"
+        );
+        assert_eq!(
+            state.snapshot().auth.slice_sign_secret,
+            first.auth.slice_sign_secret,
+            "内存快照与库内密钥一致"
+        );
+        assert!(
+            first.revision > revision_before,
+            "补密钥必须写入配置并递增版本"
+        );
+
+        assert!(state.reload_from_db().await.unwrap());
+        let second = state.config_store.load().unwrap().expect("库内配置");
+        assert_eq!(
+            second.auth.slice_sign_secret, first.auth.slice_sign_secret,
+            "二次 reload 必须保持同一个密钥"
+        );
+        assert_eq!(
+            second.revision, first.revision,
+            "密钥未变时 reload 不重复写配置"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_client_caches_separate_credential_boundaries() {
+        use crate::config::model::ProxyCfg;
+
+        let (state, dir) = test_state();
+        let left = ProxyCfg {
+            kind: "http".into(),
+            addr: "http://proxy.example:8080".into(),
+            user: Some("alice|p".into()),
+            pass: Some("q".into()),
+        };
+        let right = ProxyCfg {
+            kind: "http".into(),
+            addr: "http://proxy.example:8080".into(),
+            user: Some("alice".into()),
+            pass: Some("p|q".into()),
+        };
+        let left_key = proxy_client_cache_key(Some(&left));
+        let right_key = proxy_client_cache_key(Some(&right));
+        assert_eq!(
+            left_key,
+            proxy_client_cache_key(Some(&left.clone())),
+            "相同代理凭据 key 稳定"
+        );
+        assert_ne!(left_key, right_key, "凭据边界不得因 | 碰撞");
+        assert_ne!(left_key, "direct");
+        assert_eq!(proxy_client_cache_key(None), "direct");
+
+        let _ = state.client_for_proxy(&left);
+        let _ = state.client_for_proxy(&right);
+        {
+            let cache = state.proxy_clients.lock().unwrap();
+            assert_eq!(cache.len(), 2, "两种凭据必须各自缓存客户端");
+            assert!(cache.contains_key(&left_key));
+            assert!(cache.contains_key(&right_key));
+        }
+
+        let _ = state.probe_client_for_candidate(Some(&left));
+        let _ = state.probe_client_for_candidate(Some(&right));
+        let _ = state.probe_client_for_candidate(None);
+        {
+            let cache = state.probe_clients.lock().unwrap();
+            assert_eq!(cache.len(), 3, "探测客户端缓存同样区分凭据与直连");
+            assert!(cache.contains_key(&left_key));
+            assert!(cache.contains_key(&right_key));
+            assert!(cache.contains_key("direct"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

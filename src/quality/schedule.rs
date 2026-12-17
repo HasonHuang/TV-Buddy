@@ -16,6 +16,7 @@ use super::{
     admission::ProbeSignature,
     commit::materialized_fingerprint,
     engine::{due_targets, RunTrigger},
+    hooks::put_fresh_state_tx,
     identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
     probe::{ProbeLimits, ProbeMode},
     queue::{
@@ -796,7 +797,7 @@ pub fn startup_backfill(
                         recovery_next_due: 0,
                         updated_at: now,
                     };
-                    TaskStore::put_source_state_tx(tx, &state)?;
+                    put_fresh_state_tx(tx, &state)?;
                     report.created_states += 1;
                     state
                 }
@@ -1169,7 +1170,7 @@ pub async fn startup_recover(state: Arc<AppState>) {
             };
             if let Err(error) = state
                 .task_store
-                .with_tx(|tx| TaskStore::put_source_state_tx(tx, &fresh))
+                .with_tx(|tx| put_fresh_state_tx(tx, &fresh))
             {
                 tracing::warn!(
                     source_key = %key_hash(&source_id),
@@ -3462,6 +3463,38 @@ mod tests {
         }
     }
 
+    fn generation_result(
+        key: &str,
+        source_id: &str,
+        generation: u64,
+        measured_at: i64,
+    ) -> QualityResult {
+        QualityResult {
+            key: key.into(),
+            scope: "sync".into(),
+            source_id: source_id.into(),
+            source_key: key.rsplit(':').next().unwrap_or_default().into(),
+            action: "admitted".into(),
+            ok: true,
+            reason: "pass".into(),
+            checked_at: measured_at,
+            measured_at,
+            source_generation: generation,
+            guard_scope: "source".into(),
+            ..QualityResult::default()
+        }
+    }
+
+    fn manual_result(key: &str) -> QualityResult {
+        QualityResult {
+            key: key.into(),
+            scope: "manual".into(),
+            action: "kept".into(),
+            checked_at: 1_000,
+            ..QualityResult::default()
+        }
+    }
+
     #[derive(Default)]
     struct CountingProber {
         calls: AtomicUsize,
@@ -3669,6 +3702,134 @@ mod tests {
             .ledger_get("s2", "inc2", "fp3")
             .expect("查询")
             .is_some());
+    }
+
+    #[test]
+    fn startup_backfill_clears_stale_results_for_created_state() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let config = fixture.state.snapshot();
+        fixture.put_result(&generation_result("sync:s1:k1", "s1", 2, 1_000));
+        fixture.put_result(&manual_result("channel:g1/c1"));
+
+        let report =
+            startup_backfill(&config, &fixture.state.task_store, now, false).expect("启动回填");
+        assert_eq!(report.created_states, 1);
+        assert!(
+            fixture
+                .state
+                .quality_store
+                .get("sync:s1:k1")
+                .expect("查询结果")
+                .is_none(),
+            "创建 generation=1 状态时清理旧代次结果"
+        );
+        assert!(
+            fixture
+                .state
+                .quality_store
+                .get("channel:g1/c1")
+                .expect("查询手动结果")
+                .is_some(),
+            "手动结果保留"
+        );
+
+        fixture.put_result(&generation_result("sync:s1:k1", "s1", 1, 500));
+        let renewed = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询结果")
+            .expect("generation=1 结果应写入");
+        assert_eq!(renewed.source_generation, 1);
+        assert_eq!(renewed.measured_at, 500);
+    }
+
+    #[tokio::test]
+    async fn startup_recover_missing_state_clears_stale_results() {
+        let server = mock_server(
+            &[("a.m3u8", mock_playlist("http://up/a.m3u8"))],
+            &[("a.m3u8", 1)],
+        )
+        .await;
+        let mut config = quality_config();
+        let mut source_a = sync_source("sA", true);
+        source_a.url = format!("{}/a.m3u8", server.base);
+        config.playlist.sources.push(source_a);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let fake = fake_source_state("sA");
+        fixture.seed_pending(
+            "sA",
+            &[new_pending(
+                &fake,
+                "k-a",
+                "http://up/a.m3u8",
+                "组",
+                "missing",
+                now,
+            )],
+        );
+        fixture.put_result(&generation_result("sync:sA:k-a", "sA", 2, 1_000));
+        fixture.put_result(&manual_result("channel:g1/c1"));
+        assert!(fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .is_none());
+
+        let handle = tokio::spawn(startup_recover(fixture.state.clone()));
+        wait_until(|| {
+            fixture
+                .state
+                .task_store
+                .source_state("sA")
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.recovery_attempts == 1)
+        })
+        .await;
+        handle.abort();
+        let _ = handle.await;
+
+        let state = fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .expect("恢复源状态");
+        assert_eq!(state.generation, 1);
+        assert!(
+            fixture
+                .state
+                .quality_store
+                .get("sync:sA:k-a")
+                .expect("查询结果")
+                .is_none(),
+            "恢复缺失状态时清理旧代次结果"
+        );
+        assert!(
+            fixture
+                .state
+                .quality_store
+                .get("channel:g1/c1")
+                .expect("查询手动结果")
+                .is_some(),
+            "手动结果保留"
+        );
+
+        fixture.put_result(&generation_result("sync:sA:k-a", "sA", 1, 500));
+        let renewed = fixture
+            .state
+            .quality_store
+            .get("sync:sA:k-a")
+            .expect("查询结果")
+            .expect("generation=1 结果应写入");
+        assert_eq!(renewed.source_generation, 1);
+        assert_eq!(renewed.measured_at, 500);
     }
 
     #[test]

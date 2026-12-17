@@ -795,15 +795,19 @@ async fn cancel_runs(
             .quality_queue
             .cancel_parent(request.run_id.as_deref(), now)
     };
-    let cancelled_ids = cancelled.unwrap_or_default();
+    let mut cancelled_ids = cancelled.unwrap_or_default();
     let mut running = !cancelled_ids.is_empty();
-    if cancelled_ids.is_empty() && request.run_id.is_none() {
-        let legacy_active = state
-            .quality
-            .legacy_run_status()
-            .is_some_and(|run| !run.finished);
-        if legacy_active {
+    if cancelled_ids.is_empty() {
+        let legacy_run = state.quality.legacy_run_status().filter(|run| {
+            !run.finished
+                && request
+                    .run_id
+                    .as_deref()
+                    .is_none_or(|run_id| run.run_id == run_id)
+        });
+        if let Some(run) = legacy_run {
             state.quality.cancel_run();
+            cancelled_ids.push(run.run_id);
             running = true;
         }
     }
@@ -1610,6 +1614,38 @@ mod tests {
             .expect("s1 槽仍在");
         assert_eq!(slot.queued_kinds, vec![TaskKind::AdmissionRetry]);
         assert!(queue.slot_busy(&s1));
+    }
+
+    #[tokio::test]
+    async fn cancel_with_explicit_run_id_cancels_legacy_run() {
+        let fixture = RouteFixture::new(Config::default());
+        let state = &fixture.state;
+        assert!(state
+            .quality
+            .try_start_run("legacy-run", "manual", 1, false));
+
+        let request = CancelRequest {
+            run_id: Some("legacy-run".into()),
+        };
+        let (cancelled, running) = cancel_runs(state, &request, 1000).await;
+        assert!(running, "显式 run_id 命中旧引擎运行也应报告运行中取消");
+        assert_eq!(cancelled, vec!["legacy-run".to_string()]);
+        let run = state.quality.legacy_run_status().expect("旧引擎运行状态");
+        assert!(run.cancelled, "旧引擎运行必须收到取消信号");
+        assert!(!run.finished);
+
+        let mismatch = CancelRequest {
+            run_id: Some("other-run".into()),
+        };
+        let (cancelled, running) = cancel_runs(state, &mismatch, 1001).await;
+        assert!(
+            cancelled.is_empty() && !running,
+            "不匹配的 run_id 不得取消旧引擎运行"
+        );
+
+        state.quality.finish_run();
+        let (cancelled, running) = cancel_runs(state, &CancelRequest::default(), 1002).await;
+        assert!(cancelled.is_empty() && !running, "已结束的旧运行不可取消");
     }
 
     #[test]

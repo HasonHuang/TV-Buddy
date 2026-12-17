@@ -116,12 +116,19 @@ impl SourceCache {
     }
 
     /// 写入正文；`stored_at` 为当前 Unix 秒。
+    ///
+    /// 写锁覆盖内存与磁盘两步，使 `put` 与 `clear` 串行执行。
+    /// 因此 `clear` 返回后不会再有旧条目落盘。
     pub fn put(&self, key: &str, body: String) {
         let record = Record {
             key: key.to_string(),
             body,
             stored_at: now_secs(),
         };
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         {
             let mut guard = self
                 .entries
@@ -129,10 +136,6 @@ impl SourceCache {
                 .unwrap_or_else(|error| error.into_inner());
             guard.insert(key.to_string(), record.clone());
         }
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let path = self.dir.join(format!("{}.json", digest(key)));
         let _ = write_atomic(&path, &serde_json::to_vec(&record).unwrap_or_default());
     }
@@ -156,6 +159,11 @@ impl SourceCache {
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        self.clear_locked();
+    }
+
+    /// 在持有 `write_lock` 时清空内存与磁盘正文。
+    fn clear_locked(&self) {
         let mut entries = self
             .entries
             .lock()
@@ -460,6 +468,55 @@ mod tests {
         cache.clear();
         assert!(cache.get_with_ttl(key, Duration::from_secs(60)).is_none());
         assert_eq!(cache.statuses().get("s1").expect("状态").channels, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_put_waits_for_clear_and_leaves_no_stale_file() {
+        let dir = std::env::temp_dir().join(format!("source-cache-{}", uuid::Uuid::new_v4()));
+        let key = "sub:s1:http://up/race.m3u";
+        let old_key = "sub:s1:http://up/old.m3u";
+        let cache = std::sync::Arc::new(SourceCache::load(&dir, Duration::from_secs(60)));
+        cache.put(old_key, "old-body".into());
+        let left = cache.len();
+
+        // 主线程持有写锁，模拟进行中的 clear。
+        let guard = cache
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = {
+            let cache = cache.clone();
+            let start = start.clone();
+            let key = key.to_string();
+            std::thread::spawn(move || {
+                start.wait();
+                cache.put(&key, "new-body".into());
+            })
+        };
+        start.wait();
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        while cache.len() == left && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.len(), left, "clear 持锁时 put 不得先写内存");
+        cache.clear_locked();
+        drop(guard);
+        worker.join().expect("put 线程正常结束");
+
+        // 线性化结果：要么 clear 在后（两处均空），要么 put 在后（两处均有）。
+        let memory_has = cache.get_with_ttl(key, Duration::from_secs(0)).is_some();
+        let disk_has = cache.dir.join(format!("{}.json", digest(key))).exists();
+        assert_eq!(memory_has, disk_has, "内存与磁盘状态必须一致");
+        assert!(
+            !cache.dir.join(format!("{}.json", digest(old_key))).exists(),
+            "clear 必须删除旧文件"
+        );
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.dir.join(format!("{}.json", digest(key))).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

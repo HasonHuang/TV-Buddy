@@ -1280,6 +1280,7 @@ impl QualityQueue {
 
     /// 清空所有排队任务，并置位全部运行任务取消标志。返回受影响任务数。
     pub fn clear_all(&self) -> usize {
+        let now = crate::schedule::now_epoch();
         let mut inner = lock_queue(&self.inner);
         let slots = std::mem::take(&mut inner.slots);
         let mut affected = 0;
@@ -1298,6 +1299,7 @@ impl QualityQueue {
         for parent in inner.parents.values_mut() {
             if !is_parent_terminal(parent.state) {
                 parent.state = ParentState::Cancelled;
+                parent.finished_at = Some(now);
                 parent.cancel.cancel();
                 for child in parent.children.values_mut() {
                     if !is_child_terminal(&child.state) {
@@ -3077,5 +3079,61 @@ mod tests {
             ParentState::Active,
             "非终态父运行不裁剪"
         );
+    }
+
+    #[test]
+    fn clear_all_cancels_long_running_parent_with_finished_at() {
+        let queue = QualityQueue::new();
+        let now = crate::schedule::now_epoch();
+        let old = now - 7_200;
+        for index in 0..TERMINAL_RUN_RETENTION_COUNT {
+            let run_id = format!("done-{index}");
+            let parent = detect_parent(
+                &run_id,
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                &[],
+                now - 10_000,
+            );
+            queue.register_parent(parent, Vec::new(), now - 10_000);
+            assert!(queue.finish_parent(
+                &run_id,
+                ParentState::Done,
+                TaskStats::default(),
+                now - 100 + index as i64,
+            ));
+        }
+        let slot = source("s1");
+        let long_running = detect_parent(
+            "long-running",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            std::slice::from_ref(&slot),
+            old,
+        );
+        queue.register_parent(long_running, vec![slot.clone()], old);
+        assert!(
+            queue.try_dispatch(old).is_some(),
+            "长运行父运行的子任务已派发"
+        );
+        let affected = queue.clear_all();
+        assert!(affected >= 1);
+        let snapshot = queue
+            .parent_snapshot("long-running", now + 1)
+            .expect("长运行父运行存在");
+        assert_eq!(snapshot.state, ParentState::Cancelled);
+        let finished_at = snapshot.finished_at.expect("批量取消必须写入 finished_at");
+        assert!(
+            finished_at >= now,
+            "finished_at 应为取消时间: {finished_at} < {now}"
+        );
+        assert_eq!(
+            queue.prune_terminal_runs(now + 1),
+            0,
+            "刚批量取消的长运行父运行不得按 created_at 立即裁剪"
+        );
+        assert!(queue.parent_snapshot("long-running", now + 1).is_some());
     }
 }
