@@ -19,7 +19,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::subs::SourceStatus;
+use crate::{config::model::Config, quality::task_store::TaskStore, subs::SourceStatus};
 
 /// 一条源正文缓存。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +282,44 @@ impl SourceCache {
         table.gate_flushed.remove(source_id);
     }
 
+    /// 启动归一化单个源的 gate 阶段。
+    ///
+    /// 有 pending 时写入 `queued` 并清除暂停标记；否则残留的
+    /// `gating`/`queued`/`paused` 会被清除。终态保持不变。
+    pub fn normalize_startup_phase(&self, source_id: &str, has_pending: bool, now_secs: i64) {
+        let mut table = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if has_pending {
+            let status = table.statuses.entry(source_id.to_string()).or_default();
+            status.gate_phase = "queued".to_string();
+            status.gate_paused = false;
+            status.gate_pause_reason.clear();
+            status.gate_last_at = unix_from_i64(now_secs);
+            self.persist_status(&table);
+            table.gate_flushed.insert(
+                source_id.to_string(),
+                GateFlush {
+                    phase: "queued".to_string(),
+                    at: now_secs,
+                },
+            );
+            return;
+        }
+        let Some(status) = table.statuses.get_mut(source_id) else {
+            return;
+        };
+        if !matches!(status.gate_phase.as_str(), "gating" | "queued" | "paused") {
+            return;
+        }
+        status.gate_phase.clear();
+        status.gate_paused = false;
+        status.gate_pause_reason.clear();
+        self.persist_status(&table);
+        table.gate_flushed.remove(source_id);
+    }
+
     /// 按状态锁内的当前内存表落盘。调用方必须持有状态锁。
     fn persist_status(&self, table: &StatusTable) {
         let _ = write_atomic(
@@ -313,6 +351,40 @@ impl SourceCache {
         }
         self.persist_status(&table);
         true
+    }
+}
+
+/// 启动时归一化残留 gate 阶段。
+///
+/// 存在待决行的有效源写 `queued`；无 pending 且原阶段为
+/// `gating`/`queued`/`paused` 时清除阶段与暂停标记。
+pub fn normalize_gate_phase_at_startup(config: &Config, pending: &TaskStore, cache: &SourceCache) {
+    let pending_sources: std::collections::HashSet<String> = match pending.pending_sources() {
+        Ok(sources) => sources.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(%error, "读取 pending 源失败，跳过启动门控归一");
+            return;
+        }
+    };
+    let now = crate::schedule::now_epoch();
+    let configured: std::collections::HashSet<&str> = config
+        .playlist
+        .sources
+        .iter()
+        .map(|source| source.id.as_str())
+        .collect();
+    for source in &config.playlist.sources {
+        let has_pending =
+            pending_sources.contains(&source.id) && source.enabled && source.mode == "sync";
+        cache.normalize_startup_phase(&source.id, has_pending, now);
+    }
+    for (source_id, status) in cache.statuses() {
+        if configured.contains(source_id.as_str()) {
+            continue;
+        }
+        if matches!(status.gate_phase.as_str(), "gating" | "queued" | "paused") {
+            cache.normalize_startup_phase(&source_id, false, now);
+        }
     }
 }
 

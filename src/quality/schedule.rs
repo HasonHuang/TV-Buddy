@@ -1,9 +1,14 @@
 //! 质量校验调度：周期、预算与手动入口。
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{
-    config::model::{Channel, Config, Group},
+    config::model::{Channel, Config, Group, PlaylistSource},
     state::AppState,
 };
 
@@ -13,10 +18,12 @@ use super::{
     engine::{due_targets, RunTrigger},
     identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
     probe::{ProbeLimits, ProbeMode},
-    queue::{CancelFlag, ParentKind, ParentRun, ParentState, SlotKey, TaskTrigger},
+    queue::{
+        CancelFlag, ParentKind, ParentRun, ParentState, SlotKey, Task, TaskStats, TaskTrigger,
+    },
     rules::EffectiveRules,
     state::{RunError, RunMode, RunScope},
-    task_store::{PendingPayload, PendingRow, TaskStore},
+    task_store::{GuardScope, PendingPayload, PendingRow, PendingState, SourceState, TaskStore},
     worker::{self, WorkItem, WorkItemClass},
 };
 
@@ -637,6 +644,672 @@ pub fn enqueue_periodic_all(state: &Arc<AppState>, now: i64) -> Option<String> {
     Some(run_id)
 }
 
+/// 启动回填结果。用于启动日志。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupReport {
+    pub created_states: usize,
+    pub removed_pending: usize,
+    pub removed_ledger: usize,
+    pub unsupported_sources: usize,
+}
+
+/// 到期扫描结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub retry_sources: usize,
+    pub synthetic_parent: bool,
+    pub skipped_busy: usize,
+}
+
+/// 每日治理结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MaintenanceReport {
+    pub pruned_ledger: usize,
+    pub removed_pending: usize,
+    pub cleaned_sources: usize,
+}
+
+/// 账本裁剪批大小。
+pub(crate) const LEDGER_PRUNE_BATCH: usize = 500;
+/// `quality_meta` 键：最近一次每日治理时间。
+const MAINTENANCE_META_KEY: &str = "maintenance_at";
+
+fn key_hash(value: &str) -> String {
+    identity::sha256_hex(value.as_bytes())
+}
+
+/// 启动回填：补齐源状态，清理源不存在或身份不匹配的 pending 与账本。
+///
+/// `ffprobe_ready` 仅为对齐启动接口保留；回填不探测，也不计算候选指纹。
+pub fn startup_backfill(
+    config: &Config,
+    task_store: &TaskStore,
+    now: i64,
+    ffprobe_ready: bool,
+) -> anyhow::Result<StartupReport> {
+    let _ = ffprobe_ready;
+    let sources_by_id: HashMap<&str, &PlaylistSource> = config
+        .playlist
+        .sources
+        .iter()
+        .map(|source| (source.id.as_str(), source))
+        .collect();
+    task_store.with_tx(|tx| {
+        let mut report = StartupReport::default();
+        let mut states: HashMap<String, SourceState> = HashMap::new();
+        for source in &config.playlist.sources {
+            let state = match TaskStore::source_state_tx(tx, &source.id)? {
+                Some(state) => state,
+                None => {
+                    let state = SourceState {
+                        source_id: source.id.clone(),
+                        incarnation: uuid::Uuid::new_v4().to_string(),
+                        generation: 1,
+                        plan_hash: identity::plan_hash(config, source),
+                        resync_due: 0,
+                        recovery_attempts: 0,
+                        recovery_next_due: 0,
+                        updated_at: now,
+                    };
+                    TaskStore::put_source_state_tx(tx, &state)?;
+                    report.created_states += 1;
+                    state
+                }
+            };
+            states.insert(source.id.clone(), state);
+        }
+
+        let mut unsupported_sources: HashSet<String> = HashSet::new();
+        for row in TaskStore::all_pending_tx(tx, None)? {
+            let invalid = match sources_by_id.get(row.source_id.as_str()) {
+                None => true,
+                Some(source) => !source.enabled || source.mode != "sync",
+            };
+            if invalid {
+                TaskStore::delete_pending_tx(tx, row.id)?;
+                report.removed_pending += 1;
+                continue;
+            }
+            let Some(state) = states.get(&row.source_id) else {
+                TaskStore::delete_pending_tx(tx, row.id)?;
+                report.removed_pending += 1;
+                continue;
+            };
+            if row.incarnation != state.incarnation {
+                TaskStore::delete_pending_tx(tx, row.id)?;
+                report.removed_pending += 1;
+                continue;
+            }
+            if row.payload_version != PENDING_PAYLOAD_VERSION {
+                TaskStore::delete_pending_tx(tx, row.id)?;
+                report.removed_pending += 1;
+                tx.execute(
+                    "UPDATE quality_source_state SET resync_due = ?1, updated_at = ?2 \
+                     WHERE source_id = ?3",
+                    rusqlite::params![now, now, row.source_id],
+                )?;
+                unsupported_sources.insert(row.source_id);
+            }
+        }
+        report.unsupported_sources = unsupported_sources.len();
+
+        let ledger_sources: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT DISTINCT source_id FROM quality_ledger ORDER BY source_id")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        let batch = i64::try_from(LEDGER_PRUNE_BATCH).unwrap_or(i64::MAX);
+        for source_id in ledger_sources {
+            match states.get(&source_id) {
+                None => loop {
+                    let deleted = tx.execute(
+                        "DELETE FROM quality_ledger WHERE rowid IN ( \
+                         SELECT rowid FROM quality_ledger WHERE source_id = ?1 LIMIT ?2)",
+                        rusqlite::params![source_id, batch],
+                    )?;
+                    report.removed_ledger += deleted;
+                    if deleted < LEDGER_PRUNE_BATCH {
+                        break;
+                    }
+                },
+                Some(state) => loop {
+                    let deleted = tx.execute(
+                        "DELETE FROM quality_ledger WHERE rowid IN ( \
+                         SELECT rowid FROM quality_ledger \
+                         WHERE source_id = ?1 AND incarnation != ?2 LIMIT ?3)",
+                        rusqlite::params![source_id, state.incarnation, batch],
+                    )?;
+                    report.removed_ledger += deleted;
+                    if deleted < LEDGER_PRUNE_BATCH {
+                        break;
+                    }
+                },
+            }
+        }
+        Ok(report)
+    })
+}
+
+fn pending_row_slot(row: &PendingRow) -> Option<SlotKey> {
+    if !row.source_id.is_empty() {
+        return Some(SlotKey::Source(row.source_id.clone()));
+    }
+    if !row.existing_gid.is_empty() && !row.existing_cid.is_empty() {
+        return Some(SlotKey::ManualChannel {
+            gid: row.existing_gid.clone(),
+            cid: row.existing_cid.clone(),
+        });
+    }
+    None
+}
+
+/// 扫描到期的 pending 行并按 guard 范围入队重试任务。
+///
+/// 不拿 `sync_lock`，不抓取源正文。槽忙的源留待下一轮。
+pub fn scan_due_pending(state: &Arc<AppState>, now: i64) -> anyhow::Result<ScanReport> {
+    let due_rows = state.task_store.due_pending(now)?;
+    if due_rows.is_empty() {
+        return Ok(ScanReport::default());
+    }
+    let config = state.snapshot();
+    let mut report = ScanReport::default();
+    let mut skipped_slots: HashSet<SlotKey> = HashSet::new();
+    let mut source_scope: BTreeSet<String> = BTreeSet::new();
+    let mut all_scope: BTreeSet<String> = BTreeSet::new();
+    let mut lease_expired = 0usize;
+    let oldest_age = due_rows
+        .iter()
+        .map(|row| now.saturating_sub(row.updated_at).max(0))
+        .max()
+        .unwrap_or(0);
+    for row in &due_rows {
+        if row.state == PendingState::AwaitingProbe {
+            lease_expired += 1;
+        }
+        let Some(slot) = pending_row_slot(row) else {
+            continue;
+        };
+        if state.quality_queue.slot_busy(&slot) {
+            skipped_slots.insert(slot);
+            continue;
+        }
+        if row.source_id.is_empty() {
+            continue;
+        }
+        match row.guard_scope {
+            GuardScope::Source => {
+                source_scope.insert(row.source_id.clone());
+            }
+            GuardScope::All => {
+                all_scope.insert(row.source_id.clone());
+            }
+        }
+    }
+    report.skipped_busy = skipped_slots.len();
+
+    for source_id in &source_scope {
+        let Some(state_row) = state.task_store.source_state(source_id)? else {
+            continue;
+        };
+        let source_valid = config
+            .playlist
+            .sources
+            .iter()
+            .any(|source| &source.id == source_id && source.enabled && source.mode == "sync");
+        if !source_valid {
+            continue;
+        }
+        if state.task_store.pending_for_source(source_id)?.is_empty() {
+            continue;
+        }
+        let task = Task::admission_retry(
+            SlotKey::Source(source_id.clone()),
+            source_id,
+            &state_row.incarnation,
+            state_row.generation,
+            now,
+        );
+        state.quality_queue.enqueue(task, now);
+        report.retry_sources += 1;
+    }
+
+    if !all_scope.is_empty() {
+        let has_synthetic = state.quality_queue.parent_runs(now).iter().any(|parent| {
+            parent.kind == ParentKind::SyntheticRetryAll
+                && matches!(
+                    parent.state,
+                    ParentState::Queued | ParentState::Active | ParentState::Paused
+                )
+        });
+        if !has_synthetic {
+            let mut child_slots = Vec::new();
+            for source_id in &all_scope {
+                let source_valid = config.playlist.sources.iter().any(|source| {
+                    &source.id == source_id && source.enabled && source.mode == "sync"
+                });
+                if !source_valid {
+                    continue;
+                }
+                if state.task_store.source_state(source_id)?.is_none() {
+                    continue;
+                }
+                if state.task_store.pending_for_source(source_id)?.is_empty() {
+                    continue;
+                }
+                child_slots.push(SlotKey::Source(source_id.clone()));
+            }
+            if !child_slots.is_empty() {
+                let run_id = format!("q-{}", uuid::Uuid::new_v4());
+                let parent = ParentRun {
+                    run_id,
+                    trigger: RunTrigger::Schedule,
+                    scope: RunScope::All,
+                    kind: ParentKind::SyntheticRetryAll,
+                    state: ParentState::Queued,
+                    cancel: CancelFlag::new(),
+                    created_at: now,
+                    started_at: None,
+                    finished_at: None,
+                    children: BTreeMap::new(),
+                    stats: TaskStats::default(),
+                    bypass_cache: false,
+                    include_not_due: false,
+                    measure_only: !config.quality.enabled,
+                };
+                let _ = state
+                    .quality_queue
+                    .register_parent(parent, child_slots, now);
+                report.synthetic_parent = true;
+            }
+        }
+    }
+
+    state.quality_queue.notify().notify_one();
+    if report.retry_sources > 0 || report.synthetic_parent || report.skipped_busy > 0 {
+        let snapshot = state.quality_queue.snapshot(now);
+        tracing::debug!(
+            due_rows = due_rows.len(),
+            oldest_age_secs = oldest_age,
+            lease_expired,
+            retry_sources = report.retry_sources,
+            synthetic_parent = report.synthetic_parent,
+            skipped_busy = report.skipped_busy,
+            queue_len = snapshot.queued,
+            running_slots = snapshot.running,
+            "扫描到期 pending 完成"
+        );
+    }
+    Ok(report)
+}
+
+fn pending_row_exempt(config: &Config, source: &PlaylistSource, row: &PendingRow) -> bool {
+    if row.payload_version != PENDING_PAYLOAD_VERSION {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<PendingPayload>(&row.payload) else {
+        return false;
+    };
+    let target = identity::pending_target_group(config, source, &payload.group);
+    crate::quality::exempt::candidate(
+        source,
+        target,
+        &payload.channel.source_group,
+        &payload.channel.rule_key,
+        &payload.channel.url,
+    )
+    .is_some()
+}
+
+fn cleanup_recovery_source(state: &AppState, source_id: &str, now: i64) {
+    let result = state.task_store.with_tx(|tx| {
+        TaskStore::clear_source_pending_tx(tx, source_id)?;
+        TaskStore::clear_source_ledger_tx(tx, source_id)?;
+        TaskStore::clear_source_recovery_tx(tx, source_id, now)?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        tracing::warn!(
+            source_key = %key_hash(source_id),
+            %error,
+            "清理恢复源失败"
+        );
+    }
+    state.sources.normalize_startup_phase(source_id, false, now);
+}
+
+/// 启动恢复流程。分类待决源，必要时触发重新同步并按退避重试。
+///
+/// 在调度器与 worker 启动后作为后台任务运行。没有 pending 的源不会抓取。
+pub async fn startup_recover(state: Arc<AppState>) {
+    let pending_sources = match state.task_store.pending_sources() {
+        Ok(sources) => sources,
+        Err(error) => {
+            tracing::warn!(%error, "读取待恢复源失败");
+            return;
+        }
+    };
+    if pending_sources.is_empty() {
+        return;
+    }
+    let now = crate::schedule::now_epoch();
+    let config = state.snapshot();
+    let ffprobe_ready = if config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    let mut recovery_queue: Vec<String> = Vec::new();
+    for source_id in pending_sources {
+        let config = state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == source_id);
+        let invalid = !source.is_some_and(|source| source.enabled && source.mode == "sync");
+        if invalid {
+            cleanup_recovery_source(&state, &source_id, now);
+            continue;
+        }
+        let Some(source) = source else {
+            continue;
+        };
+        let rows = match state.task_store.pending_for_source(&source_id) {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    source_key = %key_hash(&source_id),
+                    %error,
+                    "读取恢复源 pending 失败"
+                );
+                continue;
+            }
+        };
+        let all_exempt = rows
+            .iter()
+            .all(|row| pending_row_exempt(&config, source, row));
+        if !config.quality.enabled || all_exempt {
+            match state
+                .startup_flush_pending_source(&source_id, now, ffprobe_ready)
+                .await
+            {
+                Ok(flushed) => {
+                    if let Err(error) = state.task_store.clear_recovery(&source_id, now) {
+                        tracing::warn!(
+                            source_key = %key_hash(&source_id),
+                            %error,
+                            "清除恢复标记失败"
+                        );
+                    }
+                    state
+                        .sources
+                        .normalize_startup_phase(&source_id, false, now);
+                    tracing::info!(
+                        source_key = %key_hash(&source_id),
+                        flushed,
+                        "启动恢复无探测 flush 完成"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        source_key = %key_hash(&source_id),
+                        %error,
+                        "启动恢复 flush 失败，改为重新同步"
+                    );
+                    let _ = state.task_store.set_resync_due(&source_id, now, now);
+                    recovery_queue.push(source_id);
+                }
+            }
+            continue;
+        }
+        let missing_state = match state.task_store.source_state(&source_id) {
+            Ok(state_row) => state_row.is_none(),
+            Err(error) => {
+                tracing::warn!(
+                    source_key = %key_hash(&source_id),
+                    %error,
+                    "读取恢复源状态失败"
+                );
+                true
+            }
+        };
+        if missing_state {
+            let fresh = SourceState {
+                source_id: source_id.clone(),
+                incarnation: uuid::Uuid::new_v4().to_string(),
+                generation: 1,
+                plan_hash: identity::plan_hash(&config, source),
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: now,
+            };
+            if let Err(error) = state
+                .task_store
+                .with_tx(|tx| TaskStore::put_source_state_tx(tx, &fresh))
+            {
+                tracing::warn!(
+                    source_key = %key_hash(&source_id),
+                    %error,
+                    "补齐恢复源状态失败"
+                );
+                continue;
+            }
+        }
+        if let Err(error) = state.task_store.set_resync_due(&source_id, now, now) {
+            tracing::warn!(
+                source_key = %key_hash(&source_id),
+                %error,
+                "标记源重新同步失败"
+            );
+            continue;
+        }
+        recovery_queue.push(source_id);
+    }
+
+    while !recovery_queue.is_empty() {
+        let mut remaining = Vec::new();
+        for source_id in recovery_queue {
+            let config = state.snapshot();
+            let valid_source =
+                config.playlist.sources.iter().any(|source| {
+                    source.id == source_id && source.enabled && source.mode == "sync"
+                });
+            if !valid_source {
+                cleanup_recovery_source(&state, &source_id, crate::schedule::now_epoch());
+                continue;
+            }
+            let pending = match state.task_store.pending_for_source(&source_id) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(
+                        source_key = %key_hash(&source_id),
+                        %error,
+                        "读取恢复源 pending 失败"
+                    );
+                    remaining.push(source_id);
+                    continue;
+                }
+            };
+            if pending.is_empty() {
+                continue;
+            }
+            let now = crate::schedule::now_epoch();
+            let state_row = match state.task_store.source_state(&source_id) {
+                Ok(row) => row,
+                Err(error) => {
+                    tracing::warn!(
+                        source_key = %key_hash(&source_id),
+                        %error,
+                        "读取恢复源状态失败"
+                    );
+                    remaining.push(source_id);
+                    continue;
+                }
+            };
+            if let Some(row) = &state_row {
+                if row.recovery_next_due != 0 && row.recovery_next_due > now {
+                    tracing::debug!(
+                        source_key = %key_hash(&source_id),
+                        attempt = row.recovery_attempts,
+                        next_due = row.recovery_next_due,
+                        "恢复同步等待退避到期"
+                    );
+                    remaining.push(source_id);
+                    continue;
+                }
+            }
+            let result = crate::subscription::sync_source(&state, &source_id, false).await;
+            let after = crate::schedule::now_epoch();
+            match result {
+                Ok(report) if !report.blocked => {
+                    if let Err(error) = state.task_store.clear_recovery(&source_id, after) {
+                        tracing::warn!(
+                            source_key = %key_hash(&source_id),
+                            %error,
+                            "清除恢复标记失败"
+                        );
+                    }
+                    tracing::info!(
+                        source_key = %key_hash(&source_id),
+                        "启动恢复同步成功"
+                    );
+                }
+                Ok(_) => {
+                    let attempts = state
+                        .task_store
+                        .record_recovery_failure(&source_id, after)
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        source_key = %key_hash(&source_id),
+                        attempt = attempts,
+                        "启动恢复同步被空清单拦截"
+                    );
+                    remaining.push(source_id);
+                }
+                Err(error) => {
+                    let attempts = match state.task_store.record_recovery_failure(&source_id, after)
+                    {
+                        Ok(attempts) => attempts,
+                        Err(record_error) => {
+                            tracing::warn!(
+                                source_key = %key_hash(&source_id),
+                                %record_error,
+                                "记录恢复失败退避失败"
+                            );
+                            0
+                        }
+                    };
+                    tracing::warn!(
+                        source_key = %key_hash(&source_id),
+                        attempt = attempts,
+                        %error,
+                        "启动恢复同步失败"
+                    );
+                    remaining.push(source_id);
+                }
+            }
+        }
+        recovery_queue = remaining;
+        if recovery_queue.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(PENDING_SCAN_INTERVAL_SECS)).await;
+    }
+}
+
+/// 循环裁剪账本直到剩余不足一批。
+pub(crate) fn prune_ledger_batches(
+    task_store: &TaskStore,
+    cutoff: i64,
+    batch: usize,
+) -> anyhow::Result<usize> {
+    let batch = batch.max(1);
+    let mut total = 0usize;
+    loop {
+        let deleted = task_store.ledger_prune_batch(cutoff, batch)?;
+        total = total.saturating_add(deleted);
+        if deleted < batch {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// 每日治理：按保留期裁剪账本，清理无效源 pending 与恢复标记。
+pub(crate) fn run_daily_maintenance(
+    state: &Arc<AppState>,
+    now: i64,
+) -> anyhow::Result<MaintenanceReport> {
+    let config = state.snapshot();
+    let mut report = MaintenanceReport::default();
+    let days = config.quality.result_retention_days;
+    if days > 0 {
+        let seconds = i64::try_from(days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+        let cutoff = now.saturating_sub(seconds);
+        report.pruned_ledger = prune_ledger_batches(&state.task_store, cutoff, LEDGER_PRUNE_BATCH)?;
+    }
+    let invalid: Vec<String> = state
+        .task_store
+        .pending_sources()?
+        .into_iter()
+        .filter(|source_id| {
+            config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| &source.id == source_id)
+                .is_none_or(|source| !source.enabled || source.mode != "sync")
+        })
+        .collect();
+    for source_id in invalid {
+        let removed = state.task_store.with_tx(|tx| {
+            let removed = TaskStore::all_pending_tx(tx, Some(&source_id))?.len();
+            TaskStore::clear_source_pending_tx(tx, &source_id)?;
+            TaskStore::clear_source_ledger_tx(tx, &source_id)?;
+            TaskStore::clear_source_recovery_tx(tx, &source_id, now)?;
+            Ok(removed)
+        })?;
+        report.removed_pending += removed;
+        report.cleaned_sources += 1;
+        state
+            .sources
+            .normalize_startup_phase(&source_id, false, now);
+    }
+    tracing::info!(
+        pruned_ledger = report.pruned_ledger,
+        cleaned_sources = report.cleaned_sources,
+        removed_pending = report.removed_pending,
+        "质量任务每日维护完成"
+    );
+    Ok(report)
+}
+
+fn maybe_run_daily_maintenance(state: &Arc<AppState>, now: i64) {
+    let last = state
+        .quality_store
+        .meta_get(MAINTENANCE_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    if last > 0 && now.saturating_sub(last) < 86_400 {
+        return;
+    }
+    if let Err(error) = run_daily_maintenance(state, now) {
+        tracing::warn!(%error, "质量任务每日维护失败");
+    }
+    let _ = state
+        .quality_store
+        .meta_set(MAINTENANCE_META_KEY, &now.to_string());
+}
+
 /// 清理过期结果。
 pub fn cleanup_quality_results(state: &AppState) -> anyhow::Result<usize> {
     let config = state.snapshot();
@@ -686,36 +1359,61 @@ pub async fn run_now(
     Ok((run_id, 0))
 }
 
-/// 队列路径单轮检查：启动 worker 池，质量开启时触发周期入队。
+/// 队列路径单轮检查：启动 worker 池，质量开启时扫描待决行、每日治理并触发周期入队。
 fn queue_loop_tick(state: &Arc<AppState>, config: &Config, now: i64) {
     super::worker::spawn_quality_workers(state.clone());
     if config.quality.enabled {
-        // Task 16: scan_due_pending
+        match scan_due_pending(state, now) {
+            Ok(report) => {
+                if report.retry_sources > 0 || report.synthetic_parent || report.skipped_busy > 0 {
+                    tracing::debug!(
+                        retry_sources = report.retry_sources,
+                        synthetic_parent = report.synthetic_parent,
+                        skipped_busy = report.skipped_busy,
+                        "队列扫描已处理到期 pending"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "扫描到期待决行失败"),
+        }
+        maybe_run_daily_maintenance(state, now);
         if check_periodic_due(state, now) {
             let _ = enqueue_periodic_all(state, now);
         }
     }
 }
 
-/// 周期调度。启动后等待 60 秒，每 30 秒检查一次。
+/// 周期调度。队列路径立即启动并每 30 秒扫描；旧引擎路径等待 60 秒后每 30 秒检查。
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let startup_due_at = crate::schedule::now_epoch();
+        let mut startup_due_at = crate::schedule::now_epoch();
+        let mut legacy_waited = false;
         let mut last_cleanup = 0i64;
         loop {
             let config = (*state.snapshot()).clone();
             let now = crate::schedule::now_epoch();
-            if now.saturating_sub(last_cleanup) >= 86_400 {
+            if config.quality.queue_enabled {
+                if last_cleanup == 0 || now.saturating_sub(last_cleanup) >= 86_400 {
+                    if let Err(error) = cleanup_quality_results(&state) {
+                        tracing::warn!(%error, "清理质量结果失败");
+                    }
+                    last_cleanup = now;
+                }
+                queue_loop_tick(&state, &config, now);
+                tokio::time::sleep(Duration::from_secs(PENDING_SCAN_INTERVAL_SECS)).await;
+                continue;
+            }
+            if !legacy_waited {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                startup_due_at = crate::schedule::now_epoch();
+                legacy_waited = true;
+                continue;
+            }
+            if last_cleanup == 0 || now.saturating_sub(last_cleanup) >= 86_400 {
                 if let Err(error) = cleanup_quality_results(&state) {
                     tracing::warn!(%error, "清理质量结果失败");
                 }
                 last_cleanup = now;
-            }
-            if config.quality.queue_enabled {
-                queue_loop_tick(&state, &config, now);
-                tokio::time::sleep(Duration::from_secs(PENDING_SCAN_INTERVAL_SECS)).await;
-                continue;
             }
             if !config.quality.enabled || next_run_at(&config, 0, now).is_none() {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -772,7 +1470,15 @@ pub fn spawn(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
 
     use rusqlite::Transaction;
 
@@ -781,15 +1487,16 @@ mod tests {
         config::model::{Channel, Group, PlaylistSource, QualityOverride},
         quality::{
             admission::{rule_hash, url_hash_hex, ProbeSignature},
+            gate::CandidateOutcome,
             identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
-            queue::{ParentKind, ParentState, SlotKey, TaskTrigger},
-            rules::effective_rules,
+            queue::{EnqueueOutcome, ParentKind, ParentState, SlotKey, TaskKind, TaskTrigger},
+            rules::{effective_rules, Measurement, Reason, Verdict},
             store::QualityResult,
             task_store::{
-                GuardScope, NewPending, PendingPayload, PendingRow, PendingState, SourceState,
-                TaskStore,
+                GuardScope, LedgerRow, LedgerStatus, NewPending, PendingPayload, PendingRow,
+                PendingState, SourceState, StoredMeasurement, TaskStore,
             },
-            worker::WorkItemClass,
+            worker::{ProbeRequest, Prober, WorkItemClass},
         },
         subscription::{PlannedChannel, PlannedGroup},
     };
@@ -1796,5 +2503,1240 @@ mod tests {
         assert!(measure_keys.contains(&"sync:s1:k_fresh"));
         assert!(!measure_keys.contains(&"sync:s1:k_exempt"));
         assert!(!measure_keys.contains(&"sync:s1:k_old"));
+    }
+
+    struct MockServer {
+        base: String,
+        hits: Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    struct MockServerState {
+        hits: Arc<Mutex<HashMap<String, usize>>>,
+        playlists: HashMap<String, String>,
+        fail_first: HashMap<String, usize>,
+    }
+
+    impl MockServer {
+        fn hits(&self, name: &str) -> usize {
+            self.hits
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    async fn mock_playlist_handler(
+        axum::extract::State(state): axum::extract::State<Arc<MockServerState>>,
+        axum::extract::Path(name): axum::extract::Path<String>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let hit = {
+            let mut hits = state.hits.lock().unwrap_or_else(|error| error.into_inner());
+            let count = hits.entry(name.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if hit <= state.fail_first.get(&name).copied().unwrap_or(0) {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
+        }
+        match state.playlists.get(&name) {
+            Some(body) => (axum::http::StatusCode::OK, body.clone()).into_response(),
+            None => (axum::http::StatusCode::NOT_FOUND, "missing").into_response(),
+        }
+    }
+
+    async fn mock_server(playlists: &[(&str, String)], fail_first: &[(&str, usize)]) -> MockServer {
+        let hits = Arc::new(Mutex::new(HashMap::new()));
+        let state = Arc::new(MockServerState {
+            hits: hits.clone(),
+            playlists: playlists
+                .iter()
+                .map(|(name, body)| ((*name).to_string(), body.clone()))
+                .collect(),
+            fail_first: fail_first
+                .iter()
+                .map(|(name, count)| ((*name).to_string(), *count))
+                .collect(),
+        });
+        let app = axum::Router::new()
+            .route("/:name", axum::routing::get(mock_playlist_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试服务器");
+        let addr = listener.local_addr().expect("测试地址");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockServer {
+            base: format!("http://{addr}"),
+            hits,
+        }
+    }
+
+    fn mock_playlist(channel_url: &str) -> String {
+        format!("#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"组\",A\n{channel_url}\n")
+    }
+
+    fn test_ledger_row(
+        source_id: &str,
+        incarnation: &str,
+        fingerprint: &str,
+        checked_at: i64,
+    ) -> LedgerRow {
+        LedgerRow {
+            source_id: source_id.to_string(),
+            incarnation: incarnation.to_string(),
+            candidate_fingerprint: fingerprint.to_string(),
+            source_key: format!("key-{fingerprint}"),
+            url_hash: format!("url-{fingerprint}"),
+            rule_hash: "rule".to_string(),
+            probe_fingerprint: "probe".to_string(),
+            status: LedgerStatus::Admitted,
+            attempts: 0,
+            checked_at,
+            next_check_at: checked_at.saturating_add(3_600),
+            measurement: "{}".to_string(),
+        }
+    }
+
+    fn fake_source_state(source_id: &str) -> SourceState {
+        SourceState {
+            source_id: source_id.to_string(),
+            incarnation: format!("{source_id}-inc"),
+            generation: 1,
+            plan_hash: "plan".to_string(),
+            resync_due: 0,
+            recovery_attempts: 0,
+            recovery_next_due: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingProber {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Prober for CountingProber {
+        async fn probe(&self, _state: &Arc<AppState>, request: ProbeRequest) -> CandidateOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            CandidateOutcome {
+                candidate: request.candidate,
+                measurement: Measurement {
+                    reachable: true,
+                    probe_error: false,
+                    http_status: Some(200),
+                    delay_ms: Some(10),
+                    speed_mib: Some(5.0),
+                    width: None,
+                    height: None,
+                    error: None,
+                },
+                verdict: Verdict {
+                    ok: true,
+                    reachable: true,
+                    reason: Reason::Pass,
+                },
+                bytes: 0,
+                duration_ms: 1,
+            }
+        }
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if check() {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待条件超时");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn startup_backfill_creates_state_and_cleans_mismatched_rows() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.playlist.sources.push(sync_source("s2", true));
+        config.playlist.sources.push(sync_source("s3", false));
+        let mut non_sync = sync_source("s4", true);
+        non_sync.mode = "aggregate".into();
+        config.playlist.sources.push(non_sync);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let config = fixture.state.snapshot();
+
+        let s2_state = fixture.seed_source_state("s2", "inc2", 5);
+        let ghost_state = fake_source_state("ghost");
+        let s3_state = fake_source_state("s3");
+        let s4_state = fake_source_state("s4");
+        fixture.seed_pending(
+            "ghost",
+            &[new_pending(
+                &ghost_state,
+                "k-ghost",
+                "http://up/ghost.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        fixture.seed_pending(
+            "s3",
+            &[new_pending(
+                &s3_state,
+                "k-s3",
+                "http://up/s3.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        fixture.seed_pending(
+            "s4",
+            &[new_pending(
+                &s4_state,
+                "k-s4",
+                "http://up/s4.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        let valid = new_pending(&s2_state, "k-valid", "http://up/valid.m3u8", "组", "g", now);
+        let mut stale = new_pending(&s2_state, "k-stale", "http://up/stale.m3u8", "组", "g", now);
+        stale.incarnation = "old-inc".into();
+        let mut unsupported = new_pending(
+            &s2_state,
+            "k-unsupported",
+            "http://up/unsupported.m3u8",
+            "组",
+            "g",
+            now,
+        );
+        unsupported.payload_version = 0;
+        let s2_rows = fixture.seed_pending("s2", &[valid, stale, unsupported]);
+        assert_eq!(s2_rows.len(), 3);
+
+        let ghost_ledger = test_ledger_row("ghost", "any", "fp1", now);
+        let stale_ledger = test_ledger_row("s2", "old-inc", "fp2", now);
+        let valid_ledger = test_ledger_row("s2", "inc2", "fp3", now);
+        fixture
+            .tx(|tx| {
+                TaskStore::ledger_put_tx(tx, &ghost_ledger)?;
+                TaskStore::ledger_put_tx(tx, &stale_ledger)?;
+                TaskStore::ledger_put_tx(tx, &valid_ledger)
+            })
+            .expect("写入账本");
+
+        let report =
+            startup_backfill(&config, &fixture.state.task_store, now, false).expect("启动回填");
+        assert_eq!(
+            report,
+            StartupReport {
+                created_states: 3,
+                removed_pending: 5,
+                removed_ledger: 2,
+                unsupported_sources: 1,
+            },
+            "回填报告必须准确"
+        );
+
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态已创建");
+        let s1_source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("s1 配置");
+        assert!(!s1_state.incarnation.is_empty());
+        assert_eq!(s1_state.generation, 1);
+        assert_eq!(s1_state.plan_hash, identity::plan_hash(&config, s1_source));
+        assert_eq!(s1_state.resync_due, 0);
+        assert_eq!(s1_state.recovery_attempts, 0);
+        assert_eq!(s1_state.recovery_next_due, 0);
+        assert_eq!(s1_state.updated_at, now);
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .source_state("s2")
+                .expect("查询")
+                .expect("s2 状态保留")
+                .generation,
+            5
+        );
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .source_state("s2")
+                .expect("查询")
+                .expect("s2 状态保留")
+                .resync_due,
+            now,
+            "不支持版本的 pending 必须标记源重新同步"
+        );
+
+        let s2_pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询");
+        assert_eq!(s2_pending.len(), 1);
+        assert_eq!(s2_pending[0].planned_key, "k-valid");
+        for source in ["ghost", "s3", "s4"] {
+            assert!(fixture
+                .state
+                .task_store
+                .pending_for_source(source)
+                .expect("查询")
+                .is_empty());
+        }
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("ghost", "any", "fp1")
+            .expect("查询")
+            .is_none());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s2", "old-inc", "fp2")
+            .expect("查询")
+            .is_none());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s2", "inc2", "fp3")
+            .expect("查询")
+            .is_some());
+    }
+
+    #[test]
+    fn scan_enqueues_source_retry_for_due_source_scope_pending() {
+        let mut config = quality_config();
+        for id in ["s1", "s2", "s3", "s4", "s5"] {
+            config.playlist.sources.push(sync_source(id, true));
+        }
+        let fixture = Fixture::new(config);
+        let state = &fixture.state;
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc1", 2);
+        let s2_state = fixture.seed_source_state("s2", "inc2", 3);
+        let s3_state = fixture.seed_source_state("s3", "inc3", 4);
+        let s4_state = fixture.seed_source_state("s4", "inc4", 5);
+        let s5_state = fixture.seed_source_state("s5", "inc5", 6);
+
+        let mut retry = new_pending(&s1_state, "k1", "http://up/k1.m3u8", "组", "g", now - 10);
+        retry.state = PendingState::AwaitingRetry;
+        let mut probe_expired =
+            new_pending(&s2_state, "k2", "http://up/k2.m3u8", "组", "g", now - 10);
+        probe_expired.state = PendingState::AwaitingProbe;
+        let mut held = new_pending(&s3_state, "k3", "http://up/k3.m3u8", "组", "g", now - 10);
+        held.state = PendingState::Held;
+        held.guard_scope = GuardScope::Source;
+        let mut future = new_pending(
+            &s4_state,
+            "k4",
+            "http://up/k4.m3u8",
+            "组",
+            "g",
+            now + 10_000,
+        );
+        future.state = PendingState::AwaitingRetry;
+        let mut busy_row = new_pending(&s5_state, "k5", "http://up/k5.m3u8", "组", "g", now - 10);
+        busy_row.state = PendingState::AwaitingRetry;
+        fixture.seed_pending("s1", &[retry]);
+        fixture.seed_pending("s2", &[probe_expired]);
+        fixture.seed_pending("s3", &[held]);
+        fixture.seed_pending("s4", &[future]);
+        fixture.seed_pending("s5", &[busy_row]);
+        let busy_task = Task::admission_sync(
+            SlotKey::Source("s5".into()),
+            "s5",
+            &s5_state.incarnation,
+            s5_state.generation,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(
+            state.quality_queue.enqueue(busy_task.clone(), now),
+            EnqueueOutcome::Queued
+        );
+
+        let report = scan_due_pending(state, now).expect("扫描");
+        assert_eq!(
+            report,
+            ScanReport {
+                retry_sources: 3,
+                synthetic_parent: false,
+                skipped_busy: 1,
+            }
+        );
+        let snapshot = state.quality_queue.snapshot(now);
+        let slot_of = |id: &str| {
+            snapshot
+                .slots
+                .iter()
+                .find(|slot| slot.slot == SlotKey::Source(id.to_string()))
+                .cloned()
+        };
+        for id in ["s1", "s2", "s3"] {
+            let slot = slot_of(id).unwrap_or_else(|| panic!("{id} 应入队重试"));
+            assert_eq!(slot.queued, 1);
+            assert_eq!(slot.queued_kinds, vec![TaskKind::AdmissionRetry]);
+        }
+        assert!(slot_of("s4").is_none(), "未到期行不入队");
+        let busy = slot_of("s5").expect("忙槽保留原任务");
+        assert_eq!(busy.queued, 1);
+        assert_eq!(busy.queued_kinds, vec![TaskKind::AdmissionSync]);
+        assert_eq!(
+            state
+                .quality_queue
+                .try_dispatch(now)
+                .expect("可派发任务")
+                .task
+                .kind,
+            TaskKind::AdmissionSync,
+            "同步任务优先"
+        );
+
+        let sync_task = Task::admission_sync(
+            SlotKey::Source("s1".into()),
+            "s1",
+            &s1_state.incarnation,
+            s1_state.generation,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(
+            state.quality_queue.enqueue(sync_task, now),
+            EnqueueOutcome::Queued,
+            "重试键不替换同步准入键"
+        );
+        let s1_slot = state
+            .quality_queue
+            .snapshot(now)
+            .slots
+            .into_iter()
+            .find(|slot| slot.slot == SlotKey::Source("s1".into()))
+            .expect("s1 槽");
+        assert_eq!(s1_slot.queued_kinds.len(), 2);
+        assert!(s1_slot.queued_kinds.contains(&TaskKind::AdmissionSync));
+        assert!(s1_slot.queued_kinds.contains(&TaskKind::AdmissionRetry));
+    }
+
+    #[test]
+    fn scan_groups_all_scope_held_into_synthetic_all_parent() {
+        let mut config = quality_config();
+        for id in ["s1", "s2", "s3"] {
+            config.playlist.sources.push(sync_source(id, true));
+        }
+        let fixture = Fixture::new(config);
+        let state = &fixture.state;
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc1", 1);
+        let s2_state = fixture.seed_source_state("s2", "inc2", 2);
+        let s3_state = fixture.seed_source_state("s3", "inc3", 3);
+        for (id, state_row, key) in [
+            ("s1", &s1_state, "k1"),
+            ("s2", &s2_state, "k2"),
+            ("s3", &s3_state, "k3"),
+        ] {
+            let mut row = new_pending(
+                state_row,
+                key,
+                &format!("http://up/{key}.m3u8"),
+                "组",
+                "g",
+                now - 10,
+            );
+            row.state = PendingState::Held;
+            row.guard_scope = GuardScope::All;
+            fixture.seed_pending(id, &[row]);
+        }
+        state
+            .quality_store
+            .meta_set("last_run_at", "111")
+            .expect("写 last_run_at");
+        let busy = Task::admission_sync(
+            SlotKey::Source("s3".into()),
+            "s3",
+            &s3_state.incarnation,
+            s3_state.generation,
+            None,
+            false,
+            now,
+        );
+        state.quality_queue.enqueue(busy, now);
+
+        let report = scan_due_pending(state, now).expect("扫描");
+        assert!(report.synthetic_parent);
+        assert_eq!(report.retry_sources, 0);
+        assert_eq!(report.skipped_busy, 1);
+        let parents: Vec<_> = state
+            .quality_queue
+            .parent_runs(now)
+            .into_iter()
+            .filter(|parent| parent.kind == ParentKind::SyntheticRetryAll)
+            .collect();
+        assert_eq!(parents.len(), 1, "只创建一个合成 All 父运行");
+        let parent = &parents[0];
+        assert_eq!(parent.trigger, super::super::engine::RunTrigger::Schedule);
+        assert_eq!(parent.scope, RunScope::All);
+        assert_eq!(parent.state, ParentState::Active);
+        assert!(!parent.bypass_cache);
+        assert!(!parent.include_not_due);
+        let children: Vec<SlotKey> = parent
+            .children
+            .iter()
+            .map(|child| child.slot.clone())
+            .collect();
+        assert_eq!(
+            children,
+            vec![SlotKey::Source("s1".into()), SlotKey::Source("s2".into())],
+            "忙源留待下一轮"
+        );
+        assert_eq!(
+            state
+                .quality_store
+                .meta_get("last_run_at")
+                .expect("读 meta")
+                .as_deref(),
+            Some("111"),
+            "扫描不得写周期 last_run_at"
+        );
+
+        let again = scan_due_pending(state, now).expect("再次扫描");
+        assert!(!again.synthetic_parent, "已有合成父运行时跳过");
+        assert_eq!(
+            state
+                .quality_queue
+                .parent_runs(now)
+                .into_iter()
+                .filter(|parent| parent.kind == ParentKind::SyntheticRetryAll)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_duplicate_work_when_sync_task_present() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        let fixture = Fixture::new(config);
+        let state = &fixture.state;
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc1", 1);
+        let mut row = new_pending(&s1_state, "k1", "http://up/k1.m3u8", "组", "g", now - 10);
+        row.state = PendingState::AwaitingRetry;
+        fixture.seed_pending("s1", &[row]);
+        let sync_task = Task::admission_sync(
+            SlotKey::Source("s1".into()),
+            "s1",
+            &s1_state.incarnation,
+            s1_state.generation,
+            None,
+            false,
+            now,
+        );
+        state.quality_queue.enqueue(sync_task.clone(), now);
+
+        let report = scan_due_pending(state, now).expect("扫描");
+        assert_eq!(report.retry_sources, 0);
+        assert!(!report.synthetic_parent);
+        assert_eq!(report.skipped_busy, 1);
+        let snapshot = state.quality_queue.snapshot(now);
+        assert_eq!(snapshot.queued, 1);
+        assert_eq!(
+            snapshot.slots[0].queued_kinds,
+            vec![TaskKind::AdmissionSync]
+        );
+        let dispatched = state.quality_queue.try_dispatch(now).expect("派发同步任务");
+        assert_eq!(dispatched.task.kind, TaskKind::AdmissionSync);
+        assert_eq!(dispatched.task.task_id, sync_task.task_id);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_resyncs_only_pending_sources_and_respects_backoff() {
+        let server = mock_server(
+            &[
+                ("a.m3u8", mock_playlist("http://up/a.m3u8")),
+                ("b.m3u8", mock_playlist("http://up/b.m3u8")),
+            ],
+            &[("a.m3u8", 1)],
+        )
+        .await;
+        let mut config = quality_config();
+        let mut source_a = sync_source("sA", true);
+        source_a.url = format!("{}/a.m3u8", server.base);
+        let mut source_b = sync_source("sB", true);
+        source_b.url = format!("{}/b.m3u8", server.base);
+        config.playlist.sources.push(source_a);
+        config.playlist.sources.push(source_b);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let config = fixture.state.snapshot();
+        let backfill =
+            startup_backfill(&config, &fixture.state.task_store, now, false).expect("回填");
+        assert_eq!(backfill.created_states, 2);
+        let a_state = fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .expect("sA 状态");
+        let pending = new_pending(&a_state, "k-a", "http://up/a.m3u8", "组", "missing", now);
+        fixture.seed_pending("sA", &[pending]);
+        fixture.state.sources.mark_success("sA");
+        assert!(fixture.state.sources.statuses()["sA"].last_try > 0);
+
+        let handle = tokio::spawn(startup_recover(fixture.state.clone()));
+        wait_until(|| {
+            fixture
+                .state
+                .task_store
+                .source_state("sA")
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.recovery_attempts == 1)
+        })
+        .await;
+        let failed = fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .expect("sA 状态");
+        let failure_now = crate::schedule::now_epoch();
+        assert_eq!(failed.recovery_attempts, 1);
+        assert!(
+            failed.recovery_next_due >= failure_now + 59
+                && failed.recovery_next_due <= failure_now + 61,
+            "首次失败按 60 秒退避: {}",
+            failed.recovery_next_due
+        );
+        assert_ne!(failed.resync_due, 0, "失败必须保留 resync_due");
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("sA")
+                .expect("查询")
+                .len(),
+            1,
+            "失败必须保留 pending"
+        );
+        assert_eq!(server.hits("a.m3u8"), 1, "恢复不受 last_try 与间隔限制");
+        assert_eq!(server.hits("b.m3u8"), 0, "无 pending 的源不抓取");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(server.hits("a.m3u8"), 1, "退避未到时不得再次抓取");
+
+        handle.abort();
+        let _ = handle.await;
+        let mut row = fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .expect("sA 状态");
+        row.recovery_next_due = crate::schedule::now_epoch() - 1;
+        fixture
+            .tx(|tx| TaskStore::put_source_state_tx(tx, &row))
+            .expect("写入恢复状态");
+
+        startup_recover(fixture.state.clone()).await;
+        assert_eq!(server.hits("a.m3u8"), 2, "退避到期后重试成功");
+        assert_eq!(server.hits("b.m3u8"), 0);
+        let recovered = fixture
+            .state
+            .task_store
+            .source_state("sA")
+            .expect("查询")
+            .expect("sA 状态");
+        assert_eq!(recovered.recovery_attempts, 0);
+        assert_eq!(recovered.recovery_next_due, 0);
+        assert_eq!(recovered.resync_due, 0);
+        assert!(!fixture
+            .state
+            .task_store
+            .pending_for_source("sA")
+            .expect("查询")
+            .is_empty());
+        let snapshot = fixture.state.quality_queue.snapshot(now);
+        assert!(snapshot.slots.iter().any(|slot| {
+            slot.slot == SlotKey::Source("sA".into())
+                && slot.queued_kinds.contains(&TaskKind::AdmissionSync)
+        }));
+    }
+
+    #[tokio::test]
+    async fn restart_reuses_fresh_ledger_without_reprobing_checked_candidates() {
+        let server =
+            mock_server(&[("list.m3u8", mock_playlist("http://up/media.m3u8"))], &[]).await;
+        let mut config = quality_config();
+        let mut source = sync_source("s1", true);
+        source.url = format!("{}/list.m3u8", server.base);
+        config.playlist.sources.push(source);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let report = crate::subscription::sync_source(&fixture.state, "s1", false)
+            .await
+            .expect("首次同步");
+        assert!(!report.blocked);
+        let rows = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].clone();
+        let planned_key = row.planned_key.clone();
+        let stored = StoredMeasurement {
+            reachable: true,
+            probe_error: false,
+            error: None,
+            http_status: Some(200),
+            delay_ms: Some(10),
+            speed_mib: Some(5.0),
+            width: None,
+            height: None,
+            bytes: 128,
+            complete: true,
+        };
+        let ledger = LedgerRow {
+            source_id: "s1".to_string(),
+            incarnation: row.incarnation.clone(),
+            candidate_fingerprint: row.candidate_fingerprint.clone(),
+            source_key: planned_key.clone(),
+            url_hash: url_hash_hex("http://up/media.m3u8"),
+            rule_hash: "rule".to_string(),
+            probe_fingerprint: "probe".to_string(),
+            status: LedgerStatus::Admitted,
+            attempts: 0,
+            checked_at: now,
+            next_check_at: now.saturating_add(6 * 3_600),
+            measurement: serde_json::to_string(&stored).expect("序列化测量"),
+        };
+        fixture
+            .tx(|tx| TaskStore::ledger_put_tx(tx, &ledger))
+            .expect("写账本");
+
+        // 模拟重启：新的 AppState 共享同一数据库与缓存目录，内存队列为空。
+        let state2 = Arc::new(
+            AppState::new(
+                fixture.dir.join("tvb.db"),
+                (*fixture.state.snapshot()).clone(),
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("重建状态"),
+        );
+        let prober = Arc::new(CountingProber::default());
+        state2.prober.store(Arc::new(prober.clone()));
+        startup_recover(state2.clone()).await;
+        assert_eq!(server.hits("list.m3u8"), 2);
+        let dispatched = state2
+            .quality_queue
+            .try_dispatch(crate::schedule::now_epoch())
+            .expect("准入任务");
+        assert_eq!(dispatched.task.kind, TaskKind::AdmissionSync);
+        let report = crate::quality::worker::execute_task(&state2, dispatched).await;
+        assert_eq!(
+            report.disposition,
+            crate::quality::queue::TaskDisposition::Done
+        );
+        assert_eq!(
+            prober.calls.load(Ordering::SeqCst),
+            0,
+            "新鲜账本复用不得调用 Prober"
+        );
+        let result = state2
+            .quality_store
+            .get(&format!("sync:s1:{planned_key}"))
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert!(state2
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询")
+            .is_empty());
+    }
+
+    #[test]
+    fn ledger_prune_respects_retention_and_pending_references() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc", 1);
+        let mut pending = new_pending(&s1_state, "k1", "http://up/k1.m3u8", "组", "g", now);
+        pending.candidate_fingerprint = "fp1".to_string();
+        fixture.seed_pending("s1", &[pending]);
+        let rows = [
+            test_ledger_row("s1", "inc", "fp1", now - 8 * 86_400),
+            test_ledger_row("s1", "inc", "fp2", now - 8 * 86_400),
+            test_ledger_row("s1", "inc", "fp3", now - 6 * 86_400),
+            test_ledger_row("s1", "inc", "fp4", now - 7 * 86_400),
+        ];
+        fixture
+            .tx(|tx| {
+                for row in &rows {
+                    TaskStore::ledger_put_tx(tx, row)?;
+                }
+                Ok(())
+            })
+            .expect("写入账本");
+
+        let report = run_daily_maintenance(&fixture.state, now).expect("每日维护");
+        assert_eq!(report.pruned_ledger, 1);
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", "fp1")
+            .expect("查询")
+            .is_some());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", "fp2")
+            .expect("查询")
+            .is_none());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", "fp3")
+            .expect("查询")
+            .is_some());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", "fp4")
+            .expect("查询")
+            .is_some());
+
+        let batch_rows: Vec<LedgerRow> = (5..=11)
+            .map(|index| test_ledger_row("s1", "inc", &format!("fp{index}"), now - 9 * 86_400))
+            .collect();
+        fixture
+            .tx(|tx| {
+                for row in &batch_rows {
+                    TaskStore::ledger_put_tx(tx, row)?;
+                }
+                Ok(())
+            })
+            .expect("写入批次账本");
+        let cutoff = now - 7 * 86_400;
+        let pruned = prune_ledger_batches(&fixture.state.task_store, cutoff, 2).expect("分批裁剪");
+        assert_eq!(pruned, 7, "必须循环多批直到删完");
+
+        fixture
+            .state
+            .commit_quality_config_tx(|_tx, config| {
+                config.quality.result_retention_days = 0;
+                Ok(((), true))
+            })
+            .expect("关闭保留期");
+        let old = test_ledger_row("s1", "inc", "fp12", now - 10 * 86_400);
+        fixture
+            .tx(|tx| TaskStore::ledger_put_tx(tx, &old))
+            .expect("写入旧账本");
+        let report = run_daily_maintenance(&fixture.state, now).expect("维护");
+        assert_eq!(report.pruned_ledger, 0, "保留期为 0 时不裁剪");
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", "fp12")
+            .expect("查询")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn crash_after_sync_commit_before_enqueue_recovers_via_resync() {
+        let server = mock_server(
+            &[
+                ("s1.m3u8", mock_playlist("http://up/s1.m3u8")),
+                ("s2.m3u8", mock_playlist("http://up/s2.m3u8")),
+            ],
+            &[],
+        )
+        .await;
+        let mut config = quality_config();
+        let mut s1 = sync_source("s1", true);
+        s1.url = format!("{}/s1.m3u8", server.base);
+        let mut s2 = sync_source("s2", true);
+        s2.url = format!("{}/s2.m3u8", server.base);
+        config.playlist.sources.push(s1);
+        config.playlist.sources.push(s2);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let report = crate::subscription::sync_source(&fixture.state, "s1", false)
+            .await
+            .expect("首次同步");
+        assert!(!report.blocked);
+        assert_eq!(server.hits("s1.m3u8"), 1);
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .source_state("s1")
+                .expect("查询")
+                .expect("s1 状态")
+                .resync_due,
+            0
+        );
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询")
+                .len(),
+            1
+        );
+        // 立即提交后崩溃：pending 与源状态已落库，内存队列为空。
+        let _ = fixture.state.quality_queue.clear_all();
+        assert_eq!(fixture.state.quality_queue.snapshot(now).queued, 0);
+
+        startup_recover(fixture.state.clone()).await;
+        assert_eq!(server.hits("s1.m3u8"), 2, "有 pending 的源应重新同步");
+        assert_eq!(server.hits("s2.m3u8"), 0, "无 pending 的源不抓取");
+        let snapshot = fixture.state.quality_queue.snapshot(now);
+        assert_eq!(snapshot.queued, 1);
+        assert_eq!(snapshot.slots[0].slot, SlotKey::Source("s1".into()));
+        assert_eq!(
+            snapshot.slots[0].queued_kinds,
+            vec![TaskKind::AdmissionSync]
+        );
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        assert_eq!(s1_state.resync_due, 0);
+        assert_eq!(s1_state.recovery_attempts, 0);
+        assert_eq!(s1_state.recovery_next_due, 0);
+        let s2_state = fixture
+            .state
+            .task_store
+            .source_state("s2")
+            .expect("查询")
+            .expect("s2 状态");
+        assert_eq!(s2_state.generation, 1);
+        assert_eq!(s2_state.resync_due, 0);
+    }
+
+    #[test]
+    fn startup_normalizes_stale_gate_phase() {
+        let mut config = quality_config();
+        for id in ["s1", "s2", "s3", "s4", "s6"] {
+            config.playlist.sources.push(sync_source(id, true));
+        }
+        let fixture = Fixture::new(config);
+        let state = &fixture.state;
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc1", 1);
+        let s6_state = fixture.seed_source_state("s6", "inc6", 1);
+        fixture.seed_pending(
+            "s1",
+            &[new_pending(
+                &s1_state,
+                "k1",
+                "http://up/k1.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        fixture.seed_pending(
+            "s6",
+            &[new_pending(
+                &s6_state,
+                "k6",
+                "http://up/k6.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        state.sources.set_gate_phase("s1", "gating", now);
+        state.sources.set_gate_phase("s2", "queued", now);
+        state.sources.set_gate_phase("s3", "paused", now);
+        state.sources.update_status("s3", |status| {
+            status.gate_paused = true;
+            status.gate_pause_reason = "guard".to_string();
+        });
+        state.sources.set_gate_phase("s4", "cancelled", now);
+        let config = state.snapshot();
+        crate::source_cache::normalize_gate_phase_at_startup(
+            &config,
+            &state.task_store,
+            &state.sources,
+        );
+        let statuses = state.sources.statuses();
+        assert_eq!(
+            statuses["s1"].gate_phase, "queued",
+            "有 pending 应归一为 queued"
+        );
+        assert_eq!(
+            statuses["s6"].gate_phase, "queued",
+            "缺少状态条目的 pending 源也应归一"
+        );
+        assert!(
+            matches!(statuses["s2"].gate_phase.as_str(), "" | "done"),
+            "无 pending 的残留 queued 应清除或 done: {}",
+            statuses["s2"].gate_phase
+        );
+        assert!(
+            matches!(statuses["s3"].gate_phase.as_str(), "" | "done"),
+            "无 pending 的残留 paused 应清除或 done: {}",
+            statuses["s3"].gate_phase
+        );
+        assert!(!statuses["s3"].gate_paused, "归一化必须清除暂停标记");
+        assert_eq!(statuses["s4"].gate_phase, "cancelled", "终态保持不变");
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_flushes_when_quality_disabled() {
+        let mut config = quality_config();
+        config.quality.enabled = false;
+        config.playlist.sources.push(sync_source("s1", true));
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        fixture.seed_pending(
+            "s1",
+            &[new_pending(
+                &s1_state,
+                "k1",
+                "http://up/k1.m3u8",
+                "目标组",
+                "",
+                now,
+            )],
+        );
+
+        startup_recover(fixture.state.clone()).await;
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询")
+            .is_empty());
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询")
+            .expect("flush 结果");
+        assert_eq!(result.action, "admitted");
+        assert!(!result.cached);
+        assert_eq!(result.source_generation, 1);
+        let snapshot = fixture.state.snapshot();
+        assert!(snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_id == "s1" && channel.source_key == "k1"));
+        assert_eq!(
+            fixture.state.quality_queue.snapshot(now).queued,
+            0,
+            "flush 不探测也不入队"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_flushes_all_exempt_candidates() {
+        let mut config = quality_config();
+        let mut source = sync_source("s1", true);
+        source.quality_groups.insert("免检组".into(), false);
+        config.playlist.sources.push(source);
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        fixture.seed_pending(
+            "s1",
+            &[new_pending(
+                &s1_state,
+                "k1",
+                "http://up/k1.m3u8",
+                "免检组",
+                "",
+                now,
+            )],
+        );
+
+        startup_recover(fixture.state.clone()).await;
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询")
+            .is_empty());
+        assert!(fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询")
+            .is_some());
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.source_id == "s1" && channel.source_key == "k1"));
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .source_state("s1")
+                .expect("查询")
+                .expect("s1 状态")
+                .resync_due,
+            0
+        );
+    }
+
+    #[test]
+    fn maintenance_cleans_orphan_pending_and_recovery_markers() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.playlist.sources.push(sync_source("s2", false));
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let s1_state = fixture.seed_source_state("s1", "inc1", 1);
+        let s2_state = fixture.seed_source_state("s2", "inc2", 1);
+        let mut valid = new_pending(&s1_state, "k1", "http://up/k1.m3u8", "组", "g", now);
+        valid.candidate_fingerprint = "fp-valid".into();
+        fixture.seed_pending("s1", &[valid]);
+        fixture.seed_pending(
+            "s2",
+            &[new_pending(
+                &s2_state,
+                "k2",
+                "http://up/k2.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        fixture.seed_pending(
+            "ghost",
+            &[new_pending(
+                &fake_source_state("ghost"),
+                "kg",
+                "http://up/kg.m3u8",
+                "组",
+                "g",
+                now,
+            )],
+        );
+        let mut ghost_state = fake_source_state("ghost");
+        ghost_state.recovery_attempts = 3;
+        ghost_state.recovery_next_due = now + 60;
+        ghost_state.resync_due = now;
+        let mut disabled_state = s2_state.clone();
+        disabled_state.recovery_attempts = 2;
+        disabled_state.recovery_next_due = now + 120;
+        disabled_state.resync_due = now;
+        let ghost_ledger = test_ledger_row("ghost", &ghost_state.incarnation, "fpg", now);
+        let disabled_ledger = test_ledger_row("s2", &disabled_state.incarnation, "fp2", now);
+        fixture
+            .tx(|tx| {
+                TaskStore::put_source_state_tx(tx, &ghost_state)?;
+                TaskStore::put_source_state_tx(tx, &disabled_state)?;
+                TaskStore::ledger_put_tx(tx, &ghost_ledger)?;
+                TaskStore::ledger_put_tx(tx, &disabled_ledger)
+            })
+            .expect("准备数据");
+
+        let report = run_daily_maintenance(&fixture.state, now).expect("维护");
+        assert_eq!(report.cleaned_sources, 2);
+        assert_eq!(report.removed_pending, 2);
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("ghost")
+            .expect("查询")
+            .is_empty());
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询")
+            .is_empty());
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询")
+                .len(),
+            1,
+            "有效源 pending 保留"
+        );
+        let ghost_after = fixture
+            .state
+            .task_store
+            .source_state("ghost")
+            .expect("查询")
+            .expect("ghost 状态");
+        assert_eq!(ghost_after.recovery_attempts, 0);
+        assert_eq!(ghost_after.recovery_next_due, 0);
+        assert_eq!(ghost_after.resync_due, 0);
+        let s2_after = fixture
+            .state
+            .task_store
+            .source_state("s2")
+            .expect("查询")
+            .expect("s2 状态");
+        assert_eq!(s2_after.recovery_attempts, 0);
+        assert_eq!(s2_after.recovery_next_due, 0);
+        assert_eq!(s2_after.resync_due, 0);
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("ghost", &ghost_state.incarnation, "fpg")
+            .expect("查询")
+            .is_none());
+        assert!(fixture
+            .state
+            .task_store
+            .ledger_get("s2", &s2_after.incarnation, "fp2")
+            .expect("查询")
+            .is_none());
     }
 }

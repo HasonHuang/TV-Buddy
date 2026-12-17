@@ -474,7 +474,13 @@ impl DispatcherState {
                 if let Some(worker_id) = self.join_workers.remove(&task_id) {
                     self.remove_worker(shared, worker_id);
                     if error.is_panic() {
-                        shared.panics.fetch_add(1, Ordering::SeqCst);
+                        let panics = shared.panics.fetch_add(1, Ordering::SeqCst) + 1;
+                        tracing::warn!(
+                            worker_id,
+                            panics,
+                            live = shared.live.load(Ordering::SeqCst),
+                            "质量 worker 异常退出，重新派发 worker"
+                        );
                     }
                     let current = lock_current(&shared.current).remove(&worker_id);
                     if let Some(dispatched) = current {
@@ -763,6 +769,14 @@ pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> 
     let started = Instant::now();
     let task = dispatched.task;
     let now = crate::schedule::now_epoch();
+    let queue_before = state.quality_queue.snapshot(now);
+    tracing::debug!(
+        task_id = %task.task_id,
+        kind = ?task.kind,
+        queue_len = queue_before.queued,
+        running_slots = queue_before.running,
+        "质量任务开始"
+    );
     if let SlotKey::Source(source_id) = &task.slot {
         if !source_id.is_empty() {
             state.sources.set_gate_phase(source_id, "gating", now);
@@ -775,6 +789,16 @@ pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> 
         TaskKind::Detect => execute_detect(state, &task, now).await,
     };
     report.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::debug!(
+        task_id = %report.task_id,
+        kind = ?task.kind,
+        disposition = ?report.disposition,
+        tested = report.stats.tested,
+        real_probes = report.stats.real_probes,
+        bytes = report.stats.bytes,
+        duration_ms = report.stats.duration_ms,
+        "质量任务结束"
+    );
     update_source_gate_after_task(state, &task, &report, crate::schedule::now_epoch());
     report
 }
@@ -908,6 +932,13 @@ async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> Task
         now,
     )
     .await;
+    tracing::debug!(
+        task_id = %task.task_id,
+        stop = ?outcome.stop,
+        tested = outcome.samples.len(),
+        remaining = outcome.remaining_pending_ids.len(),
+        "准入任务探测阶段结束"
+    );
     let mut report =
         crate::quality::commit::commit_single(state, task, &outcome.samples, outcome.stop, now)
             .await;
@@ -1050,6 +1081,13 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
         now,
     )
     .await;
+    tracing::debug!(
+        task_id = %task.task_id,
+        stop = ?outcome.stop,
+        tested = outcome.samples.len(),
+        remaining = outcome.remaining_pending_ids.len(),
+        "检测任务探测阶段结束"
+    );
     let mut stats = TaskStats::default();
     crate::quality::commit::fill_probe_counts(&mut stats, &outcome.samples);
     stats.tested = outcome.samples.len();

@@ -2225,7 +2225,10 @@ async fn sync_commit(
         state.sources.set_gate_phase(id, "queued", now);
     } else {
         state.quality_queue.cancel_source(id);
-        state.sources.set_gate_phase(id, "done", now);
+        let slot = SlotKey::Source(id.to_string());
+        if !state.quality_queue.slot_busy(&slot) {
+            state.sources.set_gate_phase(id, "done", now);
+        }
     }
     Ok(outcome)
 }
@@ -2336,6 +2339,9 @@ async fn sync_queue_path(
         })
         .unwrap_or(0);
     let pending = outcome.pending_count > 0;
+    let slot_busy = state
+        .quality_queue
+        .slot_busy(&SlotKey::Source(id.to_string()));
     state.sources.update_status(id, |status| {
         status.syncing = false;
         status.mode = "sync".into();
@@ -2354,7 +2360,7 @@ async fn sync_queue_path(
         status.duration_ms = started.elapsed().as_millis() as u64;
         status.error = None;
         status.next_sync = next_sync;
-        if pending {
+        if pending || slot_busy {
             // 保留 queued/gating 等队列进度，不用同步结果覆盖。
             return;
         }
@@ -2723,6 +2729,9 @@ pub async fn sync_locked(
     } else {
         (stats.removed as u64).saturating_mul(1000) / existing as u64
     };
+    let preserve_gate = state
+        .quality_queue
+        .slot_busy(&SlotKey::Source(id.to_string()));
     state.sources.update_status(id, |status| {
         let now = now_secs();
         status.syncing = false;
@@ -2741,6 +2750,9 @@ pub async fn sync_locked(
         status.shrink_permille = shrink_permille;
         status.duration_ms = started.elapsed().as_millis() as u64;
         status.error = None;
+        if preserve_gate && matches!(status.gate_phase.as_str(), "queued" | "gating" | "paused") {
+            return;
+        }
         status.gate_phase = "done".into();
         status.gate_tested = gate_stats.tested;
         status.gate_admitted = gate_stats.admitted;
@@ -2814,12 +2826,26 @@ async fn run_due(state: &Arc<AppState>, failures: &mut HashMap<String, u32>) {
     let now = now_secs();
     let statuses = state.sources.statuses();
     let offset = config.server.timezone_offset_hours;
-    let mut due: Vec<String> = Vec::new();
+    let mut due: Vec<(String, bool)> = Vec::new();
     for source in &config.playlist.sources {
         if !source.enabled || source.mode != "sync" {
             continue;
         }
         let status = statuses.get(&source.id).cloned().unwrap_or_default();
+        let source_state = state.task_store.source_state(&source.id).ok().flatten();
+        let resync_due = source_state
+            .as_ref()
+            .is_some_and(|row| row.resync_due != 0 && row.resync_due <= now as i64);
+        if resync_due {
+            let recovery_wait = source_state.as_ref().is_some_and(|row| {
+                row.recovery_next_due != 0 && row.recovery_next_due > now as i64
+            });
+            if recovery_wait {
+                continue;
+            }
+            due.push((source.id.clone(), true));
+            continue;
+        }
         if status.error.is_none() {
             failures.remove(&source.id);
         }
@@ -2835,22 +2861,52 @@ async fn run_due(state: &Arc<AppState>, failures: &mut HashMap<String, u32>) {
         } else if now < next_run_at(&config.playlist, source, status.last_try, offset) {
             continue;
         }
-        due.push(source.id.clone());
+        due.push((source.id.clone(), false));
     }
 
-    for id in due {
+    for (id, is_resync) in due {
         match sync_source(state, &id, false).await {
             Ok(report) if report.blocked => {
                 failures.remove(&id);
-                tracing::warn!(source = %id, "空清单拦截，等待确认");
+                if is_resync {
+                    let attempts = state
+                        .task_store
+                        .record_recovery_failure(&id, now_secs() as i64)
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        source = %id,
+                        attempt = attempts,
+                        "空清单拦截，恢复同步退避等待确认"
+                    );
+                } else {
+                    tracing::warn!(source = %id, "空清单拦截，等待确认");
+                }
             }
             Ok(_) => {
                 failures.remove(&id);
+                if is_resync {
+                    if let Err(error) = state.task_store.clear_recovery(&id, now_secs() as i64) {
+                        tracing::warn!(source = %id, %error, "清除源恢复标记失败");
+                    }
+                }
             }
             Err(error) => {
-                let attempt = failures.entry(id.clone()).or_insert(0);
-                *attempt += 1;
-                tracing::warn!(source = %id, %error, attempt = *attempt, "订阅同步失败");
+                if is_resync {
+                    let attempts = state
+                        .task_store
+                        .record_recovery_failure(&id, now_secs() as i64)
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        source = %id,
+                        %error,
+                        attempt = attempts,
+                        "恢复同步失败"
+                    );
+                } else {
+                    let attempt = failures.entry(id.clone()).or_insert(0);
+                    *attempt += 1;
+                    tracing::warn!(source = %id, %error, attempt = *attempt, "订阅同步失败");
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -6883,6 +6939,170 @@ mod tests {
                 .get("s1")
                 .map(|s| s.gate_phase.as_str()),
             Some("queued")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn serve_text_playlist(
+        body: &'static str,
+        fail_first: usize,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().route(
+            "/list.m3u8",
+            axum::routing::get(move || {
+                let hits = hits.clone();
+                async move {
+                    let count = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if count <= fail_first {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response()
+                    } else {
+                        (axum::http::StatusCode::OK, body).into_response()
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn put_source_state(state: &AppState, row: &SourceState) {
+        let mut conn = state.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction().expect("事务");
+        TaskStore::put_source_state_tx(&tx, row).expect("写源状态");
+        tx.commit().expect("提交");
+    }
+
+    #[tokio::test]
+    async fn run_due_treats_resync_due_as_due_and_applies_recovery_backoff() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hits_s1 = Arc::new(AtomicUsize::new(0));
+        let base_s1 = serve_text_playlist(
+            "#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"组\",A\nhttp://up/media.m3u8\n",
+            0,
+            hits_s1.clone(),
+        )
+        .await;
+        let hits_s2 = Arc::new(AtomicUsize::new(0));
+        let base_s2 = serve_text_playlist("#EXTM3U\n", 999, hits_s2.clone()).await;
+        let mut config = queue_config();
+        config.playlist.sources[0].url = format!("{base_s1}/list.m3u8");
+        let mut source_s2 = source();
+        source_s2.id = "s2".into();
+        source_s2.url = format!("{base_s2}/list.m3u8");
+        config.playlist.sources.push(source_s2);
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let config = state.snapshot();
+        for source in &config.playlist.sources {
+            let mut row = source_state_for(&config, source, 1, now);
+            row.incarnation = format!("inc-{}", source.id);
+            row.resync_due = now - 1;
+            put_source_state(&state, &row);
+            state.sources.mark_success(&source.id);
+        }
+
+        let mut failures = HashMap::new();
+        run_due(&state, &mut failures).await;
+        assert_eq!(
+            hits_s1.load(Ordering::SeqCst),
+            1,
+            "resync_due 忽略 last_try 与间隔"
+        );
+        let row_s1 = state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        assert_eq!(row_s1.resync_due, 0);
+        assert_eq!(row_s1.recovery_attempts, 0);
+        assert_eq!(row_s1.recovery_next_due, 0);
+        assert_eq!(
+            hits_s2.load(Ordering::SeqCst),
+            1,
+            "失败的 resync 源也会被尝试"
+        );
+        let row_s2 = state
+            .task_store
+            .source_state("s2")
+            .expect("查询")
+            .expect("s2 状态");
+        assert_eq!(row_s2.recovery_attempts, 1);
+        assert!(row_s2.recovery_next_due >= now + 60);
+        assert_ne!(row_s2.resync_due, 0, "失败必须保留 resync_due");
+
+        run_due(&state, &mut failures).await;
+        assert_eq!(hits_s2.load(Ordering::SeqCst), 1, "恢复退避未到时不得重试");
+        assert_eq!(
+            hits_s1.load(Ordering::SeqCst),
+            1,
+            "非 resync 源按正常间隔跳过"
+        );
+
+        let mut due_row = row_s2;
+        due_row.recovery_next_due = crate::schedule::now_epoch() - 1;
+        put_source_state(&state, &due_row);
+        run_due(&state, &mut failures).await;
+        assert_eq!(hits_s2.load(Ordering::SeqCst), 2, "退避到期后重试");
+        let retried = state
+            .task_store
+            .source_state("s2")
+            .expect("查询")
+            .expect("s2 状态");
+        assert_eq!(retried.recovery_attempts, 2);
+        assert!(retried.recovery_next_due > now + 60, "第二次失败退避加倍");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_overwrite_active_gate_phase_with_done() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = serve_text_playlist("#EXTM3U\n", 0, hits.clone()).await;
+        let mut config = queue_config();
+        config.playlist.sources[0].url = format!("{base}/list.m3u8");
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let task = Task::admission_retry(SlotKey::Source("s1".into()), "s1", "inc", 1, now);
+        state.quality_queue.enqueue(task.clone(), now);
+        let dispatched = state.quality_queue.try_dispatch(now).expect("运行任务");
+        assert_eq!(dispatched.task.task_id, task.task_id);
+        state.sources.set_gate_phase("s1", "gating", now);
+
+        let report = sync_source(&state, "s1", false).await.expect("同步");
+        assert!(!report.blocked);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            state.quality_queue.slot_busy(&SlotKey::Source("s1".into())),
+            "运行中的任务仍占用槽"
+        );
+        assert!(
+            dispatched.task.cancel.is_cancelled(),
+            "同步提交应取消同源槽任务"
+        );
+        assert_eq!(
+            state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|status| status.gate_phase.as_str()),
+            Some("gating"),
+            "同步不得用 done 覆盖仍有任务的 gating"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

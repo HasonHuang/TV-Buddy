@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -508,6 +508,68 @@ impl TaskStore {
         Ok(deleted)
     }
 
+    /// 在一个立即事务内执行操作。用于启动回填等需要跨表原子写入的维护路径。
+    pub fn with_tx<T>(&self, run: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = run(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// 设置源重新同步标记时间。源状态不存在时不报错。
+    pub fn set_resync_due(&self, source_id: &str, due: i64, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        conn.execute(
+            "UPDATE quality_source_state SET resync_due = ?1, updated_at = ?2 WHERE source_id = ?3",
+            params![due, now, source_id],
+        )?;
+        Ok(())
+    }
+
+    /// 记录一次恢复同步失败：尝试次数加一并写入退避到期时间。
+    ///
+    /// 返回递增后的尝试次数。源状态不存在时返回 `Ok(0)`。
+    pub fn record_recovery_failure(&self, source_id: &str, now: i64) -> Result<u32> {
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<i64> = tx
+            .query_row(
+                "SELECT recovery_attempts FROM quality_source_state WHERE source_id = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        let attempts = u32::try_from(previous)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+            .max(1);
+        let next_due =
+            now.saturating_add(i64::try_from(retry_backoff_secs(attempts)).unwrap_or(i64::MAX));
+        tx.execute(
+            "UPDATE quality_source_state SET recovery_attempts = ?1, recovery_next_due = ?2, \
+             updated_at = ?3 WHERE source_id = ?4",
+            params![i64::from(attempts), next_due, now, source_id],
+        )?;
+        tx.commit()?;
+        Ok(attempts)
+    }
+
+    /// 同步成功后清除重新同步与恢复标记。
+    pub fn clear_recovery(&self, source_id: &str, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        conn.execute(
+            "UPDATE quality_source_state SET resync_due = 0, recovery_attempts = 0, \
+             recovery_next_due = 0, updated_at = ?1 WHERE source_id = ?2",
+            params![now, source_id],
+        )?;
+        Ok(())
+    }
+
     pub fn source_state_tx(tx: &Transaction<'_>, source_id: &str) -> Result<Option<SourceState>> {
         source_state_conn(tx, source_id)
     }
@@ -767,6 +829,16 @@ impl TaskStore {
         tx.execute(
             "DELETE FROM quality_ledger WHERE source_id = ?1",
             params![source_id],
+        )?;
+        Ok(())
+    }
+
+    /// 清除源状态上的重新同步与恢复标记。状态不存在时静默跳过。
+    pub fn clear_source_recovery_tx(tx: &Transaction<'_>, source_id: &str, now: i64) -> Result<()> {
+        tx.execute(
+            "UPDATE quality_source_state SET resync_due = 0, recovery_attempts = 0, \
+             recovery_next_due = 0, updated_at = ?1 WHERE source_id = ?2",
+            params![now, source_id],
         )?;
         Ok(())
     }

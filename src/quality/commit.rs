@@ -387,6 +387,28 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// 启动恢复复用：无探测 flush 指定源的 pending，并在同一事务写入结果。
+pub(crate) fn startup_flush_source_tx(
+    tx: &Transaction<'_>,
+    config: &mut Config,
+    quality_store: &QualityStore,
+    source_id: &str,
+    now: i64,
+    ffprobe_ready: bool,
+) -> anyhow::Result<usize> {
+    let results = crate::quality::hooks::flush_pending_for_source_tx(
+        tx,
+        config,
+        source_id,
+        now,
+        ffprobe_ready,
+    )?;
+    if !results.is_empty() {
+        quality_store.upsert_many_tx(tx, &results)?;
+    }
+    Ok(results.len())
+}
+
 pub(crate) fn fill_probe_counts(stats: &mut TaskStats, samples: &[SampleSummary]) {
     for sample in samples {
         match sample.class {
@@ -535,6 +557,17 @@ fn process_commit(
             }
         }
     };
+    if guard_tripped {
+        tracing::warn!(
+            tested,
+            removals,
+            max_remove_ratio = guard.max_remove_ratio,
+            min_remove_count = guard.effective_min_remove_count(removals),
+            base_channels,
+            held_scope = held_scope.as_str(),
+            "质量安全阀触发"
+        );
+    }
 
     let mut outputs = samples.to_vec();
     let mut results: Vec<QualityResult> = Vec::new();

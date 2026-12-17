@@ -48,6 +48,34 @@ async fn main() -> anyhow::Result<()> {
 
     let bind = cfg.server.bind.clone();
     let state = Arc::new(state::AppState::new(db_path, cfg, logs)?);
+    // 启动回填必须在任何队列/worker/调度器启动前完成。
+    let startup_config = state.snapshot();
+    let startup_now = tv_buddy::schedule::now_epoch();
+    let startup_ffprobe_ready = if startup_config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    match tv_buddy::quality::schedule::startup_backfill(
+        &startup_config,
+        &state.task_store,
+        startup_now,
+        startup_ffprobe_ready,
+    ) {
+        Ok(report) => tracing::info!(
+            created_states = report.created_states,
+            removed_pending = report.removed_pending,
+            removed_ledger = report.removed_ledger,
+            unsupported_sources = report.unsupported_sources,
+            "启动回填完成"
+        ),
+        Err(error) => tracing::error!(%error, "启动回填失败"),
+    }
+    tv_buddy::source_cache::normalize_gate_phase_at_startup(
+        &startup_config,
+        &state.task_store,
+        &state.sources,
+    );
     // 首次安装：建管理员，并把初始口令写进数据库所在目录的 `cache/` 下。
     //
     // 路径固定跟随数据库文件，不跟 `cache.disk_path`、也不跟工作目录。
@@ -76,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
     state.dash_timeshift.warm(&state);
     tv_buddy::health::spawn(state.clone());
     tv_buddy::quality::schedule::spawn(state.clone());
+    tokio::spawn(tv_buddy::quality::schedule::startup_recover(state.clone()));
     tv_buddy::metrics_store::spawn(state.clone());
     tv_buddy::subscription::spawn(state.clone());
     // 启动时清掉过期令牌，避免表越积越大。

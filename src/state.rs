@@ -953,6 +953,32 @@ impl AppState {
         Ok(value)
     }
 
+    /// 启动恢复的无探测 flush。锁顺序：`admission_lock` → `write_lock` → 连接锁。
+    ///
+    /// 调用方必须在拿 `admission_lock` 前读取实际 ffprobe 就绪状态并传入。
+    pub(crate) async fn startup_flush_pending_source(
+        &self,
+        source_id: &str,
+        now: i64,
+        ffprobe_ready: bool,
+    ) -> anyhow::Result<usize> {
+        let _admission = self.admission_lock.lock().await;
+        let source_id = source_id.to_string();
+        self.commit_quality_config_tx(|tx, config| {
+            let before = config.clone();
+            let flushed = crate::quality::commit::startup_flush_source_tx(
+                tx,
+                config,
+                &self.quality_store,
+                &source_id,
+                now,
+                ffprobe_ready,
+            )?;
+            let dirty = !crate::quality::hooks::config_equal(&before, config);
+            Ok((flushed, dirty))
+        })
+    }
+
     pub fn version(&self) -> &'static str {
         crate::VERSION
     }
