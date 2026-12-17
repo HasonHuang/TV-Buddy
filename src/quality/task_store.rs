@@ -843,8 +843,13 @@ impl TaskStore {
         Ok(())
     }
 
-    pub fn clear_all_pending_ledger_tx(tx: &Transaction<'_>) -> Result<()> {
+    pub fn clear_all_pending_tx(tx: &Transaction<'_>) -> Result<()> {
         tx.execute("DELETE FROM quality_pending", [])?;
+        Ok(())
+    }
+
+    pub fn clear_all_pending_ledger_tx(tx: &Transaction<'_>) -> Result<()> {
+        Self::clear_all_pending_tx(tx)?;
         tx.execute("DELETE FROM quality_ledger", [])?;
         Ok(())
     }

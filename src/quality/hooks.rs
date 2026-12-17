@@ -344,11 +344,13 @@ pub fn apply_config_effects(
     }
 
     if quality_disabled || queue_rollback {
+        // 质量关闭清空账本；仅队列回滚保留账本（Spec §14.3）。
         flush_all_pending_tx(
             tx,
             ctx.new,
             now,
             ctx.ffprobe_ready,
+            quality_disabled,
             quality_disabled,
             &mut bumped,
             &mut effects,
@@ -1070,12 +1072,15 @@ fn flush_rows_tx(
     Ok((results, delete_keys))
 }
 
+/// flush 全部 pending。`clear_ledger` 为真时同时清理账本；队列回滚保留账本。
+#[allow(clippy::too_many_arguments)]
 fn flush_all_pending_tx(
     tx: &Transaction<'_>,
     config: &mut Config,
     now: i64,
     ffprobe_ready: bool,
     bump_all: bool,
+    clear_ledger: bool,
     bumped: &mut HashSet<String>,
     effects: &mut HookEffects,
 ) -> anyhow::Result<()> {
@@ -1113,15 +1118,26 @@ fn flush_all_pending_tx(
             bump_once_tx(tx, &source_id, None, now, bumped)?;
         }
         if let Some(rows) = by_source.get(&source_id) {
-            let (results, mut delete_keys) =
-                flush_rows_tx(tx, config, &source_id, rows, now, ffprobe_ready, true)?;
+            let (results, mut delete_keys) = flush_rows_tx(
+                tx,
+                config,
+                &source_id,
+                rows,
+                now,
+                ffprobe_ready,
+                clear_ledger,
+            )?;
             effects.results.extend(results);
             effects.delete_keys.append(&mut delete_keys);
-        } else if bump_all {
+        } else if bump_all && clear_ledger {
             TaskStore::clear_source_ledger_tx(tx, &source_id)?;
         }
     }
-    TaskStore::clear_all_pending_ledger_tx(tx)?;
+    if clear_ledger {
+        TaskStore::clear_all_pending_ledger_tx(tx)?;
+    } else {
+        TaskStore::clear_all_pending_tx(tx)?;
+    }
     Ok(())
 }
 
@@ -2268,11 +2284,98 @@ mod tests {
             assert_eq!(result.next_check_at, NOW + interval);
         }
         assert!(fixture.task_store.all_pending().unwrap().is_empty());
-        assert!(fixture.all_ledger_rows().is_empty());
+        assert_eq!(fixture.all_ledger_rows().len(), 2, "回滚保留账本");
+        assert!(fixture.ledger("s1", "inc-s1", "fp-s1").is_some());
+        assert!(fixture.ledger("s2", "inc-s2", "fp-s2").is_some());
         assert!(effects.cancel_all);
         assert!(effects.cache_epoch_bump);
         assert!(effects.reconfigure_workers);
         assert!(fixture.results.get("sync:s1:k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn queue_rollback_retains_ledger_across_reenable_for_fresh_reuse() {
+        let mut old = base_config();
+        old.quality.queue_enabled = true;
+        let old_s1 = old.playlist.sources[0].clone();
+        let old_s2 = old.playlist.sources[1].clone();
+        let fixture = Fixture::new();
+        let state_s1 = state_row("s1", "inc-s1", 2, &identity::plan_hash(&old, &old_s1));
+        let state_s2 = state_row("s2", "inc-s2", 2, &identity::plan_hash(&old, &old_s2));
+        let ghost_state = state_row("ghost", "inc-ghost", 1, "plan-ghost");
+        fixture.seed_state(&state_s1);
+        fixture.seed_state(&state_s2);
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(&state_s1, "k1", "http://up/k1.m3u8", "新组", 2)],
+        );
+        fixture.seed_pending(
+            "ghost",
+            &[pending_new(
+                &ghost_state,
+                "kg",
+                "http://up/kg.m3u8",
+                "新组",
+                1,
+            )],
+        );
+        let mut measured = ledger_row("s1", "inc-s1", "fp-measured");
+        measured.status = LedgerStatus::Measured;
+        measured.measurement = "{\"reachable\":true,\"probe_error\":false,\"error\":null,\
+            \"http_status\":200,\"delay_ms\":10,\"speed_mib\":5.0,\"width\":null,\
+            \"height\":null,\"bytes\":128,\"complete\":true}"
+            .into();
+        let mut rejected = ledger_row("s1", "inc-s1", "fp-rejected");
+        rejected.status = LedgerStatus::Rejected;
+        let mut expected = vec![
+            ledger_row("ghost", "inc-ghost", "fp-ghost"),
+            ledger_row("s1", "inc-s1", "fp-admitted"),
+            measured,
+            rejected,
+            ledger_row("s2", "inc-s2", "fp-s2"),
+        ];
+        for row in &expected {
+            fixture.seed_ledger(row);
+        }
+        expected.sort_by(|left, right| {
+            (left.source_id.as_str(), left.candidate_fingerprint.as_str()).cmp(&(
+                right.source_id.as_str(),
+                right.candidate_fingerprint.as_str(),
+            ))
+        });
+
+        let mut rolled_back = old.clone();
+        rolled_back.quality.queue_enabled = false;
+        let effects = fixture.apply(&old, &mut rolled_back, ConfigWriteMode::Edit, NOW);
+
+        assert_eq!(effects.results.len(), 1, "pending 无探测 flush");
+        assert!(
+            fixture.task_store.all_pending().unwrap().is_empty(),
+            "回滚清理全部 pending（含配置中不存在的源）"
+        );
+        assert_eq!(fixture.all_ledger_rows(), expected, "回滚保留整个账本");
+        assert!(fixture.state("ghost").is_none(), "孤儿 pending 不建状态");
+        let state_after_rollback = fixture.state("s1").expect("s1 状态保留");
+        assert_eq!(state_after_rollback.incarnation, "inc-s1");
+        assert_eq!(state_after_rollback.generation, 3);
+
+        let mut reenabled = rolled_back.clone();
+        reenabled.quality.queue_enabled = true;
+        let effects = fixture.apply(&rolled_back, &mut reenabled, ConfigWriteMode::Edit, NOW + 1);
+
+        assert!(effects.results.is_empty());
+        assert!(fixture.task_store.all_pending().unwrap().is_empty());
+        assert_eq!(
+            fixture.all_ledger_rows(),
+            expected,
+            "重新启用后账本仍保留，供新鲜通过/测量条目复用"
+        );
+        let state_after_reenable = fixture.state("s1").expect("s1 状态保留");
+        assert_eq!(state_after_reenable.incarnation, "inc-s1");
+        assert_eq!(state_after_reenable.generation, 3);
+        // 复用判定（通过类且未到期，按当前 interval）由 worker
+        // `probe_task_reuses_fresh_ledger_without_probe` 与 schedule
+        // `restart_reuses_fresh_ledger_without_reprobing_checked_candidates` 覆盖。
     }
 
     #[test]
