@@ -26,6 +26,7 @@ import {
   type PlaylistSourceConfig,
   type QualityResult,
   type QualityRun,
+  type QualityRunRequest,
   type QualitySource,
   type QualityStatus,
 } from './api';
@@ -82,7 +83,7 @@ type QualityPreset = {
   values: Record<string, string | number | boolean>;
 };
 
-/** 预设的公共运行参数。各场景只覆盖差异项。 */
+/** 预设的公共运行参数。各场景只覆盖差异项；不改工作线程、缓存与队列开关。 */
 function presetValues(
   overrides: Record<string, string | number | boolean>,
 ): Record<string, string | number | boolean> {
@@ -189,7 +190,7 @@ function presetSummary(values: Record<string, string | number | boolean>): strin
   return [
     `档位 ${mode}`,
     `超时 ${number('quality.timeout_secs')} 秒`,
-    `并发 ${number('quality.concurrency')}`,
+    `全局并发 ${number('quality.concurrency')}`,
     `采样 ${number('quality.sample_bytes_kb')} KiB / ${number('quality.sample_secs')} 秒 / ${number('quality.sample_segments')} 段`,
     budget > 0 ? `流量预算 ${budget} MB` : '流量不限',
     timeLimit > 0 ? `单轮时限 ${timeLimit} 秒` : '时限不限',
@@ -243,6 +244,7 @@ function truncateReasonText(reason: string): string {
 function runBadge(status: QualityStatus): { tone: string; text: string } {
   const run = status.run;
   if (!run) return { tone: 'muted', text: '未运行' };
+  if (run.state === 'queued') return { tone: 'muted', text: '排队中' };
   if (status.running) return { tone: 'info', text: '进行中' };
   if (run.phase === 'failed' || run.error) return { tone: 'danger', text: '失败' };
   if (run.paused_by_guard) return { tone: 'warn', text: '安全阀暂停' };
@@ -252,10 +254,60 @@ function runBadge(status: QualityStatus): { tone: string; text: string } {
   return { tone: 'ok', text: '已完成' };
 }
 
-/** 校验进度百分比。总数未知时返回 null，进度条显示为空。 */
+type RunChildStats = {
+  total: number;
+  queued: number;
+  running: number;
+  finished: number;
+  percent: number | null;
+};
+
+/** 统计当前父运行的子任务状态。旧回滚路径没有子任务列表时返回全零。 */
+function runChildStats(run: QualityRun): RunChildStats {
+  const children = run.children ?? [];
+  const total = children.length;
+  let queued = 0;
+  let running = 0;
+  let finished = 0;
+  for (const child of children) {
+    if (child.state === 'pending') queued += 1;
+    else if (child.state === 'running') running += 1;
+    else if (
+      child.state === 'done' ||
+      child.state === 'cancelled' ||
+      child.state === 'failed'
+    ) {
+      finished += 1;
+    }
+  }
+  return {
+    total,
+    queued,
+    running,
+    finished,
+    percent: total > 0 ? Math.round((finished / total) * 100) : null,
+  };
+}
+
+/** 校验进度百分比。优先用队列子任务进度，缺省用已测 / 目标。 */
 function runPercent(run: QualityRun): number | null {
-  if (run.total <= 0) return null;
-  return Math.max(0, Math.min(100, Math.round((run.tested / run.total) * 100)));
+  if (run.total > 0) {
+    return Math.max(0, Math.min(100, Math.round((run.tested / run.total) * 100)));
+  }
+  return runChildStats(run).percent;
+}
+
+/** 手动检测入队后的提示，带队列位置。 */
+function manualRunMessage(result: {
+  measure_only: boolean;
+  position: number;
+  queued: number;
+}): string {
+  const base = result.measure_only ? '质量已关闭，本次只测量' : '已排入手动检测';
+  if (result.position > 0) {
+    return `${base}：队列第 ${result.position} 位，前方 ${result.queued} 个任务`;
+  }
+  return result.measure_only ? base : `${base}，已开始运行`;
 }
 
 function scheduleText(status: QualityStatus): string {
@@ -516,6 +568,364 @@ function sourceChannelLabel(key: string): string {
   return key.startsWith('url:') ? `地址 ${key.slice(4, 12)}` : key;
 }
 
+/** 源内手动检测范围的目标数据。 */
+type SourceScopeTarget = {
+  groups: string[];
+  channels: Array<{ key: string; label: string }>;
+};
+
+type DetectScope = 'source' | 'source_group' | 'source_channel';
+
+type DetectRequest = {
+  sourceId?: string;
+  scope?: DetectScope;
+  group?: string;
+  key?: string;
+};
+
+const EMPTY_SCOPE_TARGET: SourceScopeTarget = { groups: [], channels: [] };
+
+function readMapKeys(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.keys(value as Cfg);
+}
+
+/** 从配置汇总每个源可手动检测的上游分组名与源频道键。 */
+function sourceScopeTargets(
+  config: Cfg | null,
+  sourceList?: PlaylistSourceConfig[],
+): Map<string, SourceScopeTarget> {
+  const collected = new Map<
+    string,
+    { groups: Set<string>; channels: Map<string, string> }
+  >();
+  const ensure = (sourceId: string) => {
+    let entry = collected.get(sourceId);
+    if (!entry) {
+      entry = { groups: new Set(), channels: new Map() };
+      collected.set(sourceId, entry);
+    }
+    return entry;
+  };
+  const playlist = (config?.playlist ?? {}) as Cfg;
+  const rawSources: unknown[] =
+    sourceList ?? (Array.isArray(playlist.sources) ? playlist.sources : []);
+  for (const raw of rawSources) {
+    if (!raw || typeof raw !== 'object') continue;
+    const source = raw as Cfg;
+    const sourceId = String(source.id ?? '').trim();
+    if (!sourceId) continue;
+    const entry = ensure(sourceId);
+    for (const field of ['group_map', 'quality_groups', 'merge_into', 'merge_new']) {
+      for (const rawName of readMapKeys(source[field])) {
+        const name = rawName.trim();
+        if (name) entry.groups.add(name);
+      }
+    }
+    for (const rawKey of readMapKeys(source.quality_channels)) {
+      const key = rawKey.trim();
+      if (key && !entry.channels.has(key)) {
+        entry.channels.set(key, sourceChannelLabel(key));
+      }
+    }
+  }
+  const groups = config && Array.isArray(config.groups) ? (config.groups as Cfg[]) : [];
+  for (const group of groups) {
+    if (String(group.access ?? '') === 'archived') continue;
+    const channels = Array.isArray(group.channels) ? (group.channels as Cfg[]) : [];
+    for (const channel of channels) {
+      const sourceId = String(channel.source_id ?? '').trim();
+      if (!sourceId) continue;
+      const entry = ensure(sourceId);
+      const groupTitle = String(channel.group_title ?? '').trim();
+      if (groupTitle) entry.groups.add(groupTitle);
+      const key = String(channel.source_key ?? '').trim();
+      if (key) {
+        const name = String(channel.name || channel.id || '').trim();
+        entry.channels.set(key, name || sourceChannelLabel(key));
+      }
+    }
+  }
+  const result = new Map<string, SourceScopeTarget>();
+  for (const [sourceId, entry] of collected) {
+    result.set(sourceId, {
+      groups: [...entry.groups].sort((left, right) => left.localeCompare(right)),
+      channels: [...entry.channels.entries()]
+        .map(([key, label]) => ({ key, label }))
+        .sort(
+          (left, right) =>
+            left.label.localeCompare(right.label) || left.key.localeCompare(right.key),
+        ),
+    });
+  }
+  return result;
+}
+
+/** 配置里的同步源列表，用于手动检测对话框选择源。 */
+function configSourceOptions(config: Cfg | null): Array<{ id: string; name: string }> {
+  const playlist = (config?.playlist ?? {}) as Cfg;
+  const sources = Array.isArray(playlist.sources) ? (playlist.sources as Cfg[]) : [];
+  return sources
+    .filter((source) => String(source.mode ?? '') === 'sync')
+    .map((source) => ({
+      id: String(source.id ?? '').trim(),
+      name: String(source.name || source.id || '未命名').trim(),
+    }))
+    .filter((source) => source.id !== '');
+}
+
+/** 手动检测的「忽略缓存」选项。默认勾选。 */
+function BypassCacheOption({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <span>忽略缓存</span>
+      </label>
+      <p className="hint">
+        {checked
+          ? '绕过探测缓存与账本复用，本次做真实探测。'
+          : '允许复用短时间内通过的测量；失败判定仍会真实探测。'}
+      </p>
+    </>
+  );
+}
+
+/** 手动检测范围对话框：选择源、上游分组或源频道，并可忽略缓存。 */
+function ManualDetectModal({
+  sources,
+  scopeTargets,
+  initialSourceId = '',
+  initialScope = 'source',
+  initialGroup = '',
+  initialKey = '',
+  onResult,
+  onQueued,
+  onClose,
+}: {
+  sources: Array<{ id: string; name: string }>;
+  scopeTargets: Map<string, SourceScopeTarget>;
+  initialSourceId?: string;
+  initialScope?: DetectScope;
+  initialGroup?: string;
+  initialKey?: string;
+  onResult: (success: boolean, message: string) => void;
+  onQueued?: () => void;
+  onClose: () => void;
+}) {
+  const startSourceId = initialSourceId || sources[0]?.id || '';
+  const [sourceId, setSourceId] = useState(startSourceId);
+  const [scope, setScope] = useState<DetectScope>(initialScope);
+  const [group, setGroup] = useState(() => {
+    const initial = initialGroup.trim();
+    if (initial) return initial;
+    return scopeTargets.get(startSourceId)?.groups[0] ?? '';
+  });
+  const [key, setKey] = useState(() => {
+    const initial = initialKey.trim();
+    if (initial) return initial;
+    return scopeTargets.get(startSourceId)?.channels[0]?.key ?? '';
+  });
+  const [bypassCache, setBypassCache] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const targets = scopeTargets.get(sourceId) ?? EMPTY_SCOPE_TARGET;
+  const groupOptions = useMemo(() => {
+    const names = [...targets.groups];
+    const initial = sourceId === initialSourceId ? initialGroup.trim() : '';
+    if (initial && !names.includes(initial)) names.unshift(initial);
+    return names;
+  }, [initialGroup, initialSourceId, sourceId, targets.groups]);
+  const channelOptions = useMemo(() => {
+    const items = [...targets.channels];
+    const initial = sourceId === initialSourceId ? initialKey.trim() : '';
+    if (initial && !items.some((item) => item.key === initial)) {
+      items.unshift({ key: initial, label: sourceChannelLabel(initial) });
+    }
+    return items;
+  }, [initialKey, initialSourceId, sourceId, targets.channels]);
+
+  const changeSource = (next: string) => {
+    setSourceId(next);
+    const nextTargets = scopeTargets.get(next) ?? EMPTY_SCOPE_TARGET;
+    setGroup(nextTargets.groups[0] ?? '');
+    setKey(nextTargets.channels[0]?.key ?? '');
+  };
+
+  const canSubmit =
+    sourceId.trim() !== '' &&
+    (scope === 'source' ||
+      (scope === 'source_group' && group.trim() !== '') ||
+      (scope === 'source_channel' && key.trim() !== ''));
+
+  const submit = async () => {
+    if (!canSubmit || busy) return;
+    setBusy(true);
+    try {
+      const request: QualityRunRequest =
+        scope === 'source'
+          ? { scope: 'source', id: sourceId, bypassCache }
+          : scope === 'source_group'
+            ? {
+                scope: 'source_group',
+                source: sourceId,
+                group: group.trim(),
+                bypassCache,
+              }
+            : {
+                scope: 'source_channel',
+                source: sourceId,
+                key: key.trim(),
+                bypassCache,
+              };
+      const result = await runQuality(request);
+      onResult(true, manualRunMessage(result));
+      broadcastQualityChanged();
+      onQueued?.();
+      onClose();
+    } catch (error) {
+      onResult(false, error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="手动检测"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="ghost" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={() => void submit()}
+            disabled={busy || !canSubmit}
+          >
+            {busy ? '正在排入…' : '开始检测'}
+          </button>
+        </>
+      }
+    >
+      <p className="hint">
+        按已保存的配置与质量规则检测；不保存规则草稿。质量关闭时只测量。
+      </p>
+      {sources.length === 0 ? (
+        <p className="hint">没有可检测的同步源。请先添加并同步源。</p>
+      ) : null}
+      <div className="fields">
+        <Field
+          label="订阅源"
+          tip="选择要手动检测的同步源。范围可以继续缩小到源内上游分组或源频道。"
+        >
+          <Select
+            ariaLabel="订阅源"
+            value={sourceId}
+            placeholder="选择订阅源"
+            searchable
+            searchPlaceholder="搜索来源"
+            options={sources.map((source) => ({
+              value: source.id,
+              label: source.name || source.id,
+            }))}
+            onChange={changeSource}
+            disabled={busy || sources.length === 0}
+          />
+        </Field>
+        <Field label="检测范围" tip="整个源覆盖该源全部物化频道与待处理候选。">
+          <Select
+            ariaLabel="检测范围"
+            value={scope}
+            compact
+            options={[
+              {
+                value: 'source',
+                label: '整个源',
+                desc: '检测该源全部频道与待处理候选。',
+              },
+              {
+                value: 'source_group',
+                label: '上游分组',
+                desc: '只检测源内一个上游分组。',
+              },
+              {
+                value: 'source_channel',
+                label: '源频道',
+                desc: '只检测源内一个频道键。',
+              },
+            ]}
+            onChange={(next) => setScope(next as DetectScope)}
+            disabled={busy || sources.length === 0}
+          />
+        </Field>
+        {scope === 'source_group' ? (
+          <Field
+            label="上游分组"
+            hint={
+              groupOptions.length === 0
+                ? '该源没有已知的上游分组；请先同步源，或到规则页设置分组覆盖。'
+                : undefined
+            }
+          >
+            <Select
+              ariaLabel="上游分组"
+              value={group}
+              placeholder="选择上游分组"
+              options={groupOptions.map((name) => ({ value: name, label: name }))}
+              onChange={setGroup}
+              disabled={busy || groupOptions.length === 0}
+              searchable
+              searchPlaceholder="搜索上游分组"
+            />
+          </Field>
+        ) : null}
+        {scope === 'source_channel' ? (
+          <Field
+            label="源频道"
+            hint={
+              channelOptions.length === 0
+                ? '该源没有已知的源频道键；请先同步源。'
+                : undefined
+            }
+          >
+            <Select
+              ariaLabel="源频道"
+              value={key}
+              placeholder="选择源频道"
+              options={channelOptions.map((item) => ({
+                value: item.key,
+                label: item.label,
+                desc: item.key,
+              }))}
+              onChange={setKey}
+              disabled={busy || channelOptions.length === 0}
+              searchable
+              searchPlaceholder="搜索源频道"
+            />
+          </Field>
+        ) : null}
+        <Field
+          label="缓存"
+          tip="默认忽略缓存，做一次真实探测。取消勾选后可复用短时间内通过的测量。"
+        >
+          <BypassCacheOption checked={bypassCache} onChange={setBypassCache} />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
 /** 覆盖对象 → 质量检测列与阈值摘要列。 */
 function overrideSummary(value: unknown): { mode: string; thresholds: string } {
   if (!value || typeof value !== 'object') {
@@ -542,6 +952,8 @@ type OverrideRow = {
   mode: string;
   thresholds: string;
   layer: string;
+  /** 源、上游分组与源频道行可手动检测；其余行为空。 */
+  detect?: DetectRequest;
 };
 
 /** 顶部状态条：所有标签共用，显示开关、调度、进度与告警。 */
@@ -558,7 +970,10 @@ function QualityStatusBar({
 }) {
   if (!status) return null;
   const run = status.run;
+  const childStats = run ? runChildStats(run) : null;
   const percent = run ? runPercent(run) : null;
+  const queueing = run?.state === 'queued';
+  const useChildren = Boolean(run && run.total <= 0 && childStats && childStats.total > 0);
   const warnings =
     status.source_errors.length +
     (status.guard.tripped ? 1 : 0) +
@@ -584,19 +999,29 @@ function QualityStatusBar({
         {status.running && run ? (
           <>
             <div className="quality-run-progress-head">
-              <span>正在校验</span>
+              <span>{queueing ? '排队中' : '正在校验'}</span>
               <span className="mono">
-                {run.tested} / 目标 {run.total}
+                {queueing
+                  ? `第 ${Math.max(1, run.queue_position)} 位 · 等待 ${run.queued_secs} 秒`
+                  : useChildren && childStats
+                    ? `子任务 ${childStats.finished} / ${childStats.total}`
+                    : `${run.tested} / 目标 ${run.total}`}
               </span>
             </div>
             <div
               className={`quality-run-bar${percent === null ? ' empty' : ''}`}
               role="progressbar"
-              aria-label="校验进度"
+              aria-label={queueing ? '排队状态' : '校验进度'}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={percent ?? undefined}
-              aria-valuetext={`已测 ${run.tested} / 目标 ${run.total}`}
+              aria-valuetext={
+                queueing
+                  ? `队列第 ${Math.max(1, run.queue_position)} 位，已等待 ${run.queued_secs} 秒`
+                  : useChildren && childStats
+                    ? `子任务已完成 ${childStats.finished} / ${childStats.total}`
+                    : `已测 ${run.tested} / 目标 ${run.total}`
+              }
             >
               <span style={{ width: `${percent ?? 0}%` }} />
             </div>
@@ -632,25 +1057,31 @@ function QualityStatusBar({
   );
 }
 
-/** 校验进度：已测数量与百分比。 */
+/** 校验进度：子任务进度或已测数量。 */
 function RunProgress({ run }: { run: QualityRun }) {
+  const stats = runChildStats(run);
   const percent = runPercent(run);
+  const useChildren = run.total <= 0 && stats.total > 0;
+  const label = useChildren
+    ? `子任务 ${stats.finished} / ${stats.total}`
+    : `已测 ${run.tested} / 目标 ${run.total}`;
+  const aria = useChildren
+    ? `子任务已完成 ${stats.finished} / ${stats.total}`
+    : `已测 ${run.tested} / ${run.total}`;
   return (
     <div className="quality-run-progress">
       <div className="quality-run-progress-head">
-        <span>
-          已测 {run.tested} / 目标 {run.total}
-        </span>
+        <span>{label}</span>
         <strong>{percent === null ? '准备中' : `${percent}%`}</strong>
       </div>
       <div
         className={`quality-run-bar${percent === null ? ' empty' : ''}`}
         role="progressbar"
-        aria-label="校验进度"
+        aria-label={useChildren ? '子任务进度' : '校验进度'}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent ?? undefined}
-        aria-valuetext={`已测 ${run.tested} / ${run.total}`}
+        aria-valuetext={aria}
       >
         <span style={{ width: `${percent ?? 0}%` }} />
       </div>
@@ -675,6 +1106,21 @@ function OverviewTab({
   if (!status) return <Empty text="正在读取质量状态…" icon="activity" />;
   const run = status.run;
   const badge = runBadge(status);
+  const childStats = run ? runChildStats(run) : null;
+  const queuedTasks = run
+    ? childStats && childStats.total > 0
+      ? childStats.queued
+      : run.state === 'queued'
+        ? 1
+        : 0
+    : 0;
+  const runningTasks = run
+    ? childStats && childStats.total > 0
+      ? childStats.running
+      : status.running && run.state !== 'queued'
+        ? 1
+        : 0
+    : 0;
   const warnings: Array<{
     key: string;
     tone: string;
@@ -793,6 +1239,28 @@ function OverviewTab({
             <div className="hint">不探测、不移出；含手工频道保留</div>
           </div>
         ) : null}
+        <div className="stat">
+          <div className="k">排队任务</div>
+          <div className="v">{queuedTasks}</div>
+          <div className="hint">
+            {run?.state === 'queued'
+              ? `队列第 ${Math.max(1, run.queue_position)} 位，已等待 ${run.queued_secs} 秒`
+              : queuedTasks > 0
+                ? '等待空闲槽位与全局并发'
+                : '当前没有排队任务'}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="k">运行中任务</div>
+          <div className="v">{runningTasks}</div>
+          <div className="hint">
+            {runningTasks > 0
+              ? '正在执行探测的槽任务'
+              : run?.state === 'queued'
+                ? '等待调度'
+                : '当前没有运行任务'}
+          </div>
+        </div>
       </div>
       <div className="quality-overview-grid">
         <div className="quality-overview-main">
@@ -833,6 +1301,19 @@ function OverviewTab({
                   <dd>{timeText(run.started_at)}</dd>
                   <dt>流量</dt>
                   <dd>{bytesText(run.bytes)}</dd>
+                  <dt>排队</dt>
+                  <dd>
+                    {run.state === 'queued'
+                      ? `第 ${Math.max(1, run.queue_position)} 位 · 等待 ${run.queued_secs} 秒`
+                      : run.queued_secs > 0
+                        ? `已等待 ${run.queued_secs} 秒`
+                        : '—'}
+                  </dd>
+                  <dt>探测</dt>
+                  <dd>
+                    真实 {run.real_probes} · 缓存复用 {run.cache_reused} · Host 复用{' '}
+                    {run.host_reused}
+                  </dd>
                   <dt>任务</dt>
                   <dd className="mono">{run.run_id}</dd>
                 </dl>
@@ -938,6 +1419,35 @@ function OverviewTab({
               </button>
             </div>
           </Card>
+          <Card
+            title="检测缓存"
+            note="只合并短时间内重复的探测；失败判定不复用"
+          >
+            <dl>
+              <dt>条目</dt>
+              <dd className="mono">{status.cache.entries}</dd>
+              <dt>命中</dt>
+              <dd className="mono">{status.cache.hits}</dd>
+              <dt>未命中</dt>
+              <dd className="mono">{status.cache.misses}</dd>
+              <dt>合并</dt>
+              <dd className="mono">{status.cache.single_flight_merged}</dd>
+              <dt>绕过</dt>
+              <dd className="mono">{status.cache.bypassed}</dd>
+              <dt>过期 / 驱逐</dt>
+              <dd className="mono">
+                {status.cache.expired} / {status.cache.evicted}
+              </dd>
+            </dl>
+            <div className="hint">
+              缓存只在内存，进程重启后清空。当前代次 {status.cache.epoch}。
+            </div>
+            <div className="quality-card-foot">
+              <button type="button" className="ghost" onClick={onOpenRules}>
+                调整缓存
+              </button>
+            </div>
+          </Card>
         </aside>
       </div>
     </>
@@ -948,10 +1458,12 @@ function OverviewTab({
 function RulesTab({
   status,
   onSaved,
+  onQueued,
   onDirtyChange,
 }: {
   status: QualityStatus | null;
   onSaved: () => void;
+  onQueued: () => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const { node, ok, err } = useToast();
@@ -966,6 +1478,7 @@ function RulesTab({
   const [speedRows, setSpeedRows] = useState<SpeedRow[]>([]);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState('');
+  const [detect, setDetect] = useState<DetectRequest | null>(null);
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -1098,6 +1611,7 @@ function RulesTab({
           mode: summary.mode,
           thresholds: summary.thresholds,
           layer: '源',
+          detect: { sourceId, scope: 'source' },
         });
       }
       for (const [group, value] of toggleMap(source.quality_groups)) {
@@ -1108,6 +1622,7 @@ function RulesTab({
           mode: qualityModeText(value),
           thresholds: '继承',
           layer: '源分组',
+          detect: { sourceId, scope: 'source_group', group },
         });
       }
       for (const [channel, value] of toggleMap(source.quality_channels)) {
@@ -1118,6 +1633,7 @@ function RulesTab({
           mode: qualityModeText(value),
           thresholds: '继承',
           layer: '源频道',
+          detect: { sourceId, scope: 'source_channel', key: channel },
         });
       }
     }
@@ -1151,6 +1667,9 @@ function RulesTab({
     }
     return rows;
   }, [draft]);
+
+  const scopeTargets = useMemo(() => sourceScopeTargets(original), [original]);
+  const sourceOptions = useMemo(() => configSourceOptions(original), [original]);
 
   if (loading) return <Loading text="读取质量规则…" />;
 
@@ -1195,6 +1714,8 @@ function RulesTab({
         : resolutionRule && configuredProbe === 'reachability'
           ? 'playlist'
           : configuredProbe;
+  const cacheEnabled = asBool(draft, 'quality.probe_cache_enabled');
+  const cacheTtl = asNumber(draft, 'quality.probe_cache_ttl_secs');
   const probeHint =
     configuredProbe === 'full' && !ffprobeEnabled
       ? '实际档位：测速（ffprobe 未启用）'
@@ -1381,7 +1902,7 @@ function RulesTab({
           </Field>
           <Field
             label="校验并发"
-            tip="同时探测的频道数。数值越大越快，但更占带宽和内存。"
+            tip="所有 worker 合计的同时探测数。"
             hint="1–32"
           >
             <NumberInput
@@ -1389,6 +1910,57 @@ function RulesTab({
               max={32}
               value={asNumber(draft, 'quality.concurrency')}
               onChange={(value) => update('quality.concurrency', value)}
+            />
+          </Field>
+          <Field
+            label="工作线程"
+            tip="同时处理的槽任务数。总探测数仍由校验并发封顶。"
+            hint="1–8"
+          >
+            <NumberInput
+              ariaLabel="工作线程"
+              min={1}
+              max={8}
+              value={asNumber(draft, 'quality.worker_count')}
+              onChange={(value) => update('quality.worker_count', value)}
+            />
+          </Field>
+          <Field
+            label="检测缓存"
+            tip="只合并短时间内重复的探测，不替代定期检测。缓存只在内存。失败判定不复用缓存。"
+          >
+            <Switch
+              checked={cacheEnabled}
+              onChange={(next) => update('quality.probe_cache_enabled', next)}
+              label="检测缓存"
+            />
+          </Field>
+          <Field
+            label="成功缓存"
+            tip="通过判定的测量可复用的时长；0 表示关闭缓存。"
+            hint="秒，0–600"
+          >
+            <NumberInput
+              ariaLabel="成功缓存"
+              min={0}
+              max={600}
+              value={cacheTtl}
+              disabled={!cacheEnabled}
+              onChange={(value) => update('quality.probe_cache_ttl_secs', value)}
+            />
+          </Field>
+          <Field
+            label="最大条目"
+            tip="进程内缓存条目上限；超出时按最近最少使用淘汰。"
+            hint="16–16384"
+          >
+            <NumberInput
+              ariaLabel="最大条目"
+              min={16}
+              max={16384}
+              value={asNumber(draft, 'quality.probe_cache_max_entries')}
+              disabled={!cacheEnabled || cacheTtl <= 0}
+              onChange={(value) => update('quality.probe_cache_max_entries', value)}
             />
           </Field>
           <Field
@@ -1786,6 +2358,17 @@ function RulesTab({
       <Card
         title="覆盖与免检"
         note="免检按就近覆盖：频道 > 源频道 > 分组 > 源分组 > 源。更具体层级优先。源频道免检按地址生效；地址变化后需要重新设置。"
+        actions={
+          <button
+            type="button"
+            className="ghost"
+            title="手动检测订阅源、上游分组或源频道"
+            disabled={busy !== ''}
+            onClick={() => setDetect({})}
+          >
+            手动检测
+          </button>
+        }
       >
         {overrideRows.length === 0 ? (
           <Empty text="还没有覆盖或免检设置。到订阅源或分组页勾选频道。" icon="settings" />
@@ -1798,6 +2381,7 @@ function RulesTab({
                 <th>质量检测</th>
                 <th>阈值摘要</th>
                 <th>来源</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1808,6 +2392,20 @@ function RulesTab({
                   <td>{row.mode}</td>
                   <td>{row.thresholds}</td>
                   <td>{row.layer}</td>
+                  <td>
+                    {row.detect ? (
+                      <button
+                        type="button"
+                        className="chip"
+                        title="手动检测这个范围（使用已保存的配置）"
+                        onClick={() => setDetect(row.detect ?? null)}
+                      >
+                        检测
+                      </button>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1845,6 +2443,19 @@ function RulesTab({
           confirmText="放弃更改"
           onCancel={() => setConfirmDiscard(false)}
           onConfirm={() => void discard()}
+        />
+      ) : null}
+      {detect ? (
+        <ManualDetectModal
+          sources={sourceOptions}
+          scopeTargets={scopeTargets}
+          initialSourceId={detect.sourceId ?? ''}
+          initialScope={detect.scope}
+          initialGroup={detect.group ?? ''}
+          initialKey={detect.key ?? ''}
+          onClose={() => setDetect(null)}
+          onResult={(success, message) => (success ? ok(message) : err(message))}
+          onQueued={onQueued}
         />
       ) : null}
     </>
@@ -1896,6 +2507,7 @@ function ResultsTab({
   const [channelUrls, setChannelUrls] = useState<Record<string, string>>({});
   const [detail, setDetail] = useState<QualityResult | null>(null);
   const [rerun, setRerun] = useState<QualityResult | null>(null);
+  const [rerunBypassCache, setRerunBypassCache] = useState(true);
   /** 免检频道键 `gid/cid`。免检频道不能手动重新校验。 */
   const [exemptKeys, setExemptKeys] = useState<Set<string>>(new Set());
   const requestSeq = useRef(0);
@@ -2074,11 +2686,20 @@ function ResultsTab({
     setOffset(0);
   };
 
+  const openRerun = (item: QualityResult) => {
+    setRerunBypassCache(true);
+    setRerun(item);
+  };
+
   const doRerun = async () => {
     if (!rerun) return;
     try {
-      const result = await runQuality('channel', `${rerun.gid}/${rerun.cid}`);
-      ok(result.measure_only ? '质量已关闭，本次只测量' : '已排入重新校验');
+      const result = await runQuality({
+        scope: 'channel',
+        id: `${rerun.gid}/${rerun.cid}`,
+        bypassCache: rerunBypassCache,
+      });
+      ok(manualRunMessage(result));
       setRerun(null);
       await load();
       broadcastQualityChanged();
@@ -2238,7 +2859,7 @@ function ResultsTab({
                     <th className="right">延迟</th>
                     <th className="right">速率</th>
                     <th className="right">分辨率</th>
-                    <th>最近校验</th>
+                    <th>最近测量</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -2279,8 +2900,15 @@ function ResultsTab({
                           : `${item.speed_mib.toFixed(1)} MiB/s`}
                       </td>
                       <td className="right num">{resolutionText(item.resolution)}</td>
-                      <td title={timeText(item.checked_at)}>
-                        {relativeText(item.checked_at)}
+                      <td
+                        title={`判定 ${timeText(item.checked_at)} · 测量 ${timeText(
+                          item.measured_at,
+                        )} · ${item.cached ? '复用缓存测量' : '真实探测'}`}
+                      >
+                        <span className="quality-measured">
+                          {relativeText(item.measured_at)}
+                          {item.cached ? <Badge tone="muted">缓存</Badge> : null}
+                        </span>
                       </td>
                       <td>
                         <div className="quality-row-actions">
@@ -2292,7 +2920,7 @@ function ResultsTab({
                               className="chip"
                               disabled={isExempt(item)}
                               title={isExempt(item) ? '已免检，不参与质量检测' : undefined}
-                              onClick={() => setRerun(item)}
+                              onClick={() => openRerun(item)}
                             >
                               重新校验
                             </button>
@@ -2357,7 +2985,7 @@ function ResultsTab({
                   disabled={isExempt(detail)}
                   title={isExempt(detail) ? '已免检，不参与质量检测' : undefined}
                   onClick={() => {
-                    setRerun(detail);
+                    openRerun(detail);
                     setDetail(null);
                   }}
                 >
@@ -2409,6 +3037,10 @@ function ResultsTab({
             </dd>
             <dt>最近校验</dt>
             <dd>{timeText(detail.checked_at)}</dd>
+            <dt>真实测量</dt>
+            <dd>{timeText(detail.measured_at)}</dd>
+            <dt>缓存复用</dt>
+            <dd>{detail.cached ? <Badge tone="muted">缓存</Badge> : '否（真实探测）'}</dd>
             <dt>首次失败</dt>
             <dd>{timeText(detail.first_fail_at ?? 0)}</dd>
             <dt>延迟</dt>
@@ -2442,7 +3074,12 @@ function ResultsTab({
           confirmText="开始校验"
           onCancel={() => setRerun(null)}
           onConfirm={() => void doRerun()}
-        />
+        >
+          <BypassCacheOption
+            checked={rerunBypassCache}
+            onChange={setRerunBypassCache}
+          />
+        </Confirm>
       ) : null}
     </>
   );
@@ -2453,11 +3090,15 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
   const { node, ok, err } = useToast();
   const [items, setItems] = useState<QualitySource[] | null>(null);
   const [configSources, setConfigSources] = useState<PlaylistSourceConfig[]>([]);
+  const [scopeTargets, setScopeTargets] = useState<Map<string, SourceScopeTarget>>(
+    () => new Map(),
+  );
   /** 首次读取来源；失败时保留重试入口。 */
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState('');
   const [gateOff, setGateOff] = useState<QualitySource | null>(null);
+  const [detect, setDetect] = useState<DetectRequest | null>(null);
   const [disable, setDisable] = useState<{
     source: QualitySource;
     keep: boolean;
@@ -2473,12 +3114,14 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
   const load = useCallback(async () => {
     setLoadError('');
     try {
-      const [quality, playlist] = await Promise.all([
+      const [quality, playlist, config] = await Promise.all([
         fetchQualitySources(),
         fetchPlaylistSources(),
+        api<Cfg>('GET', '/config').catch(() => null as Cfg | null),
       ]);
       setItems(quality.items ?? []);
       setConfigSources(playlist.sources ?? []);
+      setScopeTargets(sourceScopeTargets(config, playlist.sources));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setLoadError(message);
@@ -2713,6 +3356,21 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
                     <td>
                       <div className="quality-row-actions">
                         <button
+                          type="button"
+                          className="chip"
+                          disabled={busy !== '' || !item.enabled}
+                          title={
+                            item.enabled
+                              ? '手动检测这个源、上游分组或源频道'
+                              : '源已停用，无法手动检测'
+                          }
+                          onClick={() =>
+                            setDetect({ sourceId: item.id, scope: 'source' })
+                          }
+                        >
+                          检测
+                        </button>
+                        <button
                           className="chip"
                           disabled={busy !== '' || !item.enabled}
                           title="按当前规则同步这个源"
@@ -2922,6 +3580,22 @@ function SourcesTab({ onChanged }: { onChanged: () => void }) {
           )}
         </Modal>
       ) : null}
+      {detect ? (
+        <ManualDetectModal
+          sources={items.map((item) => ({
+            id: item.id,
+            name: item.name || item.id,
+          }))}
+          scopeTargets={scopeTargets}
+          initialSourceId={detect.sourceId ?? ''}
+          initialScope={detect.scope}
+          initialGroup={detect.group ?? ''}
+          initialKey={detect.key ?? ''}
+          onClose={() => setDetect(null)}
+          onResult={(success, message) => (success ? ok(message) : err(message))}
+          onQueued={onChanged}
+        />
+      ) : null}
     </>
   );
 }
@@ -2941,6 +3615,7 @@ export function QualityPage({
   const [busy, setBusy] = useState('');
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [confirmRun, setConfirmRun] = useState(false);
+  const [runBypassCache, setRunBypassCache] = useState(true);
   const [rulesDirty, setRulesDirty] = useState(false);
   const [pendingRoute, setPendingRoute] = useState<QualityRoute | null>(null);
   const rulesDirtyRef = useRef(false);
@@ -3068,15 +3743,19 @@ export function QualityPage({
     return () => window.clearInterval(timer);
   }, [load, status?.running]);
 
+  const openRunConfirm = () => {
+    setRunBypassCache(true);
+    setConfirmRun(true);
+  };
+
   const run = async () => {
     setBusy('run');
     try {
-      const result = await runQuality('all');
-      ok(
-        result.measure_only
-          ? '质量已关闭，本次只测量'
-          : `已排入质量校验（${result.run_id}）`,
-      );
+      const result = await runQuality({
+        scope: 'all',
+        bypassCache: runBypassCache,
+      });
+      ok(manualRunMessage(result));
       await load();
       broadcastQualityChanged();
     } catch (error) {
@@ -3143,7 +3822,7 @@ export function QualityPage({
           刷新状态
         </button>
         <button
-          onClick={() => setConfirmRun(true)}
+          onClick={openRunConfirm}
           disabled={busy !== '' || status?.running || status === null}
         >
           {status?.running
@@ -3210,7 +3889,7 @@ export function QualityPage({
         {tab === 'overview' && (
           <OverviewTab
             status={status}
-            onRun={() => setConfirmRun(true)}
+            onRun={openRunConfirm}
             onOpenRules={() => requestTab('rules')}
             onOpenSources={() => requestTab('sources')}
             onOpenResults={openResults}
@@ -3220,6 +3899,7 @@ export function QualityPage({
           <RulesTab
             status={status}
             onSaved={() => void load()}
+            onQueued={() => void load()}
             onDirtyChange={markRulesDirty}
           />
         )}
@@ -3228,7 +3908,7 @@ export function QualityPage({
             running={status?.running === true}
             enabled={status?.enabled === true}
             run={status?.run ?? null}
-            onRun={() => setConfirmRun(true)}
+            onRun={openRunConfirm}
             initialGid={route.gid}
             initialCid={route.cid}
             initialSourceId={route.source_id}
@@ -3255,7 +3935,12 @@ export function QualityPage({
             setConfirmRun(false);
             void run();
           }}
-        />
+        >
+          <BypassCacheOption
+            checked={runBypassCache}
+            onChange={setRunBypassCache}
+          />
+        </Confirm>
       ) : null}
       {confirmCancel ? (
         <Confirm

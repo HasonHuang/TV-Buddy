@@ -346,7 +346,76 @@ export type QualityEffective = {
 /** 当前免检频道。 */
 export type QualityExemption = { gid: string; cid: string; layer: string };
 
-export type QualityScope = 'all' | 'source' | 'group' | 'channel';
+/** 全局 `[quality]` 配置里质量校验页使用的字段。 */
+export type QualityCfg = {
+  enabled: boolean;
+  probe_mode: string;
+  schedule: string;
+  interval_hours: number;
+  cron: string;
+  timeout_secs: number;
+  speed_timeout_secs: number;
+  concurrency: number;
+  /** 同时处理的槽任务数。1–8；有效值不超过 `concurrency`。 */
+  worker_count: number;
+  /** 队列回滚开关。默认 true。 */
+  queue_enabled: boolean;
+  /** 测量缓存开关。默认 true。 */
+  probe_cache_enabled: boolean;
+  /** 正缓存窗口（秒）。0–600；0 表示关闭。 */
+  probe_cache_ttl_secs: number;
+  /** 缓存 LRU 条目上限。16–16384。 */
+  probe_cache_max_entries: number;
+  guard_enabled: boolean;
+  max_remove_ratio: number;
+  min_remove_count: number;
+  result_retention_days: number;
+  budget_mb_per_run: number;
+  max_channels_per_run: number;
+  gate_time_budget_secs: number;
+  stale_keep_secs: number;
+  ffprobe: boolean;
+  ffprobe_timeout_secs: number;
+  probe_concurrency: number;
+  max_ffprobe_per_run: number;
+  ffprobe_min_speed_mib: number;
+  ffprobe_sample_kb: number;
+  sample_bytes_kb: number;
+  sample_secs: number;
+  sample_segments: number;
+  [key: string]: unknown;
+};
+
+export type QualityScope =
+  | 'all'
+  | 'source'
+  | 'group'
+  | 'channel'
+  | 'source_group'
+  | 'source_channel';
+
+/** 手动校验请求。`bypassCache` 默认 true；绕过缓存与账本复用。 */
+export type QualityRunRequest = {
+  mode?: 'quick' | 'full';
+  bypassCache?: boolean;
+} & (
+  | { scope: 'all' }
+  | { scope: 'source' | 'group' | 'channel'; id: string }
+  | { scope: 'source_group'; source: string; group: string }
+  | { scope: 'source_channel'; source: string; key: string }
+);
+
+/** 手动校验入队响应。`position` 为队列位置，0 表示立即运行。 */
+export type QualityRunQueued = {
+  ok: boolean;
+  run_id: string;
+  /** 前方等待数；0 表示立即作为活动运行。 */
+  queued: number;
+  position: number;
+  parent_run_id: string;
+  measure_only: boolean;
+  bypass_cache: boolean;
+};
 
 /** 读取质量校验状态。 */
 export function fetchQualityStatus(): Promise<QualityStatus> {
@@ -404,33 +473,67 @@ export function fetchQualityExemptions(): Promise<{ items: QualityExemption[] }>
   return api<{ items: QualityExemption[] }>('GET', '/quality/exemptions');
 }
 
-/** 发起一次质量校验。`id` 在非 `all` 范围必填；频道用 `gid/cid`。 */
+/** 发起一次手动质量校验。
+ *
+ * 兼容旧调用 `runQuality(scope, id?, mode?, bypassCache?)`。
+ * 新范围使用对象参数：`source_group` 传 `source` + `group`，
+ * `source_channel` 传 `source` + `key`。`bypassCache` 默认真。
+ */
+export function runQuality(request: QualityRunRequest): Promise<QualityRunQueued>;
 export function runQuality(
   scope: QualityScope,
   id?: string,
+  mode?: 'quick' | 'full',
+  bypassCache?: boolean,
+): Promise<QualityRunQueued>;
+export function runQuality(
+  scopeOrRequest: QualityScope | QualityRunRequest,
+  id?: string,
   mode: 'quick' | 'full' = 'quick',
-): Promise<{
-  ok: boolean;
-  run_id: string;
-  queued: number;
-  position: number;
-  parent_run_id: string;
-  measure_only: boolean;
-  bypass_cache: boolean;
-}> {
-  return api<{
-    ok: boolean;
-    run_id: string;
-    queued: number;
-    position: number;
-    parent_run_id: string;
-    measure_only: boolean;
-    bypass_cache: boolean;
-  }>('POST', '/quality/run', {
-    scope,
-    ...(id ? { id } : {}),
-    run_mode: mode,
-  });
+  bypassCache = true,
+): Promise<QualityRunQueued> {
+  if (typeof scopeOrRequest === 'string') {
+    return api<QualityRunQueued>('POST', '/quality/run', {
+      scope: scopeOrRequest,
+      ...(id ? { id } : {}),
+      run_mode: mode,
+      bypass_cache: bypassCache,
+    });
+  }
+  const request = scopeOrRequest;
+  const base = {
+    run_mode: request.mode ?? 'quick',
+    bypass_cache: request.bypassCache ?? true,
+  };
+  switch (request.scope) {
+    case 'all':
+      return api<QualityRunQueued>('POST', '/quality/run', {
+        scope: 'all',
+        ...base,
+      });
+    case 'source':
+    case 'group':
+    case 'channel':
+      return api<QualityRunQueued>('POST', '/quality/run', {
+        scope: request.scope,
+        id: request.id,
+        ...base,
+      });
+    case 'source_group':
+      return api<QualityRunQueued>('POST', '/quality/run', {
+        scope: 'source_group',
+        source: request.source,
+        group: request.group,
+        ...base,
+      });
+    case 'source_channel':
+      return api<QualityRunQueued>('POST', '/quality/run', {
+        scope: 'source_channel',
+        source: request.source,
+        key: request.key,
+        ...base,
+      });
+  }
 }
 
 /** 取消当前质量任务；可指定排队或活动运行 id。 */

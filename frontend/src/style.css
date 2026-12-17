@@ -2446,6 +2446,14 @@ button.chip.danger-text:hover:not(:disabled) {
   overflow-wrap: anywhere;
 }
 
+/* 结果页：真实测量时间与缓存复用徽章同一行。 */
+.quality-measured {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
 .quality-results-table .num,
 .quality-sources-table .num {
   font-variant-numeric: tabular-nums;

@@ -670,6 +670,7 @@ export function GroupsPage() {
   const [qualityLastRunId, setQualityLastRunId] = useState('');
   /** 正在发起单频道质量校验的 `gid/cid`。 */
   const [checkingQuality, setCheckingQuality] = useState('');
+  const [qualityIgnoreCache, setQualityIgnoreCache] = useState(true);
   const [qualityConfirm, setQualityConfirm] = useState<{
     gid: string;
     cid: string;
@@ -975,15 +976,20 @@ export function GroupsPage() {
       if (statusSeq.current === seq) setQualityEnabled(null);
     }
     // 读取失败时保持 neutral（null），不承诺「只测量」。
+    setQualityIgnoreCache(true);
     setQualityConfirm({ gid, cid, label, measureOnly });
   };
 
-  const checkQuality = async (gid: string, cid: string) => {
+  const checkQuality = async (gid: string, cid: string, ignoreCache: boolean) => {
     const key = `${gid}/${cid}`;
     setCheckingQuality(key);
     try {
-      await runQuality('channel', key, 'quick');
-      ok('已排入质量校验');
+      const result = await runQuality('channel', key, 'quick', ignoreCache);
+      if (result.position > 0) {
+        ok(`已排入质量校验：队列第 ${result.position} 位，前方 ${result.queued} 个任务`);
+      } else {
+        ok(result.measure_only ? '质量已关闭，本次只测量' : '已排入质量校验');
+      }
       window.dispatchEvent(new Event('tv-buddy:quality-changed'));
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
@@ -3035,9 +3041,23 @@ export function GroupsPage() {
           onConfirm={() => {
             const target = qualityConfirm;
             setQualityConfirm(null);
-            void checkQuality(target.gid, target.cid);
+            void checkQuality(target.gid, target.cid, qualityIgnoreCache);
           }}
-        />
+        >
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={qualityIgnoreCache}
+              onChange={(event) => setQualityIgnoreCache(event.target.checked)}
+            />
+            <span>忽略缓存</span>
+          </label>
+          <p className="hint">
+            {qualityIgnoreCache
+              ? '绕过探测缓存与账本复用，本次做真实探测。'
+              : '允许复用短时间内通过的测量；失败判定仍会真实探测。'}
+          </p>
+        </Confirm>
       ) : null}
 
       {node}
