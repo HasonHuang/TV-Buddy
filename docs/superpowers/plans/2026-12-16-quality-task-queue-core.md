@@ -2078,6 +2078,7 @@ git commit -m "feat: apply config change matrix to quality pending and ledger"
 pub struct SplitContext<'a> {
     pub config: &'a Config,
     pub source: &'a PlaylistSource,
+    pub plan: &'a Plan,
     pub state: &'a SourceState,
     pub plan_hash: &'a str,
     pub ffprobe_ready: bool,
@@ -2177,6 +2178,7 @@ Expected: FAIL。
 2. 取 `admission_lock`。用 `let ffprobe_ready = state.ffprobe_ready().await;`。
 3. 开事务（`sync_commit` 取 `write_lock` 与连接锁；不得调用外部 hook 入口）。读最新配置与源。
    - 若源不存在/`mode != sync` → 返回冲突。若源 URL/规划输入与抓取时不一致 → 用最新配置对同一批 `entries` 重新 `plan` 并重算 `paired`/`split_plan`；若源已删除/URL 变化 → 返回冲突。
+   - 无论是否重规划，都用最新配置、最新源与最新频道数在同一事务内重检 `max_channels` 与空清单守卫。违反时与锁外守卫返回相同的冲突或拦截结果，且事务不写入任何内容（配置、pending、队列、源状态均不变）。
 4. 确保 `quality_source_state` 存在：不存在则以 `uuid` 新 incarnation、`generation = 1`、`plan_hash`、`resync_due = 0` 插入。
 5. 计算当前 `plan_hash`。对比新 pending 列表与旧行集合（若 `pending_changed || state.plan_hash != plan_hash` → 新代次 `state.generation + 1`，并把所有 `NewPending.generation` 设为新代次；否则保持旧代次）。一次同步最多自增一次。
 6. 在最新配置上调用 `subscription::apply(config, source, &outcome.plan, &outcome.hold)`；记录 `ApplyStats.migrations`；为立即频道回填 `gid/cid` 并生成 `source_removed` 结果（排除 hold 频道与 pending 保护键，排除规则同 §7.2）。
