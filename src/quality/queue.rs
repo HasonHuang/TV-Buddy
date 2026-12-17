@@ -20,6 +20,10 @@ use super::task_store::{GuardScope, StoredMeasurement};
 pub const MAX_QUEUED_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// 任务排队超过该秒数后提升一级优先级。
 pub const AGING_AFTER_SECS: i64 = 300;
+/// 终态父运行的保留时长（秒）。超期且不在最近保留数量内的终态会清理。
+pub const TERMINAL_RUN_RETENTION_SECS: i64 = 3_600;
+/// 终态父运行至少保留的最近数量。
+pub const TERMINAL_RUN_RETENTION_COUNT: usize = 64;
 
 /// 槽键。同步源与手动频道各自成槽。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -394,6 +398,11 @@ impl ParentState {
             Self::Failed => "failed",
         }
     }
+
+    /// 是否已进入终态。
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled | Self::Failed)
+    }
 }
 
 /// 检测父运行种类。
@@ -412,6 +421,19 @@ pub enum ChildTaskState {
     Done,
     Cancelled,
     Failed,
+}
+
+impl ChildTaskState {
+    /// 取得子任务状态的小写稳定名称。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// 父运行中的一个子任务状态。
@@ -464,6 +486,9 @@ pub struct ParentSnapshot {
     pub bypass_cache: bool,
     pub include_not_due: bool,
     pub measure_only: bool,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
 }
 
 /// 父运行注册结果。
@@ -597,10 +622,7 @@ fn new_pending_child() -> ChildState {
 }
 
 fn is_parent_terminal(state: ParentState) -> bool {
-    matches!(
-        state,
-        ParentState::Done | ParentState::Cancelled | ParentState::Failed
-    )
+    state.is_terminal()
 }
 
 fn is_child_terminal(state: &ChildTaskState) -> bool {
@@ -1038,6 +1060,9 @@ fn build_parent_snapshot(inner: &QueueInner, parent: &ParentRun, now: i64) -> Pa
         bypass_cache: parent.bypass_cache,
         include_not_due: parent.include_not_due,
         measure_only: parent.measure_only,
+        created_at: parent.created_at,
+        started_at: parent.started_at,
+        finished_at: parent.finished_at,
     }
 }
 
@@ -1524,6 +1549,95 @@ impl QualityQueue {
         drop(inner);
         self.notify.notify_one();
         Some(vec![target])
+    }
+
+    /// 清理超过保留范围的终态父运行。
+    ///
+    /// 终态保留规则：完成时间在 [`TERMINAL_RUN_RETENTION_SECS`] 内，或属于最近
+    /// [`TERMINAL_RUN_RETENTION_COUNT`] 个终态父运行。返回移除的数量。
+    pub fn prune_terminal_runs(&self, now: i64) -> usize {
+        let mut inner = lock_queue(&self.inner);
+        let mut terminals: Vec<(i64, i64, String)> = inner
+            .parents
+            .iter()
+            .filter(|(_, parent)| parent.state.is_terminal())
+            .map(|(run_id, parent)| {
+                (
+                    parent.finished_at.unwrap_or(parent.created_at),
+                    parent.created_at,
+                    run_id.clone(),
+                )
+            })
+            .collect();
+        if terminals.is_empty() {
+            return 0;
+        }
+        terminals.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| right.2.cmp(&left.2))
+        });
+        let mut removed = 0;
+        for (index, (finished_at, _, run_id)) in terminals.into_iter().enumerate() {
+            let recent = now.saturating_sub(finished_at) <= TERMINAL_RUN_RETENTION_SECS;
+            if recent || index < TERMINAL_RUN_RETENTION_COUNT {
+                continue;
+            }
+            inner.parents.remove(&run_id);
+            inner.parent_ready_sent.remove(&run_id);
+            removed += 1;
+        }
+        removed
+    }
+
+    /// 当前应展示的父运行快照：活动、暂停、最早排队，最后是最近终态。
+    pub fn current_parent_snapshot(&self, now: i64) -> Option<ParentSnapshot> {
+        let inner = lock_queue(&self.inner);
+        let active = inner
+            .active_parent
+            .as_ref()
+            .and_then(|id| inner.parents.get(id))
+            .filter(|parent| parent.state == ParentState::Active);
+        let paused = inner
+            .paused_parent
+            .as_ref()
+            .and_then(|id| inner.parents.get(id))
+            .filter(|parent| parent.state == ParentState::Paused);
+        let queued_manual = inner
+            .manual_queue
+            .iter()
+            .find_map(|id| inner.parents.get(id))
+            .filter(|parent| parent.state == ParentState::Queued);
+        let queued_periodic = inner
+            .periodic_queue
+            .iter()
+            .find_map(|id| inner.parents.get(id))
+            .filter(|parent| parent.state == ParentState::Queued);
+        let latest_terminal = inner
+            .parents
+            .values()
+            .filter(|parent| parent.state.is_terminal())
+            .max_by(|left, right| {
+                let left_key = (
+                    left.finished_at.unwrap_or(left.created_at),
+                    left.created_at,
+                    &left.run_id,
+                );
+                let right_key = (
+                    right.finished_at.unwrap_or(right.created_at),
+                    right.created_at,
+                    &right.run_id,
+                );
+                left_key.cmp(&right_key)
+            });
+        let parent = active
+            .or(paused)
+            .or(queued_manual)
+            .or(queued_periodic)
+            .or(latest_terminal)?;
+        Some(build_parent_snapshot(&inner, parent, now))
     }
 
     /// 取得一个父运行快照。
@@ -2920,6 +3034,52 @@ mod tests {
         assert_eq!(
             started_snap.queued_secs, 19,
             "启动后固定为 started_at - created_at"
+        );
+    }
+
+    #[test]
+    fn prune_terminal_runs_keeps_recent_and_last_64() {
+        let queue = QualityQueue::new();
+        let now = 100_000;
+        for index in 0..66 {
+            let run_id = format!("t-{index}");
+            let parent = detect_parent(
+                &run_id,
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                &[],
+                now - 10_000,
+            );
+            queue.register_parent(parent, Vec::new(), now - 10_000);
+            assert!(queue.finish_parent(
+                &run_id,
+                ParentState::Done,
+                TaskStats::default(),
+                now - 10_000 + index,
+            ));
+        }
+        let active = detect_parent(
+            "active",
+            ParentKind::Periodic,
+            RunScope::All,
+            RunTrigger::Schedule,
+            &[],
+            now,
+        );
+        queue.register_parent(active, Vec::new(), now);
+
+        assert_eq!(queue.prune_terminal_runs(now), 2, "只删除最旧 2 个超期终态");
+        assert!(queue.parent_snapshot("t-0", now).is_none());
+        assert!(queue.parent_snapshot("t-1", now).is_none());
+        assert!(queue.parent_snapshot("t-2", now).is_some());
+        assert_eq!(
+            queue
+                .parent_snapshot("active", now)
+                .expect("活动父运行存在")
+                .state,
+            ParentState::Active,
+            "非终态父运行不裁剪"
         );
     }
 }

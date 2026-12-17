@@ -175,6 +175,16 @@ export type QualityResult = {
   resolution: string;
   http_status: number | null;
   checked_at: number;
+  /** 真实测量时间。非探测事件用事件时间。 */
+  measured_at: number;
+  /** 判定是否复用通过测量。 */
+  cached: boolean;
+  /** 失败或暂停重试次数。通过时归零。 */
+  attempts: number;
+  /** 判定对应的源代次。手动频道为 0。 */
+  source_generation: number;
+  /** 产生 held 或 removal_paused 的 guard 范围。 */
+  guard_scope: string;
   next_check_at: number;
   first_fail_at: number | null;
   rule_hash: string;
@@ -211,6 +221,24 @@ export type QualityRun = {
   /** `budget`、`time`、`cancelled` 或 `limit`。空串表示未截断。 */
   truncate_reason: string;
   error: string | null;
+  /** 父运行状态。 */
+  state: 'queued' | 'active' | 'paused' | 'done' | 'cancelled' | 'failed' | string;
+  /** 子任务列表（按槽）。 */
+  children: Array<{
+    slot: string;
+    state: 'pending' | 'running' | 'done' | 'cancelled' | 'failed' | string;
+    task_id: string | null;
+  }>;
+  /** 手动等待队列 1-based 名次；活动或非手动父运行填 0。 */
+  queue_position: number;
+  /** 排队等待秒数。 */
+  queued_secs: number;
+  /** 真实探测数。 */
+  real_probes: number;
+  /** 缓存复用数。 */
+  cache_reused: number;
+  /** Host 缓存复用数。 */
+  host_reused: number;
 };
 
 export type QualityStatus = {
@@ -367,21 +395,39 @@ export function runQuality(
   scope: QualityScope,
   id?: string,
   mode: 'quick' | 'full' = 'quick',
-): Promise<{ ok: boolean; run_id: string; queued: number; measure_only: boolean }> {
-  return api<{ ok: boolean; run_id: string; queued: number; measure_only: boolean }>(
-    'POST',
-    '/quality/run',
-    {
-      scope,
-      ...(id ? { id } : {}),
-      run_mode: mode,
-    },
-  );
+): Promise<{
+  ok: boolean;
+  run_id: string;
+  queued: number;
+  position: number;
+  parent_run_id: string;
+  measure_only: boolean;
+  bypass_cache: boolean;
+}> {
+  return api<{
+    ok: boolean;
+    run_id: string;
+    queued: number;
+    position: number;
+    parent_run_id: string;
+    measure_only: boolean;
+    bypass_cache: boolean;
+  }>('POST', '/quality/run', {
+    scope,
+    ...(id ? { id } : {}),
+    run_mode: mode,
+  });
 }
 
-/** 取消当前质量任务。 */
-export function cancelQuality(): Promise<{ ok: boolean; running: boolean }> {
-  return api<{ ok: boolean; running: boolean }>('POST', '/quality/cancel');
+/** 取消当前质量任务；可指定排队或活动运行 id。 */
+export function cancelQuality(
+  runId?: string,
+): Promise<{ ok: boolean; running: boolean; cancelled: string[] }> {
+  return api<{ ok: boolean; running: boolean; cancelled: string[] }>(
+    'POST',
+    '/quality/cancel',
+    runId ? { run_id: runId } : undefined,
+  );
 }
 
 /** 预览 cron 或按小时周期的未来 3 次运行时间。 */

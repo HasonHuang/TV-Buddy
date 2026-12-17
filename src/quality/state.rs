@@ -2,11 +2,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use sha2::{Digest, Sha256};
 
+use crate::quality::queue::{ParentSnapshot, ParentState, QualityQueue};
 use crate::quality::rules::Reason;
 use crate::quality::store::QualityResult;
 
@@ -124,6 +125,8 @@ pub enum RunError {
 pub struct QualityState {
     entries: RwLock<HashMap<String, Entry>>,
     run: Mutex<Option<RunState>>,
+    /// 队列注册表。旧回滚路径没有队列时为空。
+    queue: Option<Arc<QualityQueue>>,
 }
 
 impl Default for QualityState {
@@ -137,6 +140,16 @@ impl QualityState {
         Self {
             entries: RwLock::new(HashMap::new()),
             run: Mutex::new(None),
+            queue: None,
+        }
+    }
+
+    /// 创建并绑定队列注册表。运行状态查询优先读注册表。
+    pub fn with_queue(queue: Arc<QualityQueue>) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            run: Mutex::new(None),
+            queue: Some(queue),
         }
     }
 
@@ -238,6 +251,15 @@ impl QualityState {
     }
 
     pub fn run_status(&self) -> Option<RunState> {
+        let now = crate::schedule::now_epoch();
+        match current_run(self.queue.as_deref(), self.legacy_run_status(), now)? {
+            CurrentRun::Queue(snapshot) => Some(run_state_from_snapshot(&snapshot)),
+            CurrentRun::Legacy(run) => Some(run),
+        }
+    }
+
+    /// 旧单一运行槽状态。仅供回滚路径 engine 与取消逻辑使用。
+    pub fn legacy_run_status(&self) -> Option<RunState> {
         self.run
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -261,6 +283,72 @@ impl QualityState {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .is_some_and(|state| state.cancelled && !state.finished)
+    }
+}
+
+/// 当前运行状态来源。
+#[derive(Debug, Clone)]
+pub enum CurrentRun {
+    /// 队列注册表中的父运行快照。
+    Queue(ParentSnapshot),
+    /// 旧回滚路径的单一运行槽。
+    Legacy(RunState),
+}
+
+/// 选择当前运行视图。
+///
+/// 未终态的队列父运行优先。旧回滚路径未结束的运行优先于已结束的队列终态。
+/// 其余情况取时间较新者。
+pub fn current_run(
+    queue: Option<&QualityQueue>,
+    legacy: Option<RunState>,
+    now: i64,
+) -> Option<CurrentRun> {
+    let snapshot = queue.and_then(|queue| queue.current_parent_snapshot(now));
+    match (snapshot, legacy) {
+        (Some(snapshot), Some(run)) => {
+            if snapshot.state.is_terminal() {
+                let queue_finished = snapshot.finished_at.unwrap_or(snapshot.created_at);
+                if !run.finished || run.started_at > queue_finished {
+                    Some(CurrentRun::Legacy(run))
+                } else {
+                    Some(CurrentRun::Queue(snapshot))
+                }
+            } else {
+                Some(CurrentRun::Queue(snapshot))
+            }
+        }
+        (Some(snapshot), None) => Some(CurrentRun::Queue(snapshot)),
+        (None, Some(run)) => Some(CurrentRun::Legacy(run)),
+        (None, None) => None,
+    }
+}
+
+/// 将队列父运行快照映射为旧运行状态字段。
+pub fn run_state_from_snapshot(snapshot: &ParentSnapshot) -> RunState {
+    let stats = &snapshot.stats;
+    RunState {
+        run_id: snapshot.run_id.clone(),
+        trigger: snapshot.trigger.as_str().to_string(),
+        phase: snapshot.state.as_str().to_string(),
+        started_at: snapshot.started_at.unwrap_or(snapshot.created_at),
+        total: 0,
+        tested: stats.tested,
+        valid: 0,
+        admitted: stats.admitted,
+        removed: stats.removed,
+        rejected: stats.rejected,
+        skipped: stats.skipped,
+        hidden: stats.hidden,
+        bytes: stats.bytes,
+        cancelled: snapshot.state == ParentState::Cancelled,
+        finished: snapshot.state.is_terminal(),
+        paused_by_guard: false,
+        measure_only: snapshot.measure_only,
+        truncated: false,
+        remaining: 0,
+        truncate_reason: String::new(),
+        error: None,
     }
 }
 
@@ -381,5 +469,73 @@ mod tests {
             url_hash("http://example.com/a.m3u8"),
             url_hash("http://example.com/b.m3u8")
         );
+    }
+
+    #[test]
+    fn run_status_reads_queue_registry_parent() {
+        use std::collections::BTreeMap;
+
+        use crate::quality::{
+            engine::RunTrigger,
+            queue::{
+                CancelFlag, ChildState, ChildTaskState, ParentKind, ParentRun, ParentState,
+                SlotKey, TaskStats,
+            },
+        };
+
+        let dir = std::env::temp_dir().join(format!("tvb-quality-state-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            crate::state::AppState::new(
+                dir.join("tvb.db"),
+                crate::config::Config::default(),
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        let now = crate::schedule::now_epoch();
+        let slot = SlotKey::Source("s1".into());
+        let mut children = BTreeMap::new();
+        children.insert(
+            slot.clone(),
+            ChildState {
+                task_id: Some("task-1".into()),
+                state: ChildTaskState::Running,
+                samples: Vec::new(),
+            },
+        );
+        state.quality_queue.register_parent(
+            ParentRun {
+                run_id: "queue-run".into(),
+                trigger: RunTrigger::Manual,
+                scope: RunScope::Source("s1".into()),
+                kind: ParentKind::Manual,
+                state: ParentState::Queued,
+                cancel: CancelFlag::new(),
+                created_at: now,
+                started_at: None,
+                finished_at: None,
+                children,
+                stats: TaskStats {
+                    real_probes: 2,
+                    tested: 2,
+                    admitted: 1,
+                    ..TaskStats::default()
+                },
+                bypass_cache: true,
+                include_not_due: true,
+                measure_only: false,
+            },
+            vec![slot],
+            now,
+        );
+
+        let run = state.quality.run_status().expect("队列运行状态");
+        assert_eq!(run.run_id, "queue-run");
+        assert_eq!(run.trigger, "manual");
+        assert_eq!(run.phase, "active");
+        assert_eq!(run.tested, 2);
+        assert_eq!(run.admitted, 1);
+        assert!(!run.finished);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

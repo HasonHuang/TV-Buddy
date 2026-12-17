@@ -1353,6 +1353,7 @@ pub async fn run_now(
 
 /// 队列路径单轮检查：启动 worker 池，质量开启时扫描待决行、每日治理并触发周期入队。
 fn queue_loop_tick(state: &Arc<AppState>, config: &Config, now: i64) {
+    state.quality_queue.prune_terminal_runs(now);
     super::worker::spawn_quality_workers(state.clone());
     if config.quality.enabled {
         match scan_due_pending(state, now) {

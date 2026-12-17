@@ -242,7 +242,7 @@ impl AppState {
             metrics: Arc::new(crate::metrics::Metrics::new()),
             watchdog: Watchdog::new(),
             health: crate::health::Health::new(),
-            quality: crate::quality::state::QualityState::new(),
+            quality: crate::quality::state::QualityState::with_queue(quality_queue.clone()),
             quality_queue,
             probe_runtime,
             prober: ArcSwap::from_pointee(prober),

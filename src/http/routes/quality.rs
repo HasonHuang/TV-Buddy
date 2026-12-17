@@ -5,6 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
     Json,
@@ -16,25 +17,65 @@ use crate::{
     http::{error::ApiError, ext::PanelAuth},
     quality::{
         admission::source_layer,
+        queue::{ChildSnapshot, ParentSnapshot, SlotKey},
         rules::effective_rules,
-        schedule::{measure_only_for, run_now, scope_exists},
-        state::{RunError, RunMode, RunScope, RunState},
+        schedule::{
+            enqueue_manual_run, measure_only_for, run_now, scope_exists, scope_has_active,
+            ManualEnqueue, ManualRunError,
+        },
+        state::{
+            current_run, run_state_from_snapshot, CurrentRun, RunError, RunMode, RunScope, RunState,
+        },
         store::{QualityFilter, QualityResult},
     },
     state::AppState,
 };
+
+/// 请求字段长度上限（字符数）。防止超长范围键占用内存。
+const MAX_FIELD_CHARS: usize = 256;
 
 /// 手动校验请求。
 #[derive(Debug, Clone, PartialEq)]
 struct RunRequest {
     scope: RunScope,
     mode: RunMode,
+    bypass_cache: bool,
+}
+
+fn clean_field(value: &str, name: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(format!("字段 {name} 不能为空")));
+    }
+    if trimmed.contains('\0') {
+        return Err(ApiError::bad_request(format!("字段 {name} 不能包含 NUL")));
+    }
+    if trimmed.chars().count() > MAX_FIELD_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "字段 {name} 超过 {MAX_FIELD_CHARS} 字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn optional_string(body: &Value, name: &str) -> Result<Option<String>, ApiError> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => clean_field(raw, name).map(Some),
+        Some(_) => Err(ApiError::bad_request(format!("字段 {name} 需为字符串"))),
+    }
 }
 
 impl RunRequest {
-    /// 从 JSON 请求体解析。`scope` 缺省为 `all`，`run_mode` 缺省为 `quick`。
+    /// 从 JSON 请求体解析。`scope` 缺省为 `all`，`run_mode` 缺省为 `quick`，
+    /// `bypass_cache` 缺省为 `true`。所有字段先 trim，空值、NUL 与超长返回 400。
     fn from_json(body: &Value) -> Result<Self, ApiError> {
-        let scope = match body.get("scope").and_then(Value::as_str).unwrap_or("all") {
+        let scope_name = optional_string(body, "scope")?.unwrap_or_else(|| "all".to_string());
+        // Plan B 将使用 source/group/key 的新范围字段；这里先做统一字段校验。
+        let _ = optional_string(body, "source")?;
+        let _ = optional_string(body, "group")?;
+        let _ = optional_string(body, "key")?;
+        let scope = match scope_name.as_str() {
             "all" => RunScope::All,
             "source" => RunScope::Source(required_id(body, "source")?),
             "group" => RunScope::Group(required_id(body, "group")?),
@@ -43,33 +84,69 @@ impl RunRequest {
                 let Some((gid, cid)) = id.split_once('/') else {
                     return Err(ApiError::bad_request("scope=channel 的 id 需为 gid/cid"));
                 };
-                if gid.is_empty() || cid.is_empty() {
-                    return Err(ApiError::bad_request("scope=channel 的 id 需为 gid/cid"));
-                }
-                RunScope::Channel(gid.to_string(), cid.to_string())
+                let gid = clean_field(gid, "id")?;
+                let cid = clean_field(cid, "id")?;
+                RunScope::Channel(gid, cid)
             }
             other => return Err(ApiError::bad_request(format!("未知 scope: {other}"))),
         };
-        let mode = match body
-            .get("run_mode")
-            .and_then(Value::as_str)
+        let mode = match optional_string(body, "run_mode")?
+            .as_deref()
             .unwrap_or("quick")
         {
             "quick" => RunMode::Quick,
             "full" => RunMode::Full,
             other => return Err(ApiError::bad_request(format!("未知 run_mode: {other}"))),
         };
-        Ok(Self { scope, mode })
+        let bypass_cache = match body.get("bypass_cache") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(ApiError::bad_request("bypass_cache 需为布尔值")),
+        };
+        Ok(Self {
+            scope,
+            mode,
+            bypass_cache,
+        })
     }
 }
 
 fn required_id(body: &Value, scope: &str) -> Result<String, ApiError> {
-    body.get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    optional_string(body, "id")?
         .ok_or_else(|| ApiError::bad_request(format!("scope={scope} 需要 id")))
+}
+
+/// 取消校验请求。`run_id` 可选；缺省取消当前活动或暂停的手动父运行。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CancelRequest {
+    run_id: Option<String>,
+}
+
+impl CancelRequest {
+    fn from_json(body: &Value) -> Result<Self, ApiError> {
+        if body.is_null() {
+            return Ok(Self::default());
+        }
+        let Some(object) = body.as_object() else {
+            return Err(ApiError::bad_request("请求体需为 JSON 对象"));
+        };
+        if let Some(value) = object.get("run_id") {
+            if !value.is_string() && !value.is_null() {
+                return Err(ApiError::bad_request("字段 run_id 需为字符串"));
+            }
+        }
+        let run_id = optional_string(body, "run_id")?;
+        Ok(Self { run_id })
+    }
+
+    fn from_body(body: &[u8]) -> Result<Self, ApiError> {
+        if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+            return Ok(Self::default());
+        }
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|_| ApiError::bad_request("请求体不是有效的 JSON"))?;
+        Self::from_json(&value)
+    }
 }
 
 fn run_state_label(run: &RunState) -> &str {
@@ -84,6 +161,24 @@ fn run_state_label(run: &RunState) -> &str {
         "queued"
     } else {
         "probing"
+    }
+}
+
+fn legacy_run_state(run: &RunState) -> &'static str {
+    if run.cancelled || run.phase == "cancelled" {
+        "cancelled"
+    } else if run.phase == "failed" || run.error.is_some() {
+        "failed"
+    } else if !run.finished {
+        if run.phase == "queued" || (run.phase.is_empty() && run.tested == 0) {
+            "queued"
+        } else {
+            "active"
+        }
+    } else if run.paused_by_guard || run.phase == "paused_by_guard" {
+        "paused"
+    } else {
+        "done"
     }
 }
 
@@ -111,6 +206,70 @@ fn run_json(run: &RunState) -> Value {
         "truncate_reason": run.truncate_reason,
         "status": run_state_label(run),
         "error": run.error,
+        "state": legacy_run_state(run),
+        "children": [],
+        "queue_position": 0,
+        "queued_secs": 0,
+        "real_probes": 0,
+        "cache_reused": 0,
+        "host_reused": 0,
+    })
+}
+
+fn slot_label(slot: &SlotKey) -> String {
+    match slot {
+        SlotKey::Source(source_id) => format!("source:{source_id}"),
+        SlotKey::ManualChannel { gid, cid } => format!("manual:{gid}/{cid}"),
+    }
+}
+
+fn children_json(children: &[ChildSnapshot]) -> Vec<Value> {
+    children
+        .iter()
+        .map(|child| {
+            json!({
+                "slot": slot_label(&child.slot),
+                "state": child.state.as_str(),
+                "task_id": child.task_id,
+            })
+        })
+        .collect()
+}
+
+fn snapshot_json(snapshot: &ParentSnapshot) -> Value {
+    let run = run_state_from_snapshot(snapshot);
+    let mut body = run_json(&run);
+    if let Some(object) = body.as_object_mut() {
+        object.insert("state".into(), json!(snapshot.state.as_str()));
+        object.insert("children".into(), json!(children_json(&snapshot.children)));
+        object.insert("queue_position".into(), json!(snapshot.queue_position));
+        object.insert("queued_secs".into(), json!(snapshot.queued_secs));
+        object.insert("real_probes".into(), json!(snapshot.stats.real_probes));
+        object.insert("cache_reused".into(), json!(snapshot.stats.cache_reused));
+        object.insert("host_reused".into(), json!(snapshot.stats.host_reused));
+    }
+    body
+}
+
+/// 手动检测入队响应。
+///
+/// 接口 `queued` 为前方等待数，0 表示立即作为活动运行。
+/// `ManualEnqueue.queued` 只统计排队中的手动运行，不含活动父运行；
+/// 因此非活动时把活动父运行计入（`queued + 1`，等同于 `position`）。
+fn manual_run_response(enqueued: &ManualEnqueue) -> Value {
+    let queued = if enqueued.position == 0 {
+        0
+    } else {
+        enqueued.queued + 1
+    };
+    json!({
+        "ok": true,
+        "run_id": enqueued.run_id,
+        "queued": queued,
+        "position": enqueued.position,
+        "parent_run_id": enqueued.parent_run_id,
+        "measure_only": enqueued.measure_only,
+        "bypass_cache": enqueued.bypass_cache,
     })
 }
 
@@ -129,8 +288,23 @@ fn quality_guard_tripped(state: &AppState) -> bool {
 /// `GET /api/panel/quality/status`。
 pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
     let config = state.snapshot();
-    let run = state.quality.run_status();
     let now = crate::schedule::now_epoch();
+    state.quality_queue.prune_terminal_runs(now);
+    let current = current_run(
+        Some(state.quality_queue.as_ref()),
+        state.quality.legacy_run_status(),
+        now,
+    );
+    let running = match &current {
+        Some(CurrentRun::Queue(snapshot)) => !snapshot.state.is_terminal(),
+        Some(CurrentRun::Legacy(run)) => !run.finished,
+        None => false,
+    };
+    let run_value = match &current {
+        Some(CurrentRun::Queue(snapshot)) => snapshot_json(snapshot),
+        Some(CurrentRun::Legacy(run)) => run_json(run),
+        None => Value::Null,
+    };
     let counts = state
         .quality_store
         .counts(now.saturating_sub(7 * 86_400))
@@ -174,8 +348,8 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
     Json(json!({
         "enabled": config.quality.enabled,
         "quality_enabled": config.quality.enabled,
-        "running": run.as_ref().is_some_and(|run| !run.finished),
-        "run": run.as_ref().map(run_json),
+        "running": running,
+        "run": run_value,
         "schedule": {
             "mode": config.quality.schedule,
             "interval_hours": config.quality.interval_hours,
@@ -268,6 +442,11 @@ fn result_json(item: &QualityResult) -> Value {
         "resolution": resolution,
         "http_status": item.http_status,
         "checked_at": item.checked_at,
+        "measured_at": item.measured_at,
+        "cached": item.cached,
+        "attempts": item.attempts,
+        "source_generation": item.source_generation,
+        "guard_scope": item.guard_scope,
         "next_check_at": item.next_check_at,
         "first_fail_at": item.first_fail_at,
         "rule_hash": item.rule_hash,
@@ -471,28 +650,62 @@ pub async fn run(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let request = RunRequest::from_json(&body)?;
+    match enqueue_manual_run(&state, request.scope.clone(), request.bypass_cache) {
+        Ok(enqueued) => Ok((StatusCode::ACCEPTED, Json(manual_run_response(&enqueued)))),
+        Err(ManualRunError::QueueDisabled) => legacy_run(&state, request).await,
+        Err(ManualRunError::InvalidScope) => Err(ApiError::bad_request("范围内没有可校验的频道")),
+        Err(ManualRunError::ScopeMissing) => Err(ApiError::not_found("范围内没有可校验的频道")),
+        Err(ManualRunError::Disabled) => Err(ApiError::bad_request("质量校验未启用")),
+        Err(ManualRunError::NoActive) => Err(ApiError::bad_request("范围内频道已全部免检")),
+    }
+}
+
+/// 回滚路径（`queue_enabled=false`）沿用旧同步运行入口。
+async fn legacy_run(
+    state: &Arc<AppState>,
+    request: RunRequest,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let config = state.snapshot();
     if !scope_exists(&config, &state.task_store, &request.scope) {
         return Err(ApiError::bad_request("范围内没有可校验的频道"));
     }
-    if !crate::quality::schedule::scope_has_active(&config, &state.task_store, &request.scope) {
+    if !scope_has_active(&config, &state.task_store, &request.scope) {
         return Err(ApiError::bad_request("范围内频道已全部免检"));
     }
     let measure_only = measure_only_for(&config);
     match run_now(state.clone(), request.scope, request.mode).await {
-        Ok((run_id, queued)) => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "ok": true,
-                "run_id": run_id,
-                "queued": queued,
-                "measure_only": measure_only,
-            })),
-        )),
+        Ok((run_id, queued)) => {
+            let parent_run_id = run_id.clone();
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "run_id": run_id,
+                    "queued": queued,
+                    "position": 0,
+                    "parent_run_id": parent_run_id,
+                    "measure_only": measure_only,
+                    "bypass_cache": request.bypass_cache,
+                })),
+            ))
+        }
         Err(RunError::Busy) => Err(ApiError::conflict_code("run_active", "已有质量校验在运行")),
         Err(RunError::Disabled) => Err(ApiError::bad_request("质量校验未启用")),
         Err(RunError::InvalidScope) => Err(ApiError::bad_request("范围内没有可校验的频道")),
     }
+}
+
+fn run_status_json(state: &AppState, run_id: &str, now: i64) -> Result<Value, ApiError> {
+    state.quality_queue.prune_terminal_runs(now);
+    if let Some(snapshot) = state.quality_queue.parent_snapshot(run_id, now) {
+        return Ok(snapshot_json(&snapshot));
+    }
+    state
+        .quality
+        .legacy_run_status()
+        .filter(|run| run.run_id == run_id)
+        .map(|run| run_json(&run))
+        .ok_or_else(|| ApiError::not_found("未找到该次校验"))
 }
 
 /// `GET /api/panel/quality/runs/:run_id`。
@@ -501,21 +714,51 @@ pub async fn run_status(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let run = state
-        .quality
-        .run_status()
-        .filter(|run| run.run_id == run_id)
-        .ok_or_else(|| ApiError::not_found("未找到该次校验"))?;
-    Ok(Json(run_json(&run)))
+    let now = crate::schedule::now_epoch();
+    run_status_json(&state, &run_id, now).map(Json)
 }
 
-/// `POST /api/panel/quality/cancel`。
-pub async fn cancel(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
-    let running = state.quality.run_status().is_some_and(|run| !run.finished);
-    if running {
-        state.quality.cancel_run();
+/// 取消父运行。调用方不得先持有 `admission_lock`。
+async fn cancel_runs(
+    state: &Arc<AppState>,
+    request: &CancelRequest,
+    now: i64,
+) -> (Vec<String>, bool) {
+    let cancelled = {
+        let _guard = state.admission_lock.lock().await;
+        state
+            .quality_queue
+            .cancel_parent(request.run_id.as_deref(), now)
+    };
+    let cancelled_ids = cancelled.unwrap_or_default();
+    let mut running = !cancelled_ids.is_empty();
+    if cancelled_ids.is_empty() && request.run_id.is_none() {
+        let legacy_active = state
+            .quality
+            .legacy_run_status()
+            .is_some_and(|run| !run.finished);
+        if legacy_active {
+            state.quality.cancel_run();
+            running = true;
+        }
     }
-    Json(json!({ "ok": true, "running": running }))
+    (cancelled_ids, running)
+}
+
+/// `POST /api/panel/quality/cancel`。请求体可选 `{ "run_id": "..." }`。
+pub async fn cancel(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request = CancelRequest::from_body(&body)?;
+    let now = crate::schedule::now_epoch();
+    let (cancelled, running) = cancel_runs(&state, &request, now).await;
+    Ok(Json(json!({
+        "ok": true,
+        "running": running,
+        "cancelled": cancelled,
+    })))
 }
 
 /// `POST /api/panel/quality/preview`。按最近结果预览将移出的频道。不写状态。
@@ -619,9 +862,139 @@ pub async fn schedule_preview(
 
 #[cfg(test)]
 mod tests {
-    use crate::quality::state::{RunMode, RunScope};
+    use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+    use crate::{
+        config::model::{Channel, Config, Group, PlaylistSource},
+        quality::{
+            engine::RunTrigger,
+            queue::{
+                CancelFlag, ChildSnapshot, ChildState, ChildTaskState, ParentKind, ParentRun,
+                ParentSnapshot, ParentState, QualityQueue, SlotKey, Task, TaskKind, TaskStats,
+            },
+        },
+        state::AppState,
+    };
 
     use super::*;
+
+    struct RouteFixture {
+        state: Arc<AppState>,
+        dir: PathBuf,
+    }
+
+    impl RouteFixture {
+        fn new(config: Config) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("tvb-quality-routes-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("建临时目录");
+            let mut config = config;
+            config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+            let state = Arc::new(
+                AppState::new(
+                    dir.join("tvb.db"),
+                    config,
+                    Arc::new(crate::logging::RingBuffer::default()),
+                )
+                .expect("创建测试状态"),
+            );
+            Self { state, dir }
+        }
+    }
+
+    impl Drop for RouteFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn quality_config() -> Config {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = true;
+        config
+    }
+
+    fn sync_source(id: &str) -> PlaylistSource {
+        PlaylistSource {
+            id: id.into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        }
+    }
+
+    fn sync_channel(id: &str, source_id: &str, source_key: &str, url: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            name: id.into(),
+            url: url.into(),
+            source_id: source_id.into(),
+            source_key: source_key.into(),
+            sync_follow: true,
+            ..Channel::default()
+        }
+    }
+
+    fn group(id: &str, channels: Vec<Channel>) -> Group {
+        Group {
+            id: id.into(),
+            name: id.into(),
+            channels,
+            ..Group::default()
+        }
+    }
+
+    fn parent_run(
+        run_id: &str,
+        kind: ParentKind,
+        trigger: RunTrigger,
+        scope: RunScope,
+        slots: &[SlotKey],
+        now: i64,
+    ) -> ParentRun {
+        let mut children = BTreeMap::new();
+        for slot in slots {
+            children.insert(
+                slot.clone(),
+                ChildState {
+                    task_id: None,
+                    state: ChildTaskState::Pending,
+                    samples: Vec::new(),
+                },
+            );
+        }
+        let manual = kind == ParentKind::Manual;
+        ParentRun {
+            run_id: run_id.into(),
+            trigger,
+            scope,
+            kind,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            children,
+            stats: TaskStats::default(),
+            bypass_cache: manual,
+            include_not_due: manual,
+            measure_only: false,
+        }
+    }
+
+    fn finish_terminal(queue: &QualityQueue, run_id: &str, finished_at: i64) {
+        let parent = parent_run(
+            run_id,
+            ParentKind::Periodic,
+            RunTrigger::Schedule,
+            RunScope::All,
+            &[],
+            finished_at,
+        );
+        queue.register_parent(parent, Vec::new(), finished_at);
+        assert!(queue.finish_parent(run_id, ParentState::Done, TaskStats::default(), finished_at,));
+    }
 
     #[test]
     fn run_request_parses_scope_and_mode() {
@@ -701,5 +1074,460 @@ mod tests {
         assert_eq!(body["truncated"], true);
         assert_eq!(body["remaining"], 5);
         assert_eq!(body["truncate_reason"], "budget");
+    }
+
+    #[test]
+    fn run_request_bypass_cache_defaults_true_and_scope_fields_parse() {
+        let request =
+            RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": " s1 " }))
+                .expect("parse");
+        assert_eq!(request.scope, RunScope::Source("s1".into()));
+        assert_eq!(request.mode, RunMode::Quick);
+        assert!(request.bypass_cache, "缺省绕过缓存");
+
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "channel",
+            "id": " g1/c1 ",
+            "run_mode": "full",
+            "bypass_cache": false,
+        }))
+        .expect("parse");
+        assert_eq!(request.scope, RunScope::Channel("g1".into(), "c1".into()));
+        assert_eq!(request.mode, RunMode::Full);
+        assert!(!request.bypass_cache);
+
+        let request = RunRequest::from_json(&serde_json::json!({ "scope": "group", "id": "g1" }))
+            .expect("parse");
+        assert_eq!(request.scope, RunScope::Group("g1".into()));
+        assert!(request.bypass_cache);
+
+        let request = RunRequest::from_json(&serde_json::json!({ "scope": "all" })).expect("parse");
+        assert_eq!(request.scope, RunScope::All);
+        assert!(request.bypass_cache);
+    }
+
+    #[test]
+    fn run_request_rejects_empty_nul_and_overlong_fields() {
+        assert!(
+            RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": "   " })).is_err(),
+            "空字段"
+        );
+        assert!(
+            RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": "s\u{0}1" }))
+                .is_err(),
+            "NUL 字段"
+        );
+        let overlong = "a".repeat(257);
+        assert!(
+            RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": overlong }))
+                .is_err(),
+            "超长字段"
+        );
+        let limit = "a".repeat(256);
+        assert!(
+            RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": limit })).is_ok(),
+            "上限内字段合法"
+        );
+        assert!(
+            RunRequest::from_json(&serde_json::json!({
+                "scope": "all",
+                "bypass_cache": "no",
+            }))
+            .is_err(),
+            "bypass_cache 需为布尔值"
+        );
+    }
+
+    #[test]
+    fn run_response_includes_position_parent_and_queued() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1"));
+        config.playlist.sources.push(sync_source("s2"));
+        config.groups.push(group(
+            "g1",
+            vec![sync_channel("c1", "s1", "k1", "http://up/c1.m3u8")],
+        ));
+        config.groups.push(group(
+            "g2",
+            vec![sync_channel("c2", "s2", "k2", "http://up/c2.m3u8")],
+        ));
+        let fixture = RouteFixture::new(config);
+        let state = &fixture.state;
+
+        let request = RunRequest::from_json(&serde_json::json!({ "scope": "source", "id": "s1" }))
+            .expect("解析请求");
+        let first = enqueue_manual_run(state, request.scope.clone(), request.bypass_cache)
+            .expect("首次手动入队");
+        let first_body = manual_run_response(&first);
+        assert_eq!(first_body["ok"], true);
+        assert_eq!(first_body["run_id"], first.run_id);
+        assert_eq!(first_body["parent_run_id"], first.run_id);
+        assert_eq!(first_body["queued"], 0);
+        assert_eq!(first_body["position"], 0);
+        assert_eq!(first_body["measure_only"], false);
+        assert_eq!(first_body["bypass_cache"], true);
+
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "source",
+            "id": "s2",
+            "bypass_cache": false,
+        }))
+        .expect("解析请求");
+        let second = enqueue_manual_run(state, request.scope.clone(), request.bypass_cache)
+            .expect("排队手动入队");
+        let second_body = manual_run_response(&second);
+        assert_eq!(second_body["run_id"], second.run_id);
+        assert_eq!(second_body["parent_run_id"], second.run_id);
+        assert_eq!(second_body["position"], 1);
+        assert_eq!(second_body["queued"], 1);
+        assert_eq!(second_body["measure_only"], false);
+        assert_eq!(second_body["bypass_cache"], false);
+    }
+
+    #[tokio::test]
+    async fn cancel_without_run_id_targets_active_manual_parent_only() {
+        let fixture = RouteFixture::new(Config::default());
+        let state = &fixture.state;
+        let queue = &state.quality_queue;
+        let s0 = SlotKey::Source("s0".into());
+        let s1 = SlotKey::Source("s1".into());
+        let s2 = SlotKey::Source("s2".into());
+        queue.register_parent(
+            parent_run(
+                "periodic",
+                ParentKind::Periodic,
+                RunTrigger::Schedule,
+                RunScope::All,
+                std::slice::from_ref(&s0),
+                1000,
+            ),
+            vec![s0.clone()],
+            1000,
+        );
+        queue.register_parent(
+            parent_run(
+                "manual-active",
+                ParentKind::Manual,
+                RunTrigger::Manual,
+                RunScope::Source("s1".into()),
+                std::slice::from_ref(&s1),
+                1001,
+            ),
+            vec![s1.clone()],
+            1001,
+        );
+        queue.register_parent(
+            parent_run(
+                "manual-queued",
+                ParentKind::Manual,
+                RunTrigger::Manual,
+                RunScope::Source("s2".into()),
+                std::slice::from_ref(&s2),
+                1002,
+            ),
+            vec![s2.clone()],
+            1002,
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1002)
+                .expect("周期父运行")
+                .state,
+            ParentState::Paused
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-active", 1002)
+                .expect("活动手动")
+                .state,
+            ParentState::Active
+        );
+        let queued = queue
+            .parent_snapshot("manual-queued", 1002)
+            .expect("排队手动");
+        assert_eq!(queued.state, ParentState::Queued);
+        assert_eq!(queued.queue_position, 1);
+
+        let (cancelled, running) = cancel_runs(state, &CancelRequest::default(), 1003).await;
+        assert_eq!(cancelled, vec!["manual-active".to_string()]);
+        assert!(running);
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-active", 1003)
+                .expect("活动手动")
+                .state,
+            ParentState::Cancelled
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1003)
+                .expect("周期父运行")
+                .state,
+            ParentState::Active,
+            "周期父运行保留并恢复"
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-queued", 1003)
+                .expect("排队手动")
+                .state,
+            ParentState::Queued,
+            "排队手动只在显式 run_id 时取消"
+        );
+
+        let (cancelled, running) = cancel_runs(state, &CancelRequest::default(), 1004).await;
+        assert!(
+            cancelled.is_empty(),
+            "无活动或暂停手动父运行时不取消周期运行"
+        );
+        assert!(!running);
+        assert_eq!(
+            queue
+                .parent_snapshot("periodic", 1004)
+                .expect("周期父运行")
+                .state,
+            ParentState::Active
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-queued", 1004)
+                .expect("排队手动")
+                .state,
+            ParentState::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_with_run_id_cancels_queued_manual_and_keeps_admission_tasks() {
+        let fixture = RouteFixture::new(Config::default());
+        let state = &fixture.state;
+        let queue = &state.quality_queue;
+        let s0 = SlotKey::Source("s0".into());
+        let s1 = SlotKey::Source("s1".into());
+        let sync_task = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1000);
+        queue.enqueue(sync_task.clone(), 1000);
+        let running_sync = queue.try_dispatch(1000).expect("派发同步任务");
+        assert_eq!(running_sync.task.task_id, sync_task.task_id);
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1000);
+        queue.enqueue(retry.clone(), 1000);
+
+        queue.register_parent(
+            parent_run(
+                "manual-active",
+                ParentKind::Manual,
+                RunTrigger::Manual,
+                RunScope::Source("s0".into()),
+                std::slice::from_ref(&s0),
+                1010,
+            ),
+            vec![s0.clone()],
+            1010,
+        );
+        queue.register_parent(
+            parent_run(
+                "manual-queued",
+                ParentKind::Manual,
+                RunTrigger::Manual,
+                RunScope::Source("s1".into()),
+                std::slice::from_ref(&s1),
+                1011,
+            ),
+            vec![s1.clone()],
+            1011,
+        );
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-queued", 1011)
+                .expect("排队手动")
+                .state,
+            ParentState::Queued
+        );
+
+        let request = CancelRequest::from_json(&serde_json::json!({ "run_id": " manual-queued " }))
+            .expect("解析取消请求");
+        let (cancelled, running) = cancel_runs(state, &request, 1020).await;
+        assert_eq!(cancelled, vec!["manual-queued".to_string()]);
+        assert!(running);
+        assert_eq!(
+            queue
+                .parent_snapshot("manual-queued", 1020)
+                .expect("排队手动")
+                .state,
+            ParentState::Cancelled
+        );
+        assert!(
+            !running_sync.task.cancel.is_cancelled(),
+            "不取消运行中的 admission_sync"
+        );
+        assert!(!retry.cancel.is_cancelled(), "不取消排队的 admission_retry");
+        let snapshot = queue.snapshot(1020);
+        assert_eq!(snapshot.running, 1);
+        assert_eq!(snapshot.queued, 2, "活动手动子任务与同槽重试仍在");
+        let slot = snapshot
+            .slots
+            .iter()
+            .find(|slot| slot.slot == s1)
+            .expect("s1 槽仍在");
+        assert_eq!(slot.queued_kinds, vec![TaskKind::AdmissionRetry]);
+        assert!(queue.slot_busy(&s1));
+    }
+
+    #[test]
+    fn run_status_keeps_legacy_fields_and_adds_queue_fields() {
+        let snapshot = ParentSnapshot {
+            run_id: "run-1".into(),
+            trigger: RunTrigger::Manual,
+            scope: RunScope::All,
+            kind: ParentKind::Manual,
+            state: ParentState::Active,
+            children: vec![
+                ChildSnapshot {
+                    slot: SlotKey::Source("s1".into()),
+                    state: ChildTaskState::Running,
+                    task_id: Some("task-1".into()),
+                },
+                ChildSnapshot {
+                    slot: SlotKey::ManualChannel {
+                        gid: "g".into(),
+                        cid: "c".into(),
+                    },
+                    state: ChildTaskState::Done,
+                    task_id: Some("task-2".into()),
+                },
+            ],
+            stats: TaskStats {
+                real_probes: 3,
+                cache_reused: 2,
+                host_reused: 1,
+                tested: 5,
+                admitted: 4,
+                removed: 1,
+                rejected: 2,
+                skipped: 3,
+                hidden: 1,
+                bytes: 2048,
+                duration_ms: 90,
+            },
+            queued_secs: 12,
+            queue_position: 2,
+            bypass_cache: true,
+            include_not_due: true,
+            measure_only: false,
+            created_at: 100,
+            started_at: Some(112),
+            finished_at: None,
+        };
+        let body = snapshot_json(&snapshot);
+        assert_eq!(body["run_id"], "run-1");
+        assert_eq!(body["trigger"], "manual");
+        assert_eq!(body["phase"], "active");
+        assert_eq!(body["state"], "active");
+        assert_eq!(body["started_at"], 112);
+        assert_eq!(body["tested"], 5);
+        assert_eq!(body["admitted"], 4);
+        assert_eq!(body["removed"], 1);
+        assert_eq!(body["rejected"], 2);
+        assert_eq!(body["skipped"], 3);
+        assert_eq!(body["hidden"], 1);
+        assert_eq!(body["bytes"], 2048);
+        assert_eq!(body["measure_only"], false);
+        assert_eq!(body["cancelled"], false);
+        assert_eq!(body["finished"], false);
+        assert_eq!(body["children"].as_array().expect("children").len(), 2);
+        assert_eq!(body["children"][0]["slot"], "source:s1");
+        assert_eq!(body["children"][0]["state"], "running");
+        assert_eq!(body["children"][0]["task_id"], "task-1");
+        assert_eq!(body["children"][1]["slot"], "manual:g/c");
+        assert_eq!(body["children"][1]["state"], "done");
+        assert_eq!(body["children"][1]["task_id"], "task-2");
+        assert_eq!(body["queue_position"], 2);
+        assert_eq!(body["queued_secs"], 12);
+        assert_eq!(body["real_probes"], 3);
+        assert_eq!(body["cache_reused"], 2);
+        assert_eq!(body["host_reused"], 1);
+    }
+
+    #[test]
+    fn terminal_run_status_retained_for_one_hour_or_last_64() {
+        let fixture = RouteFixture::new(Config::default());
+        let queue = &fixture.state.quality_queue;
+        let now = 1_000_000;
+        for index in 0..65 {
+            finish_terminal(queue, &format!("old-{index}"), now - 7_200 + index);
+        }
+        assert!(
+            matches!(
+                run_status_json(&fixture.state, "old-0", now),
+                Err(ApiError::NotFound(_))
+            ),
+            "最旧终态超过保留范围返回 404"
+        );
+        assert!(
+            run_status_json(&fixture.state, "old-1", now).is_ok(),
+            "最近 64 个终态可查"
+        );
+        assert!(run_status_json(&fixture.state, "old-64", now).is_ok());
+
+        for index in 0..64 {
+            finish_terminal(queue, &format!("fresh-{index}"), now - 500 - index);
+        }
+        finish_terminal(queue, "boundary-fresh", now - 3_600);
+        finish_terminal(queue, "boundary-stale", now - 3_601);
+        assert!(
+            run_status_json(&fixture.state, "boundary-fresh", now).is_ok(),
+            "1 小时内即使不在最近 64 个也保留"
+        );
+        assert!(
+            matches!(
+                run_status_json(&fixture.state, "boundary-stale", now),
+                Err(ApiError::NotFound(_))
+            ),
+            "超过 1 小时且不在最近 64 个返回 404"
+        );
+    }
+
+    #[test]
+    fn cancel_request_accepts_empty_and_optional_run_id() {
+        assert_eq!(
+            CancelRequest::from_body(b"").expect("空请求体"),
+            CancelRequest::default()
+        );
+        assert_eq!(
+            CancelRequest::from_body(b"  \n").expect("空白请求体"),
+            CancelRequest::default()
+        );
+        assert_eq!(
+            CancelRequest::from_body(b"{}").expect("空对象"),
+            CancelRequest::default()
+        );
+        assert_eq!(
+            CancelRequest::from_body(br#"{"run_id":" r1 "}"#)
+                .expect("指定 run_id")
+                .run_id
+                .as_deref(),
+            Some("r1")
+        );
+        assert!(CancelRequest::from_body(b"not json").is_err());
+        assert!(CancelRequest::from_body(br#"{"run_id":"   "}"#).is_err());
+        assert!(CancelRequest::from_body(br#"{"run_id":1}"#).is_err());
+    }
+
+    #[test]
+    fn results_json_expose_measured_at_cached_attempts_source_generation() {
+        let item = QualityResult {
+            key: "sync:s1:k1".into(),
+            measured_at: 1234,
+            cached: true,
+            attempts: 3,
+            source_generation: 7,
+            guard_scope: "all".into(),
+            ..QualityResult::default()
+        };
+        let body = result_json(&item);
+        assert_eq!(body["measured_at"], 1234);
+        assert_eq!(body["cached"], true);
+        assert_eq!(body["attempts"], 3);
+        assert_eq!(body["source_generation"], 7);
+        assert_eq!(body["guard_scope"], "all");
     }
 }
