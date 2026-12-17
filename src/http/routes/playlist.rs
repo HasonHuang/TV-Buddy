@@ -331,6 +331,13 @@ pub async fn disable_source(
         .get("keep_channels")
         .and_then(Value::as_bool)
         .ok_or_else(|| ApiError::bad_request("keep_channels 必须是布尔值"))?;
+    // 钩子读取缓存的 ffprobe 可用性。启用 ffprobe 时必须在取锁前预热，
+    // 否则冷缓存会让缓存键清理走错分支；未启用时不做任何探测。
+    let initial = state.snapshot();
+    if initial.quality.ffprobe {
+        state.ffprobe_ready().await;
+    }
+    drop(initial);
     let _admission = state.admission_lock.lock().await;
     let snapshot = state.snapshot();
     if !snapshot
@@ -506,6 +513,12 @@ pub async fn delete_source(
     let keep = params
         .get("keep_content")
         .map(|value| !(value == "0" || value == "false"));
+    // 与停用路径一致：启用 ffprobe 时在取锁前预热可用性缓存。
+    let initial = state.snapshot();
+    if initial.quality.ffprobe {
+        state.ffprobe_ready().await;
+    }
+    drop(initial);
     let _admission = state.admission_lock.lock().await;
     let snapshot = state.snapshot();
     if !snapshot.playlist.sources.iter().any(|item| item.id == id) {
@@ -685,9 +698,14 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_ffprobe(false)
+    }
+
+    fn fixture_with_ffprobe(ffprobe: bool) -> Fixture {
         let dir = std::env::temp_dir().join(format!("tvb-playlist-{}", uuid::Uuid::new_v4()));
         let mut config = Config::default();
         config.quality.enabled = true;
+        config.quality.ffprobe = ffprobe;
         config.playlist.sources.push(PlaylistSource {
             id: "s1".into(),
             name: "上游".into(),
@@ -896,5 +914,83 @@ mod tests {
         assert_eq!(manual.reason, "source_removed");
         assert_eq!(manual.scope, "manual");
         assert_eq!(manual.source_generation, 0);
+    }
+
+    #[tokio::test]
+    async fn playlist_routes_warm_ffprobe_before_lock() {
+        let disable_fixture = fixture_with_ffprobe(true);
+        let disable_state = disable_fixture.state.clone();
+        *disable_state.ffprobe_ready.write().await = None;
+        let _ = disable_source(
+            PanelAuth("token".into()),
+            State(disable_state.clone()),
+            Path("s1".into()),
+            Json(json!({ "keep_channels": false })),
+        )
+        .await
+        .expect("停用源");
+        let warmed = *disable_state.ffprobe_ready.read().await;
+        assert!(
+            warmed.is_some(),
+            "启用 ffprobe 时停用路由必须在取锁前预热可用性缓存"
+        );
+
+        let delete_fixture = fixture_with_ffprobe(true);
+        let delete_state = delete_fixture.state.clone();
+        *delete_state.ffprobe_ready.write().await = None;
+        let mut params = HashMap::new();
+        params.insert("keep_content".to_string(), "0".to_string());
+        let _ = delete_source(
+            PanelAuth("token".into()),
+            State(delete_state.clone()),
+            Path("s1".into()),
+            Query(params),
+        )
+        .await
+        .expect("删除源");
+        let warmed = *delete_state.ffprobe_ready.read().await;
+        assert!(
+            warmed.is_some(),
+            "启用 ffprobe 时删除路由必须在取锁前预热可用性缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_routes_skip_ffprobe_when_disabled() {
+        let disable_fixture = fixture_with_ffprobe(false);
+        let disable_state = disable_fixture.state.clone();
+        *disable_state.ffprobe_ready.write().await = None;
+        let _ = disable_source(
+            PanelAuth("token".into()),
+            State(disable_state.clone()),
+            Path("s1".into()),
+            Json(json!({ "keep_channels": false })),
+        )
+        .await
+        .expect("停用源");
+        assert_eq!(
+            *disable_state.ffprobe_ready.read().await,
+            None,
+            "关闭 ffprobe 时停用路由不得触发可用性检测"
+        );
+
+        let delete_fixture = fixture_with_ffprobe(false);
+        let delete_state = delete_fixture.state.clone();
+        *delete_state.ffprobe_ready.write().await = None;
+        let mut params = HashMap::new();
+        params.insert("keep_content".to_string(), "0".to_string());
+        let _ = delete_source(
+            PanelAuth("token".into()),
+            State(delete_state.clone()),
+            Path("s1".into()),
+            Query(params),
+        )
+        .await
+        .expect("删除源");
+        assert_eq!(
+            *delete_state.ffprobe_ready.read().await,
+            None,
+            "关闭 ffprobe 时删除路由不得触发可用性检测"
+        );
     }
 }

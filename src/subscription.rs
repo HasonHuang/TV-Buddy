@@ -2082,8 +2082,8 @@ fn sync_commit(
             let paired = pair_source_channels(config, id, &plan);
             let (state_row, is_new_state) = match TaskStore::source_state_tx(tx, id)? {
                 Some(existing) => (existing, false),
-                None => (
-                    SourceState {
+                None => {
+                    let fresh = SourceState {
                         source_id: id.to_string(),
                         incarnation: uuid::Uuid::new_v4().to_string(),
                         generation: 1,
@@ -2092,9 +2092,12 @@ fn sync_commit(
                         recovery_attempts: 0,
                         recovery_next_due: 0,
                         updated_at: now,
-                    },
-                    true,
-                ),
+                    };
+                    // 新 incarnation 从 generation=1 开始。先清除该源旧代次结果，
+                    // 否则旧行会在 upsert 比较中拒绝本次新结果。
+                    crate::quality::hooks::put_fresh_state_tx(tx, &fresh)?;
+                    (fresh, true)
+                }
             };
             let ctx = SplitContext {
                 config,
@@ -2649,7 +2652,7 @@ pub async fn sync_locked(
 
     let expected = source.clone();
     let mut applied: Option<ApplyStats> = None;
-    let result = state.mutate_admission_locked(&[], |config| {
+    let written = match state.mutate_admission_locked(&[], |config| {
         if config.revision != revision {
             bail!("配置已变更，下一轮重试");
         }
@@ -2732,18 +2735,25 @@ pub async fn sync_locked(
             }
         }
         Ok(results)
-    });
-    if let Err(error) = result {
-        let message = format!("{error:#}");
-        finish_error(state, id, message.clone());
-        return Err(error);
-    }
-    if let Err(error) =
-        state
-            .task_store
-            .raise_source_generation(id, removal_generation, now_secs() as i64)
+    }) {
+        Ok(written) => written,
+        Err(error) => {
+            let message = format!("{error:#}");
+            finish_error(state, id, message.clone());
+            return Err(error);
+        }
+    };
+    if written
+        .iter()
+        .any(|result| result.action == "source_removed")
     {
-        tracing::warn!(source = id, %error, "对齐源代次失败");
+        if let Err(error) =
+            state
+                .task_store
+                .raise_source_generation(id, removal_generation, now_secs() as i64)
+        {
+            tracing::warn!(source = id, %error, "对齐源代次失败");
+        }
     }
     let stats = applied.unwrap_or_default();
     // 键迁移后把旧结果行搬到新键，避免结果页出现重复或过期准入。
@@ -7018,6 +7028,129 @@ mod tests {
             state.task_store.source_generation_for("s1"),
             "结果代次与源状态代次一致"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_sync_without_removals_does_not_bump_generation() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = serve_text_playlist("#EXTM3U\n", 0, hits).await;
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = false;
+        config.quality.probe_mode = "reachability".into();
+        let mut source = source();
+        source.url = format!("{base}/list.m3u8");
+        config.playlist.sources = vec![source];
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let snapshot = state.snapshot();
+        let mut row = source_state_for(&snapshot, &snapshot.playlist.sources[0], 2, now);
+        row.incarnation = "inc".into();
+        put_source_state(&state, &row);
+
+        let report = sync_source(&state, "s1", false)
+            .await
+            .expect("旧路径空同步");
+        assert!(!report.blocked);
+        assert_eq!(
+            state.task_store.source_generation_for("s1"),
+            2,
+            "没有移除结果的旧路径同步不得提升源代次"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_fresh_state_clears_stale_results() {
+        let mut config = queue_config();
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "组".into(),
+            channels: vec![Channel {
+                id: "old".into(),
+                name: "旧".into(),
+                url: "http://up/old.m3u8".into(),
+                source_id: "s1".into(),
+                source_key: "oldkey".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let (state, dir) = queue_state_with(config).await;
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "sync:s1:oldkey".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "oldkey".into(),
+                gid: "g".into(),
+                cid: "old".into(),
+                name: "旧".into(),
+                target_group: "组".into(),
+                url_hash: url_hash_hex("http://up/old.m3u8"),
+                url: "http://up/old.m3u8".into(),
+                action: "admitted".into(),
+                reason: "pass".into(),
+                ok: true,
+                checked_at: 1,
+                measured_at: 1,
+                source_generation: 2,
+                guard_scope: "source".into(),
+                ..QualityResult::default()
+            })
+            .expect("写入旧代次结果");
+
+        let entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        let outcome = commit_snapshot(&state, "s1", &entries, Some("body".into()))
+            .await
+            .expect("同步");
+        assert_eq!(outcome.generation, 1, "缺失状态应从 generation=1 重建");
+        let state_row = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态应创建");
+        assert_eq!(state_row.generation, 1);
+        assert!(
+            state.quality_store.get("sync:s1:oldkey").unwrap().is_none(),
+            "重建源状态时旧代次结果必须删除"
+        );
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "sync:s1:oldkey".into(),
+                scope: "sync".into(),
+                source_id: "s1".into(),
+                source_key: "oldkey".into(),
+                gid: "g".into(),
+                cid: "old".into(),
+                name: "旧".into(),
+                target_group: "组".into(),
+                url_hash: url_hash_hex("http://up/old.m3u8"),
+                url: "http://up/old.m3u8".into(),
+                action: "admitted".into(),
+                reason: "pass".into(),
+                ok: true,
+                checked_at: 2,
+                measured_at: 2,
+                source_generation: 1,
+                guard_scope: "source".into(),
+                ..QualityResult::default()
+            })
+            .expect("写入新代次结果");
+        let fresh = state
+            .quality_store
+            .get("sync:s1:oldkey")
+            .unwrap()
+            .expect("旧行清理后新代次结果应可写入");
+        assert_eq!(fresh.source_generation, 1);
+        assert_eq!(fresh.action, "admitted");
         let _ = std::fs::remove_dir_all(dir);
     }
 
