@@ -770,7 +770,7 @@ fn pending_payload(row: &PendingRow) -> Option<PendingPayload> {
     serde_json::from_str(&row.payload).ok()
 }
 
-fn pending_is_exempt(
+pub(crate) fn pending_is_exempt(
     config: &Config,
     source: &PlaylistSource,
     row: &PendingRow,

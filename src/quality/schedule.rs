@@ -954,15 +954,7 @@ fn pending_row_exempt(config: &Config, source: &PlaylistSource, row: &PendingRow
     let Ok(payload) = serde_json::from_str::<PendingPayload>(&row.payload) else {
         return false;
     };
-    let target = identity::pending_target_group(config, source, &payload.group);
-    crate::quality::exempt::candidate(
-        source,
-        target,
-        &payload.channel.source_group,
-        &payload.channel.rule_key,
-        &payload.channel.url,
-    )
-    .is_some()
+    crate::quality::hooks::pending_is_exempt(config, source, row, &payload)
 }
 
 fn cleanup_recovery_source(state: &AppState, source_id: &str, now: i64) {
@@ -3738,5 +3730,182 @@ mod tests {
             .ledger_get("s2", &s2_after.incarnation, "fp2")
             .expect("查询")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_does_not_flush_url_change_with_channel_participate_override() {
+        let server = mock_server(
+            &[(
+                "list.m3u8",
+                "#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"免检组\",c1\nhttp://up/new.m3u8\n"
+                    .to_string(),
+            )],
+            &[],
+        )
+        .await;
+        let mut config = quality_config();
+        let mut source = sync_source("s1", true);
+        source.url = format!("{}/list.m3u8", server.base);
+        source.quality_groups.insert("免检组".into(), false);
+        config.playlist.sources.push(source);
+        let mut existing = channel("c1", "s1", "k-old", "http://up/old.m3u8");
+        existing.quality = Some(QualityOverride {
+            enabled: Some(true),
+            ..QualityOverride::default()
+        });
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "免检组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "免检组".into(),
+            channels: vec![existing],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        fixture.seed_pending(
+            "s1",
+            &[url_change_pending(
+                &s1_state,
+                "g1",
+                "c1",
+                "k-old",
+                "http://up/old.m3u8",
+                "k-new",
+                "http://up/new.m3u8",
+                "免检组",
+                "g1",
+                now,
+            )],
+        );
+        let config = fixture.state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("s1 配置");
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert!(
+            !pending_row_exempt(&config, source, &pending[0]),
+            "频道级 Participate 覆盖优先于源分组免检"
+        );
+
+        startup_recover(fixture.state.clone()).await;
+        assert_eq!(
+            server.hits("list.m3u8"),
+            1,
+            "非免检 URL 变化必须重新同步而非无探测 flush"
+        );
+        assert!(
+            fixture
+                .state
+                .quality_store
+                .get("sync:s1:k-new")
+                .expect("查询结果")
+                .is_none(),
+            "不得直接 flush 准入"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_flushes_exempt_url_change_without_probe() {
+        let server = mock_server(&[("list.m3u8", mock_playlist("http://up/new.m3u8"))], &[]).await;
+        let mut config = quality_config();
+        let mut source = sync_source("s1", true);
+        source.url = format!("{}/list.m3u8", server.base);
+        config.playlist.sources.push(source);
+        let mut existing = channel("c1", "s1", "k-old", "http://up/old.m3u8");
+        existing.quality = Some(QualityOverride {
+            enabled: Some(false),
+            ..QualityOverride::default()
+        });
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "免检组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "免检组".into(),
+            channels: vec![existing],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let now = fixture.now;
+        let snapshot = fixture.state.snapshot();
+        startup_backfill(&snapshot, &fixture.state.task_store, now, false).expect("回填");
+        let s1_state = fixture
+            .state
+            .task_store
+            .source_state("s1")
+            .expect("查询")
+            .expect("s1 状态");
+        fixture.seed_pending(
+            "s1",
+            &[url_change_pending(
+                &s1_state,
+                "g1",
+                "c1",
+                "k-old",
+                "http://up/old.m3u8",
+                "k-new",
+                "http://up/new.m3u8",
+                "免检组",
+                "g1",
+                now,
+            )],
+        );
+        let config = fixture.state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("s1 配置");
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert!(
+            pending_row_exempt(&config, source, &pending[0]),
+            "频道级免检的 URL 变化 pending 应无探测 flush"
+        );
+
+        startup_recover(fixture.state.clone()).await;
+        assert_eq!(server.hits("list.m3u8"), 0, "免检 URL 变化不应抓取或探测");
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询")
+            .is_empty());
+        let snapshot = fixture.state.snapshot();
+        let channel = snapshot
+            .group("g1")
+            .and_then(|group| group.channels.iter().find(|channel| channel.id == "c1"))
+            .expect("频道保留");
+        assert_eq!(channel.url, "http://up/new.m3u8");
+        assert_eq!(channel.source_key, "k-new");
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k-new")
+            .expect("查询")
+            .expect("flush 结果");
+        assert_eq!(result.action, "admitted");
+        assert!(!result.cached);
     }
 }
