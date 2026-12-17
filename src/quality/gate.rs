@@ -12,7 +12,7 @@ use crate::{
     quality::{
         admission::{candidate_rules, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
         identity::{encode_length_prefixed, sha256_hex},
-        probe::{probe, ProbeGates, ProbeLimits, ProbeMode, ProbeOutput},
+        probe::{probe, ProbeGates, ProbeLimits, ProbeMode},
         rules::{effective_rules, evaluate, EffectiveRules, Measurement, Reason, Verdict},
         schedule::{probe_limits, required_probe_mode, run_limit},
         store::QualityResult,
@@ -96,7 +96,7 @@ pub(crate) struct PreparedProbe {
     pub mode: ProbeMode,
     pub ffprobe_executed: bool,
     pub ffprobe_skipped: bool,
-    pub host_key: Option<u64>,
+    pub host_key: Option<String>,
     pub headers: Vec<(String, String)>,
     pub proxy: Option<ProxyCfg>,
     pub limits: ProbeLimits,
@@ -487,11 +487,12 @@ fn header_pairs(headers: &[serde_json::Value]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 单轮测量缓存。按 URL 哈希去重；可选按 Host 共享。
+/// 单轮测量缓存。按 URL 哈希去重；可选按 Host 共享速率与延迟。
 #[derive(Debug, Default)]
 pub struct RunMemo {
     by_url: HashMap<u64, Measurement>,
-    by_host: HashMap<u64, Measurement>,
+    by_host: HashMap<String, Measurement>,
+    host_measured_at: HashMap<String, i64>,
     ffprobe_skipped: HashMap<u64, bool>,
 }
 
@@ -500,25 +501,53 @@ impl RunMemo {
         self.by_url.get(&url_hash)
     }
 
-    pub fn get_host(&self, host_key: u64) -> Option<&Measurement> {
-        self.by_host.get(&host_key)
+    pub fn get_host(&self, host_key: &str) -> Option<&Measurement> {
+        self.by_host.get(host_key)
+    }
+
+    /// Host 条目及其原始测量时间。只有可复用的成功测速条目才返回。
+    pub(crate) fn host_entry(&self, host_key: &str) -> Option<(&Measurement, i64)> {
+        let measurement = self.by_host.get(host_key)?;
+        if !measurement.reachable || measurement.probe_error || measurement.speed_mib.is_none() {
+            return None;
+        }
+        Some((
+            measurement,
+            self.host_measured_at.get(host_key).copied().unwrap_or(0),
+        ))
+    }
+
+    pub(crate) fn insert_host(
+        &mut self,
+        host_key: String,
+        measurement: Measurement,
+        measured_at: i64,
+    ) {
+        if !measurement.reachable || measurement.probe_error || measurement.speed_mib.is_none() {
+            return;
+        }
+        self.host_measured_at
+            .entry(host_key.clone())
+            .or_insert(measured_at);
+        self.by_host.entry(host_key).or_insert(measurement);
     }
 
     pub fn insert(
         &mut self,
         url_hash: u64,
-        host_key: Option<u64>,
+        host_key: Option<&str>,
         measurement: Measurement,
         host_cache: bool,
     ) {
-        self.insert_with_skip(url_hash, host_key, measurement, host_cache, false);
+        self.insert_with_skip(url_hash, host_key, measurement, 0, host_cache, false);
     }
 
     pub fn insert_with_skip(
         &mut self,
         url_hash: u64,
-        host_key: Option<u64>,
+        host_key: Option<&str>,
         measurement: Measurement,
+        measured_at: i64,
         host_cache: bool,
         ffprobe_skipped: bool,
     ) {
@@ -530,7 +559,7 @@ impl RunMemo {
             .or_insert(ffprobe_skipped);
         if host_cache {
             if let Some(host_key) = host_key {
-                self.by_host.entry(host_key).or_insert(measurement);
+                self.insert_host(host_key.to_string(), measurement, measured_at);
             }
         }
     }
@@ -760,27 +789,101 @@ fn memo_fingerprint(url: &str, candidate: &Candidate, mode: ProbeMode) -> u64 {
     hasher.finish()
 }
 
-/// Host 缓存键。同一 origin 但代理或请求头不同时不得共享测速值。
-fn host_cache_key(url: &str, candidate: &Candidate) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let parsed = url::Url::parse(url).ok()?;
+/// Host 缓存 key 的域分隔与版本前缀。
+const HOST_CACHE_KEY_DOMAIN: &str = "quality-host-cache:v1";
+
+fn duration_millis(duration: Duration) -> [u8; 16] {
+    duration.as_millis().to_be_bytes()
+}
+
+/// Host 缓存键。输入 origin（scheme/host/port）、实际档位、分辨率上限、
+/// 全部探测限制（不含 `ffprobe_path`）、规范化请求头与代理身份。
+fn host_cache_key(candidate: &Candidate, prepared: &PreparedProbe) -> Option<String> {
+    let parsed = url::Url::parse(&prepared.probe_url).ok()?;
     let host = parsed.host_str()?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    parsed.scheme().hash(&mut hasher);
-    host.hash(&mut hasher);
-    parsed.port_or_known_default().hash(&mut hasher);
-    candidate.headers.hash(&mut hasher);
-    if let Some(proxy) = &candidate.proxy {
-        proxy.kind.hash(&mut hasher);
-        proxy.addr.hash(&mut hasher);
-        proxy.user.hash(&mut hasher);
-        proxy.pass.hash(&mut hasher);
+    let scheme = parsed.scheme();
+    let port = parsed.port_or_known_default().unwrap_or(0).to_be_bytes();
+    let mode = [match prepared.mode {
+        ProbeMode::Reachability => 0u8,
+        ProbeMode::Playlist => 1,
+        ProbeMode::Speed => 2,
+        ProbeMode::Full => 3,
+    }];
+    let max_resolution_px = match candidate.rules.max_resolution_px {
+        Some(px) => {
+            let mut encoded = Vec::with_capacity(5);
+            encoded.push(1);
+            encoded.extend_from_slice(&px.to_be_bytes());
+            encoded
+        }
+        None => vec![0],
+    };
+    let limits = &prepared.limits;
+    let timeout = duration_millis(limits.timeout);
+    let speed_timeout = duration_millis(limits.speed_timeout);
+    let max_playlist_bytes = (limits.max_playlist_bytes as u64).to_be_bytes();
+    let max_sample_bytes = limits.max_sample_bytes.to_be_bytes();
+    let max_sample_secs = limits.max_sample_secs.to_bits().to_be_bytes();
+    let sample_segments = (limits.sample_segments as u64).to_be_bytes();
+    let ffprobe = [u8::from(limits.ffprobe)];
+    let ffprobe_ready = [u8::from(limits.ffprobe_ready)];
+    let ffprobe_timeout = duration_millis(limits.ffprobe_timeout);
+    let ffprobe_sample_bytes = (limits.ffprobe_sample_bytes as u64).to_be_bytes();
+    let ffprobe_min_speed_mib = limits.ffprobe_min_speed_mib.to_bits().to_be_bytes();
+    let mut headers: Vec<(String, &str)> = prepared
+        .headers
+        .iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.as_str()))
+        .collect();
+    headers.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    let header_count = (headers.len() as u64).to_be_bytes();
+    let proxy = proxy_identity(prepared.proxy.as_ref());
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(19 + headers.len() * 2);
+    fields.push(scheme.as_bytes());
+    fields.push(host.as_bytes());
+    fields.push(&port);
+    fields.push(&mode);
+    fields.push(&max_resolution_px);
+    fields.push(&timeout);
+    fields.push(&speed_timeout);
+    fields.push(&max_playlist_bytes);
+    fields.push(&max_sample_bytes);
+    fields.push(&max_sample_secs);
+    fields.push(&sample_segments);
+    fields.push(&ffprobe);
+    fields.push(&ffprobe_ready);
+    fields.push(&ffprobe_timeout);
+    fields.push(&ffprobe_sample_bytes);
+    fields.push(&ffprobe_min_speed_mib);
+    fields.push(&header_count);
+    for (name, value) in &headers {
+        fields.push(name.as_bytes());
+        fields.push(value.as_bytes());
     }
-    Some(hasher.finish())
+    fields.push(proxy.as_bytes());
+    let mut payload = HOST_CACHE_KEY_DOMAIN.as_bytes().to_vec();
+    payload.extend_from_slice(&encode_length_prefixed(&fields));
+    Some(sha256_hex(&payload))
+}
+
+/// 从运行内 Host 表取可复用条目。`host_cache=false` 不读取 Host 条目。
+pub(crate) fn host_reuse_entry(
+    memo: &RunMemo,
+    candidate: &Candidate,
+    prepared: &PreparedProbe,
+    ffprobe: bool,
+    dash_fallback: bool,
+) -> Option<(String, Measurement, i64)> {
+    if !should_use_host_cache(candidate, prepared.mode, ffprobe, dash_fallback) {
+        return None;
+    }
+    let key = prepared.host_key.as_deref()?;
+    let (measurement, measured_at) = memo.host_entry(key)?;
+    Some((key.to_string(), measurement.clone(), measured_at))
 }
 
 /// Full 档启用 ffprobe 时，Host 缓存会跳过逐频道分辨率识别，因此必须停用。
-fn should_use_host_cache(
+pub(crate) fn should_use_host_cache(
     candidate: &Candidate,
     mode: ProbeMode,
     ffprobe: bool,
@@ -790,7 +893,7 @@ fn should_use_host_cache(
 }
 
 /// Host 缓存命中时只复用速率与延迟。可达性仍逐频道探测。
-fn host_cache_probe_mode(rules: &EffectiveRules) -> ProbeMode {
+pub(crate) fn host_cache_probe_mode(rules: &EffectiveRules) -> ProbeMode {
     if rules.min_resolution_px.is_some()
         || rules.max_resolution_px.is_some()
         || !rules.resolution_speed_map.is_empty()
@@ -801,7 +904,10 @@ fn host_cache_probe_mode(rules: &EffectiveRules) -> ProbeMode {
     }
 }
 
-fn merge_host_measurement(mut current: Measurement, cached: &Measurement) -> Measurement {
+pub(crate) fn merge_host_measurement(
+    mut current: Measurement,
+    cached: &Measurement,
+) -> Measurement {
     if current.reachable && !current.probe_error {
         if current.speed_mib.is_none() {
             current.speed_mib = cached.speed_mib;
@@ -811,6 +917,20 @@ fn merge_host_measurement(mut current: Measurement, cached: &Measurement) -> Mea
         }
     }
     current
+}
+
+/// Host 条目有值的速率与延迟按复用值合并；轻探测只提供可达性、清单结构与错误。
+pub(crate) fn reuse_host_measurement(
+    mut current: Measurement,
+    cached: &Measurement,
+) -> Measurement {
+    if cached.speed_mib.is_some() {
+        current.speed_mib = None;
+    }
+    if cached.delay_ms.is_some() {
+        current.delay_ms = None;
+    }
+    merge_host_measurement(current, cached)
 }
 
 async fn resolved_probe_url(
@@ -949,22 +1069,24 @@ pub(crate) async fn prepare_probe(
     let limits = probe_limits(config, state.ffprobe(), ffprobe_ready);
     let ffprobe_executed = mode == ProbeMode::Full && limits.ffprobe && ffprobe_ready;
     let ffprobe_skipped = mode == ProbeMode::Full && limits.ffprobe && !ffprobe_ready;
-    let host_key = host_cache_key(&probe_url, candidate);
-    PreparedProbe {
+    let mut prepared = PreparedProbe {
         probe_url,
         resolver_fingerprint,
         mode,
         ffprobe_executed,
         ffprobe_skipped,
-        host_key,
+        host_key: None,
         headers: candidate.headers.clone(),
         proxy: candidate.proxy.clone(),
         limits,
         resolve_error,
-    }
+    };
+    prepared.host_key = host_cache_key(candidate, &prepared);
+    prepared
 }
 
-/// 用已准备的参数执行一次无缓存探测（保留旧引擎行为）。
+/// 旧引擎入口：运行内 URL 缓存命中后，再按调用方规则应用 Host 合并。
+/// Host 合并通过时不再探测；合并判定失败时丢弃合并值并做真实探测。
 pub(crate) async fn execute_prepared_probe(
     state: &Arc<AppState>,
     config: &Config,
@@ -992,74 +1114,124 @@ pub(crate) async fn execute_prepared_probe(
     }
     let dash_fallback = dash_url_change(candidate, config);
     let probe_mode = prepared.mode;
-    let host_key = prepared.host_key;
     let key = memo_fingerprint(&prepared.probe_url, candidate, probe_mode);
     let (url_cached, url_ffprobe_skipped, host_cached) = {
         let memo = memo.lock().unwrap_or_else(|error| error.into_inner());
         let url_cached = memo.get(key).cloned();
         let url_ffprobe_skipped = memo.ffprobe_skipped(key);
-        let host_cached =
-            should_use_host_cache(candidate, probe_mode, config.quality.ffprobe, dash_fallback)
-                .then(|| {
-                    host_key
-                        .and_then(|key| memo.get_host(key))
-                        .filter(|measurement| {
-                            measurement.reachable
-                                && !measurement.probe_error
-                                && measurement.speed_mib.is_some()
-                        })
-                        .cloned()
-                })
-                .flatten();
+        let host_cached = host_reuse_entry(
+            &memo,
+            candidate,
+            prepared,
+            config.quality.ffprobe,
+            dash_fallback,
+        );
         (url_cached, url_ffprobe_skipped, host_cached)
     };
-    let output = match (url_cached, host_cached) {
-        (Some(measurement), _) => ProbeOutput {
+    if let Some(measurement) = url_cached {
+        let verdict = if dash_fallback {
+            reachability_only_verdict(&measurement)
+        } else {
+            evaluate(&candidate.rules, &measurement)
+        };
+        return CandidateOutcome {
+            candidate: candidate.clone(),
             measurement,
+            verdict,
             bytes: 0,
             duration_ms: 0,
             ffprobe_skipped: url_ffprobe_skipped,
-        },
-        (None, Some(cached)) => {
-            let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
-            let mut output = probe(
-                &client,
-                &prepared.probe_url,
-                &prepared.headers,
-                host_cache_probe_mode(&candidate.rules),
-                candidate.rules.max_resolution_px,
-                &prepared.limits,
-                gates,
-            )
-            .await;
-            output.measurement = merge_host_measurement(output.measurement, &cached);
-            output
+        };
+    }
+    if let Some((_host_key, cached, _host_at)) = host_cached {
+        let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
+        let light = probe(
+            &client,
+            &prepared.probe_url,
+            &prepared.headers,
+            host_cache_probe_mode(&candidate.rules),
+            candidate.rules.max_resolution_px,
+            &prepared.limits,
+            gates,
+        )
+        .await;
+        let bytes = light.bytes;
+        let duration_ms = light.duration_ms;
+        let ffprobe_skipped = light.ffprobe_skipped;
+        let merged = reuse_host_measurement(light.measurement, &cached);
+        let verdict = if dash_fallback {
+            reachability_only_verdict(&merged)
+        } else {
+            evaluate(&candidate.rules, &merged)
+        };
+        if verdict.ok {
+            // Host 合并结果不进入 URL 运行内缓存。
+            return CandidateOutcome {
+                candidate: candidate.clone(),
+                measurement: merged,
+                verdict,
+                bytes,
+                duration_ms,
+                ffprobe_skipped,
+            };
         }
-        (None, None) => {
-            let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
-            let output = probe(
-                &client,
-                &prepared.probe_url,
-                &prepared.headers,
-                probe_mode,
-                candidate.rules.max_resolution_px,
-                &prepared.limits,
-                gates,
-            )
-            .await;
-            memo.lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert_with_skip(
-                    key,
-                    host_key,
-                    output.measurement.clone(),
-                    candidate.rules.host_cache,
-                    output.ffprobe_skipped,
-                );
-            output
-        }
-    };
-    let verdict = if dash_fallback {
+        // 合并判定失败：丢弃合并值，继续执行不带 Host 合并的真实探测。
+    }
+    let outcome = execute_direct_prepared_probe(state, config, candidate, prepared, gates).await;
+    let host_for_cache =
+        should_use_host_cache(candidate, probe_mode, config.quality.ffprobe, dash_fallback)
+            .then_some(prepared.host_key.as_deref())
+            .flatten();
+    memo.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert_with_skip(
+            key,
+            host_for_cache,
+            outcome.measurement.clone(),
+            crate::schedule::now_epoch(),
+            host_for_cache.is_some(),
+            outcome.ffprobe_skipped,
+        );
+    outcome
+}
+
+/// 按已准备参数执行真实直接探测。不读写 RunMemo，也不应用 Host 合并。
+pub(crate) async fn execute_direct_prepared_probe(
+    state: &Arc<AppState>,
+    config: &Config,
+    candidate: &Candidate,
+    prepared: &PreparedProbe,
+    gates: &ProbeGates,
+) -> CandidateOutcome {
+    if let Some(error) = &prepared.resolve_error {
+        let measurement = Measurement {
+            reachable: true,
+            probe_error: true,
+            error: Some(error.clone()),
+            ..Measurement::default()
+        };
+        let verdict = evaluate(&candidate.rules, &measurement);
+        return CandidateOutcome {
+            candidate: candidate.clone(),
+            measurement,
+            verdict,
+            bytes: 0,
+            duration_ms: 0,
+            ffprobe_skipped: false,
+        };
+    }
+    let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
+    let output = probe(
+        &client,
+        &prepared.probe_url,
+        &prepared.headers,
+        prepared.mode,
+        candidate.rules.max_resolution_px,
+        &prepared.limits,
+        gates,
+    )
+    .await;
+    let verdict = if dash_url_change(candidate, config) {
         reachability_only_verdict(&output.measurement)
     } else {
         evaluate(&candidate.rules, &output.measurement)
@@ -1297,20 +1469,250 @@ mod tests {
         );
     }
 
+    fn prepared_for(candidate: &Candidate) -> PreparedProbe {
+        let limits = probe_limits(&Config::default(), "ffprobe".into(), false);
+        let mut prepared = PreparedProbe {
+            probe_url: candidate.url.clone(),
+            resolver_fingerprint: "resolver".into(),
+            mode: ProbeMode::Speed,
+            ffprobe_executed: false,
+            ffprobe_skipped: false,
+            host_key: None,
+            headers: candidate.headers.clone(),
+            proxy: candidate.proxy.clone(),
+            limits,
+            resolve_error: None,
+        };
+        prepared.host_key = host_cache_key(candidate, &prepared);
+        prepared
+    }
+
+    fn prepared_for_url(url: &str) -> PreparedProbe {
+        let mut base = candidate("c1", false);
+        base.url = url.into();
+        prepared_for(&base)
+    }
+
     #[test]
-    fn host_cache_key_separates_proxy_and_headers() {
+    fn host_cache_key_changes_with_mode_resolution_and_limits() {
         let base = candidate("c1", true);
-        let key = host_cache_key(&base.url, &base);
-        assert!(key.is_some());
-        let mut changed = base.clone();
-        changed.proxy = Some(crate::config::model::ProxyCfg {
-            addr: "127.0.0.1:9".into(),
-            ..Default::default()
+        let prepared = prepared_for(&base);
+        let key = host_cache_key(&base, &prepared).expect("Host key");
+        assert_eq!(key.len(), 64, "Host key 应为 SHA-256 十六进制");
+        assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        for mode in [
+            ProbeMode::Reachability,
+            ProbeMode::Playlist,
+            ProbeMode::Speed,
+            ProbeMode::Full,
+        ] {
+            let mut changed = prepared.clone();
+            changed.mode = mode;
+            let changed_key = host_cache_key(&base, &changed).expect("Host key");
+            if mode == ProbeMode::Speed {
+                assert_eq!(changed_key, key, "相同档位 key 稳定");
+            } else {
+                assert_ne!(key, changed_key, "实际档位 {mode:?} 必须进入 Host key");
+            }
+        }
+
+        let mut resolution = base.clone();
+        resolution.rules.max_resolution_px = Some(1280 * 720);
+        assert_ne!(
+            key,
+            host_cache_key(&resolution, &prepared).expect("Host key"),
+            "max_resolution_px 必须进入 Host key"
+        );
+
+        type LimitMutation<'a> = (&'a str, Box<dyn Fn(&mut PreparedProbe)>);
+        let limit_cases: Vec<LimitMutation<'_>> = vec![
+            (
+                "timeout_secs",
+                Box::new(|item| item.limits.timeout += Duration::from_secs(1)),
+            ),
+            (
+                "speed_timeout_secs",
+                Box::new(|item| item.limits.speed_timeout += Duration::from_secs(1)),
+            ),
+            (
+                "max_playlist_bytes",
+                Box::new(|item| item.limits.max_playlist_bytes += 1),
+            ),
+            (
+                "max_sample_bytes",
+                Box::new(|item| item.limits.max_sample_bytes += 1),
+            ),
+            (
+                "max_sample_secs",
+                Box::new(|item| item.limits.max_sample_secs += 0.5),
+            ),
+            (
+                "sample_segments",
+                Box::new(|item| item.limits.sample_segments += 1),
+            ),
+            ("ffprobe", Box::new(|item| item.limits.ffprobe = true)),
+            (
+                "ffprobe_ready",
+                Box::new(|item| item.limits.ffprobe_ready = true),
+            ),
+            (
+                "ffprobe_timeout",
+                Box::new(|item| item.limits.ffprobe_timeout += Duration::from_secs(1)),
+            ),
+            (
+                "ffprobe_sample_bytes",
+                Box::new(|item| item.limits.ffprobe_sample_bytes += 1),
+            ),
+            (
+                "ffprobe_min_speed_mib",
+                Box::new(|item| item.limits.ffprobe_min_speed_mib += 0.5),
+            ),
+        ];
+        for (name, mutate) in limit_cases {
+            let mut changed = prepared.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                key,
+                host_cache_key(&base, &changed).expect("Host key"),
+                "ProbeLimits.{name} 必须进入 Host key"
+            );
+        }
+        let mut path_changed = prepared.clone();
+        path_changed.limits.ffprobe_path = "other-ffprobe".into();
+        assert_eq!(
+            key,
+            host_cache_key(&base, &path_changed).expect("Host key"),
+            "ffprobe_path 不进入 Host key"
+        );
+
+        let mut with_header = prepared.clone();
+        with_header.headers = vec![("X-Token".into(), "a".into())];
+        let header_key = host_cache_key(&base, &with_header).expect("Host key");
+        assert_ne!(key, header_key, "请求头值必须进入 Host key");
+        let mut header_case = with_header.clone();
+        header_case.headers = vec![("x-token".into(), "a".into())];
+        assert_eq!(
+            header_key,
+            host_cache_key(&base, &header_case).expect("Host key"),
+            "请求头名称大小写归一"
+        );
+        let mut ordered = prepared.clone();
+        ordered.headers = vec![
+            ("X-Token".into(), "a".into()),
+            ("Referer".into(), "https://example.test/".into()),
+        ];
+        let mut reordered = prepared.clone();
+        reordered.headers = ordered.headers.iter().rev().cloned().collect();
+        assert_eq!(
+            host_cache_key(&base, &ordered).expect("Host key"),
+            host_cache_key(&base, &reordered).expect("Host key"),
+            "请求头顺序归一"
+        );
+        let mut changed_value = ordered.clone();
+        changed_value.headers[0].1 = "b".into();
+        assert_ne!(
+            host_cache_key(&base, &ordered).expect("Host key"),
+            host_cache_key(&base, &changed_value).expect("Host key"),
+            "请求头值变化必须改变 key"
+        );
+
+        let mut proxied = prepared.clone();
+        proxied.proxy = Some(ProxyCfg {
+            kind: "http".into(),
+            addr: "http://proxy.example:8080".into(),
+            user: Some("alice|p".into()),
+            pass: Some("q".into()),
         });
-        assert_ne!(key, host_cache_key(&base.url, &changed));
-        changed.proxy = None;
-        changed.headers = vec![("X-Test".into(), "a".into())];
-        assert_ne!(key, host_cache_key(&base.url, &changed));
+        let proxy_key = host_cache_key(&base, &proxied).expect("Host key");
+        assert_ne!(key, proxy_key, "代理身份必须进入 Host key");
+        let mut other_credential = proxied.clone();
+        other_credential.proxy = Some(ProxyCfg {
+            kind: "http".into(),
+            addr: "http://proxy.example:8080".into(),
+            user: Some("alice".into()),
+            pass: Some("p|q".into()),
+        });
+        assert_ne!(
+            proxy_key,
+            host_cache_key(&base, &other_credential).expect("Host key"),
+            "代理凭据边界不得碰撞"
+        );
+    }
+
+    #[test]
+    fn host_cache_key_differs_for_different_hosts_and_schemes() {
+        let base = candidate("c1", false);
+        let http = prepared_for_url("http://up/live.m3u8");
+        let https = prepared_for_url("https://up/live.m3u8");
+        let other_port = prepared_for_url("http://up:8080/live.m3u8");
+        let same_port = prepared_for_url("http://up:80/live.m3u8");
+        let other_path = prepared_for_url("http://up/other.m3u8");
+        let other_host = prepared_for_url("http://other/live.m3u8");
+
+        let http_key = host_cache_key(&base, &http).expect("HTTP key");
+        assert_ne!(http_key, host_cache_key(&base, &https).expect("HTTPS key"));
+        assert_ne!(
+            http_key,
+            host_cache_key(&base, &other_port).expect("端口 key")
+        );
+        assert_ne!(
+            http_key,
+            host_cache_key(&base, &other_host).expect("Host key")
+        );
+        assert_eq!(
+            http_key,
+            host_cache_key(&base, &same_port).expect("默认端口等价"),
+            "显式默认端口与隐式端口一致"
+        );
+        assert_eq!(
+            http_key,
+            host_cache_key(&base, &other_path).expect("同 Host 路径不计"),
+            "Host key 不区分同一 origin 的路径"
+        );
+        let invalid = PreparedProbe {
+            probe_url: "not a url".into(),
+            ..http.clone()
+        };
+        assert!(host_cache_key(&base, &invalid).is_none(), "无效 URL 无 key");
+    }
+
+    #[test]
+    fn host_merge_is_skipped_when_host_cache_disabled() {
+        let mut candidate = candidate("c1", false);
+        candidate.rules.host_cache = false;
+        let prepared = prepared_for(&candidate);
+        let host_key = prepared.host_key.clone().expect("Host key");
+        let host_measurement = Measurement {
+            reachable: true,
+            speed_mib: Some(4.0),
+            delay_ms: Some(20),
+            ..Measurement::default()
+        };
+        let mut memo = RunMemo::default();
+        memo.insert_host(host_key.clone(), host_measurement.clone(), 123);
+
+        assert!(
+            host_reuse_entry(&memo, &candidate, &prepared, false, false).is_none(),
+            "host_cache=false 不得读取 Host 条目"
+        );
+        candidate.rules.host_cache = true;
+        let (key, measurement, measured_at) =
+            host_reuse_entry(&memo, &candidate, &prepared, false, false).expect("Host 条目");
+        assert_eq!(key, host_key);
+        assert_eq!(measurement.speed_mib, Some(4.0));
+        assert_eq!(measured_at, 123);
+
+        let mut full_prepared = prepared.clone();
+        full_prepared.mode = ProbeMode::Full;
+        assert!(
+            host_reuse_entry(&memo, &candidate, &full_prepared, true, false).is_none(),
+            "Full+ffprobe 必须停用 Host 合并"
+        );
+        assert!(
+            host_reuse_entry(&memo, &candidate, &prepared, false, true).is_none(),
+            "DASH 回退必须停用 Host 合并"
+        );
     }
 
     fn cache_key_with_proxy_identity(proxy_identity: &str) -> String {
@@ -1590,14 +1992,27 @@ mod tests {
         let mut memo = RunMemo::default();
         let measurement = Measurement {
             reachable: true,
+            speed_mib: Some(4.0),
             ..Measurement::default()
         };
         assert!(memo.get(1).is_none());
         memo.insert(1, None, measurement.clone(), false);
         assert_eq!(memo.get(1), Some(&measurement));
-        memo.insert(2, Some(7), measurement.clone(), true);
+        memo.insert(2, Some("host-key"), measurement.clone(), true);
         assert_eq!(memo.get(2), Some(&measurement));
-        assert_eq!(memo.get_host(7), Some(&measurement));
+        assert_eq!(memo.get_host("host-key"), Some(&measurement));
+        let (entry, measured_at) = memo.host_entry("host-key").expect("Host 条目");
+        assert_eq!(entry, &measurement);
+        assert_eq!(measured_at, 0);
+        let failed = Measurement {
+            reachable: false,
+            ..Measurement::default()
+        };
+        memo.insert_host("bad-host".into(), failed, 10);
+        assert!(
+            memo.host_entry("bad-host").is_none(),
+            "失败测量不进入 Host 表"
+        );
     }
 
     #[test]

@@ -691,6 +691,33 @@ impl ProbeCache {
         join_inflight_locked(&self.inner, &mut inner, key, epoch, required)
     }
 
+    /// 尝试复用已有结果：缓存命中或加入现有在途探测，绝不创建新的 leader。
+    ///
+    /// 用于 Host 合并前检查 URL 缓存/single-flight。缓存计数口径与 `join_flight`
+    /// 一致；无可用缓存且无在途探测时返回 `None`。
+    pub(crate) fn try_reuse_flight(
+        &self,
+        key: ProbeCacheKey,
+        required: Capabilities,
+        now: Instant,
+    ) -> Option<FlightTicket> {
+        let mut inner = self.lock();
+        let epoch = inner.epoch;
+        if let Some(probe) = inner.lookup_join(&key, required, now) {
+            return Some(FlightTicket::Cached(probe));
+        }
+        let waiter = inner
+            .inflight
+            .get(&key)
+            .and_then(|entry| (entry.epoch == epoch).then(|| entry.sender.subscribe()));
+        if let Some(receiver) = waiter {
+            inner.single_flight_merged = inner.single_flight_merged.saturating_add(1);
+            return Some(FlightTicket::Waiter(FlightWaiter { receiver }));
+        }
+        inner.inflight.remove(&key);
+        None
+    }
+
     /// 把一次已计数的缓存命中改为未命中（命中失败转真实探测时使用）。
     pub(crate) fn mark_cached_hit_as_miss(&self) {
         let mut inner = self.lock();
