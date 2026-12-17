@@ -881,6 +881,8 @@ pub async fn probe(
                                 );
                             }
                             Err(error) => {
+                                // 识别失败说明分辨率仍未知，测量不完整，不得入缓存或作为账本复用依据。
+                                ffprobe_skipped = true;
                                 tracing::debug!(source = "unknown", %error, "分辨率识别失败");
                             }
                         }
@@ -1442,9 +1444,47 @@ high/index.m3u8\n";
         assert!(out.measurement.reachable);
         assert!(!out.measurement.probe_error, "ffprobe 失败不得判探测错误");
         assert!(
+            out.ffprobe_skipped,
+            "ffprobe 失败必须标记分辨率识别跳过，避免不完整测量入缓存"
+        );
+        assert!(
             out.measurement.speed_mib.is_some(),
             "ffprobe 失败不得丢失测速结果"
         );
+        assert_eq!(out.measurement.width, None);
+        assert_eq!(out.measurement.height, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn full_mode_marks_ffprobe_parse_failure_skipped() {
+        let dir = std::env::temp_dir().join(format!("tvb-ffprobe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let script = write_script(
+            &dir,
+            b"#!/bin/sh\ncat > /dev/null\nprintf 'not json'\nexit 0\n",
+        );
+        let client = reqwest::Client::new();
+        let limits = ProbeLimits {
+            ffprobe: true,
+            ffprobe_ready: true,
+            ffprobe_path: script,
+            ..ProbeLimits::for_test()
+        };
+        let url = serve_hls_segment().await;
+        let out = probe(
+            &client,
+            &url,
+            &[],
+            ProbeMode::Full,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable);
+        assert!(!out.measurement.probe_error, "解析失败不得判探测错误");
+        assert!(out.ffprobe_skipped, "ffprobe 解析失败必须标记跳过");
         assert_eq!(out.measurement.width, None);
         assert_eq!(out.measurement.height, None);
         let _ = std::fs::remove_dir_all(dir);

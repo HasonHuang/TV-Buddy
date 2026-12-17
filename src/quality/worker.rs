@@ -6234,6 +6234,167 @@ http://up/new.m3u8\n";
         assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
     }
 
+    /// 提供媒体清单与 TS 切片，供真实探测走完整 HLS 采样流程。
+    async fn serve_hls_for_real_probe() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let (mime, payload): (&str, Vec<u8>) = if request.starts_with("GET /live.m3u8 ")
+                    {
+                        (
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXTINF:1,\nseg1\n#EXTINF:1,\nseg2\n".to_vec(),
+                        )
+                    } else {
+                        let mut segment = vec![0u8; 512];
+                        segment[0] = 0x47;
+                        segment[188] = 0x47;
+                        segment[376] = 0x47;
+                        ("video/mp2t", segment)
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                });
+            }
+        });
+        format!("http://{addr}/live.m3u8")
+    }
+
+    /// ffprobe 识别失败时测量不完整：不入缓存、不作账本复用，下次重新探测。
+    #[tokio::test]
+    async fn real_probe_ffprobe_error_is_incomplete_and_reprobed() {
+        let fixture = ProbeFixture::new_with(1, |config| {
+            config.quality.probe_cache_enabled = true;
+            config.quality.probe_cache_ttl_secs = 120;
+            config.quality.probe_cache_max_entries = 2048;
+            config.quality.probe_mode = "full".into();
+            config.quality.ffprobe = true;
+            config.quality.ffprobe_min_speed_mib = 0.0;
+            config.quality.rules.min_resolution = "1280x720".into();
+            config.quality.rules.fallback_speed_mib = 0.000001;
+        });
+        let tools = fixture.dir.join("tools");
+        std::fs::create_dir_all(&tools).expect("建工具目录");
+        let marker = fixture.dir.join("ffprobe-runs");
+        let script = tools.join("ffprobe");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.0'\n  exit 0\nfi\nprintf 'run\\n' >> '{}'\ncat > /dev/null\necho 'bad input' >&2\nexit 1\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).expect("写 ffprobe 脚本");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("设置权限");
+        }
+        let url = serve_hls_for_real_probe().await;
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", &url)]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("指纹");
+        let task = fixture.task();
+        let prober: Arc<dyn Prober> = Arc::new(RealProber);
+
+        let budget = fixture.budget(&task);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            probe_task(
+                &fixture.state,
+                &task,
+                items.clone(),
+                prober.clone(),
+                fixture.state.probe_runtime.clone(),
+                budget,
+                fixture.now,
+            ),
+        )
+        .await
+        .expect("首次 probe_task 超时");
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+        assert_eq!(
+            outcome.samples[0].outcome,
+            SampleOutcome::Pass,
+            "分辨率未知仍按兜底速率判定通过"
+        );
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本")
+            .expect("测量行");
+        assert_eq!(ledger.status, LedgerStatus::Measured);
+        let stored: StoredMeasurement =
+            serde_json::from_str(&ledger.measurement).expect("解析测量");
+        assert!(
+            !stored.probe_error,
+            "ffprobe 失败不得把探测标为 probe_error"
+        );
+        assert_eq!(stored.width, None);
+        assert_eq!(stored.height, None);
+        assert!(!stored.complete, "ffprobe 识别失败必须标记测量不完整");
+        assert_eq!(
+            fixture.state.probe_cache.stats().entries,
+            0,
+            "不完整测量不得入 ProbeCache"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "首轮应调用一次 ffprobe"
+        );
+
+        let budget = fixture.budget(&task);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            probe_task(
+                &fixture.state,
+                &task,
+                items,
+                prober,
+                fixture.state.probe_runtime.clone(),
+                budget,
+                fixture.now,
+            ),
+        )
+        .await
+        .expect("再次 probe_task 超时");
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(
+            outcome.samples[0].class,
+            SampleClass::RealProbe,
+            "不完整测量不得作为账本复用，必须重新真实探测"
+        );
+        assert_eq!(
+            fixture.state.probe_cache.stats().entries,
+            0,
+            "重新探测后不完整测量仍不得入缓存"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            2,
+            "下一轮必须重新运行 ffprobe"
+        );
+    }
+
     fn host_fixture(concurrency: u32, min_speed_mib: f64) -> ProbeFixture {
         ProbeFixture::new_with(concurrency, move |config| {
             config.quality.probe_cache_enabled = true;
