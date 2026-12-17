@@ -123,6 +123,8 @@ pub struct AppState {
     pub quality: crate::quality::state::QualityState,
     /// 质量任务队列。
     pub quality_queue: Arc<crate::quality::queue::QualityQueue>,
+    /// 进程级探测测量缓存。
+    pub probe_cache: Arc<crate::quality::cache::ProbeCache>,
     /// 进程级质量探测运行时。
     pub probe_runtime: Arc<crate::quality::worker::ProbeRuntime>,
     /// 质量探测适配器。测试可替换。
@@ -202,6 +204,12 @@ impl AppState {
         let channel_keys = channel_keys_of(&config);
         let ffprobe_permits = config.quality.probe_concurrency.max(1) as usize;
         let quality_queue = Arc::new(crate::quality::queue::QualityQueue::new());
+        let probe_cache = Arc::new(crate::quality::cache::ProbeCache::new());
+        probe_cache.configure(
+            config.quality.probe_cache_enabled,
+            config.quality.probe_cache_ttl_secs,
+            config.quality.probe_cache_max_entries,
+        );
         let probe_runtime = Arc::new(crate::quality::worker::ProbeRuntime::new(&config));
         let prober: Arc<dyn crate::quality::worker::Prober> =
             Arc::new(crate::quality::worker::RealProber);
@@ -244,6 +252,7 @@ impl AppState {
             health: crate::health::Health::new(),
             quality: crate::quality::state::QualityState::with_queue(quality_queue.clone()),
             quality_queue,
+            probe_cache,
             probe_runtime,
             prober: ArcSwap::from_pointee(prober),
             quality_workers_started: std::sync::atomic::AtomicBool::new(false),

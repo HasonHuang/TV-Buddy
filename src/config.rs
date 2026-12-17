@@ -178,6 +178,12 @@ fn validate_quality(quality: &crate::config::model::QualityCfg) -> anyhow::Resul
     if !(1..=8).contains(&quality.worker_count) {
         bail!("quality.worker_count 必须在 1–8 之间");
     }
+    if quality.probe_cache_ttl_secs > 600 {
+        bail!("quality.probe_cache_ttl_secs 必须在 0–600 之间");
+    }
+    if !(16..=16_384).contains(&quality.probe_cache_max_entries) {
+        bail!("quality.probe_cache_max_entries 必须在 16–16384 之间");
+    }
     if !(1..=120).contains(&quality.timeout_secs) {
         bail!("quality.timeout_secs 必须在 1–120 之间");
     }
@@ -900,5 +906,60 @@ mod tests {
         assert!(crate::config::validate(&bad).is_err());
         bad.quality.worker_count = 8;
         assert!(crate::config::validate(&bad).is_ok());
+    }
+
+    #[test]
+    fn probe_cache_config_defaults_and_bounds() {
+        let config = Config::default();
+        assert!(!config.quality.probe_cache_enabled);
+        assert_eq!(config.quality.probe_cache_ttl_secs, 120);
+        assert_eq!(config.quality.probe_cache_max_entries, 2048);
+        let legacy: crate::config::model::QualityCfg =
+            serde_json::from_str("{}").expect("旧配置缺字段用默认值");
+        assert!(!legacy.probe_cache_enabled);
+        assert_eq!(legacy.probe_cache_ttl_secs, 120);
+        assert_eq!(legacy.probe_cache_max_entries, 2048);
+        for (ttl, ok) in [(0u64, true), (600, true), (601, false)] {
+            let mut changed = config.clone();
+            changed.quality.probe_cache_ttl_secs = ttl;
+            assert_eq!(crate::config::validate(&changed).is_ok(), ok, "ttl={ttl}");
+        }
+        for (entries, ok) in [(15usize, false), (16, true), (16384, true), (16385, false)] {
+            let mut changed = config.clone();
+            changed.quality.probe_cache_max_entries = entries;
+            assert_eq!(
+                crate::config::validate(&changed).is_ok(),
+                ok,
+                "entries={entries}"
+            );
+        }
+        let json = serde_json::to_string(&config.quality).unwrap();
+        assert!(!json.contains("negative"));
+    }
+
+    #[test]
+    fn probe_cache_config_rejects_with_exact_messages() {
+        let mut config = Config::default();
+        config.quality.probe_cache_ttl_secs = 601;
+        let error = crate::config::validate(&config).expect_err("ttl 超限");
+        assert_eq!(
+            error.to_string(),
+            "quality.probe_cache_ttl_secs 必须在 0–600 之间"
+        );
+        config.quality.probe_cache_ttl_secs = 0;
+        config.quality.probe_cache_max_entries = 15;
+        let error = crate::config::validate(&config).expect_err("条目过少");
+        assert_eq!(
+            error.to_string(),
+            "quality.probe_cache_max_entries 必须在 16–16384 之间"
+        );
+        config.quality.probe_cache_max_entries = 16385;
+        let error = crate::config::validate(&config).expect_err("条目过多");
+        assert_eq!(
+            error.to_string(),
+            "quality.probe_cache_max_entries 必须在 16–16384 之间"
+        );
+        config.quality.probe_cache_max_entries = 2048;
+        assert!(crate::config::validate(&config).is_ok());
     }
 }

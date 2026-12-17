@@ -3,6 +3,7 @@
 //! 设计见 `docs/design/13-availability-and-speedtest.md`。
 
 pub mod admission;
+pub mod cache;
 pub mod commit;
 pub mod engine;
 pub mod exempt;
