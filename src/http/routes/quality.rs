@@ -472,10 +472,10 @@ pub async fn run(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let request = RunRequest::from_json(&body)?;
     let config = state.snapshot();
-    if !scope_exists(&config, &request.scope) {
+    if !scope_exists(&config, &state.task_store, &request.scope) {
         return Err(ApiError::bad_request("范围内没有可校验的频道"));
     }
-    if !crate::quality::schedule::scope_has_active(&config, &request.scope) {
+    if !crate::quality::schedule::scope_has_active(&config, &state.task_store, &request.scope) {
         return Err(ApiError::bad_request("范围内频道已全部免检"));
     }
     let measure_only = measure_only_for(&config);

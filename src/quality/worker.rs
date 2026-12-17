@@ -31,14 +31,14 @@ use crate::{
         },
         probe::{self, ProbeGates},
         queue::{
-            CancelFlag, DispatchedTask, FinishOutcome, ParentState, QualityQueue, SampleClass,
-            SampleOutcome, SampleSummary, SlotKey, Task, TaskDisposition, TaskKind, TaskReport,
-            TaskStats, TaskTrigger,
+            CancelFlag, DispatchedTask, FinishOutcome, ParentKind, ParentState, QualityQueue,
+            SampleClass, SampleOutcome, SampleSummary, SlotKey, Task, TaskDisposition, TaskKind,
+            TaskReport, TaskStats, TaskTrigger,
         },
         rules::{evaluate, Measurement, Reason, Verdict},
         task_store::{
-            GuardScope, LedgerRow, LedgerStatus, PendingPayload, PendingRow, StoredMeasurement,
-            TaskStore, LEASE_SECS,
+            GuardScope, LedgerRow, LedgerStatus, PendingPayload, PendingRow, PendingState,
+            StoredMeasurement, TaskStore, LEASE_SECS,
         },
     },
     state::AppState,
@@ -645,16 +645,69 @@ impl TaskRunner for RealTaskRunner {
             return;
         };
         let now = crate::schedule::now_epoch();
+        let parent_kind = queue
+            .parent_snapshot(run_id, now)
+            .map(|snapshot| snapshot.kind);
         let report = crate::quality::commit::commit_parent(&state, run_id, now).await;
-        match report.disposition {
+        let finished = match report.disposition {
             TaskDisposition::Done => {
-                queue.finish_parent(run_id, ParentState::Done, report.stats, now);
+                queue.finish_parent(run_id, ParentState::Done, report.stats.clone(), now)
             }
             TaskDisposition::Failed => {
-                queue.finish_parent(run_id, ParentState::Failed, report.stats, now);
+                queue.finish_parent(run_id, ParentState::Failed, report.stats.clone(), now)
             }
-            _ => {}
+            _ => false,
+        };
+        if !finished {
+            return;
         }
+        write_parent_meta(&state, run_id, parent_kind, &report.stats, now);
+    }
+}
+
+/// 父运行终态后的元数据写入。
+fn write_parent_meta(
+    state: &AppState,
+    run_id: &str,
+    kind: Option<ParentKind>,
+    stats: &TaskStats,
+    now: i64,
+) {
+    let summary = serde_json::json!({
+        "tested": stats.tested,
+        "admitted": stats.admitted,
+        "removed": stats.removed,
+        "rejected": stats.rejected,
+        "skipped": stats.skipped,
+        "hidden": stats.hidden,
+        "real_probes": stats.real_probes,
+        "cache_reused": stats.cache_reused,
+        "host_reused": stats.host_reused,
+        "bytes": stats.bytes,
+    });
+    match kind {
+        Some(ParentKind::Periodic) => {
+            let _ = state
+                .quality_store
+                .meta_set("last_run_at", &now.to_string());
+            let config = state.snapshot();
+            if let Some(next) = crate::quality::schedule::next_run_at(&config, now, now) {
+                let _ = state
+                    .quality_store
+                    .meta_set("next_run_at", &next.to_string());
+            }
+            let _ = state.quality_store.meta_set("last_run_id", run_id);
+            let _ = state
+                .quality_store
+                .meta_set("last_run_summary", &summary.to_string());
+        }
+        Some(ParentKind::Manual) => {
+            let _ = state.quality_store.meta_set("last_run_id", run_id);
+            let _ = state
+                .quality_store
+                .meta_set("last_run_summary", &summary.to_string());
+        }
+        Some(ParentKind::SyntheticRetryAll) | None => {}
     }
 }
 
@@ -710,6 +763,11 @@ pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> 
     let started = Instant::now();
     let task = dispatched.task;
     let now = crate::schedule::now_epoch();
+    if let SlotKey::Source(source_id) = &task.slot {
+        if !source_id.is_empty() {
+            state.sources.set_gate_phase(source_id, "gating", now);
+        }
+    }
     let mut report = match task.kind {
         TaskKind::AdmissionSync | TaskKind::AdmissionRetry => {
             execute_admission(state, &task, now).await
@@ -717,7 +775,52 @@ pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> 
         TaskKind::Detect => execute_detect(state, &task, now).await,
     };
     report.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    update_source_gate_after_task(state, &task, &report, crate::schedule::now_epoch());
     report
+}
+
+/// 源任务结束后按待决与队列状态写门控终态。
+fn update_source_gate_after_task(state: &AppState, task: &Task, report: &TaskReport, now: i64) {
+    let SlotKey::Source(source_id) = &task.slot else {
+        return;
+    };
+    if source_id.is_empty() || report.disposition == TaskDisposition::Yielded {
+        return;
+    }
+    if report.disposition == TaskDisposition::Superseded {
+        state.sources.set_gate_phase(source_id, "cancelled", now);
+        return;
+    }
+    if report.disposition == TaskDisposition::Failed {
+        state.sources.set_gate_phase(source_id, "paused", now);
+        return;
+    }
+    let pending = state
+        .task_store
+        .pending_for_source(source_id)
+        .unwrap_or_default();
+    if pending
+        .iter()
+        .any(|row| row.state == PendingState::Held || row.attempts > 0)
+    {
+        state.sources.set_gate_phase(source_id, "paused", now);
+        return;
+    }
+    if !pending.is_empty() {
+        state.sources.set_gate_phase(source_id, "queued", now);
+        return;
+    }
+    let has_queued = state
+        .quality_queue
+        .snapshot(now)
+        .slots
+        .iter()
+        .any(|slot| slot.slot == task.slot && slot.queued > 0);
+    if has_queued {
+        state.sources.set_gate_phase(source_id, "queued", now);
+    } else {
+        state.sources.set_gate_phase(source_id, "done", now);
+    }
 }
 
 async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> TaskReport {
@@ -1781,6 +1884,13 @@ pub async fn probe_task(
         }
         processed = next_processed;
         batch_index += 1;
+        if let SlotKey::Source(source_id) = &ctx.slot {
+            if !source_id.is_empty() {
+                state
+                    .sources
+                    .set_gate_progress(source_id, processed, items.len(), batch_now);
+            }
+        }
         let post = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
         if post != StopReason::Done {
             stop = post;
@@ -3557,5 +3667,602 @@ http://up/new.m3u8\n";
                 .len(),
             1
         );
+    }
+
+    struct DetectFixture {
+        state: Arc<AppState>,
+        dir: std::path::PathBuf,
+        now: i64,
+    }
+
+    impl DetectFixture {
+        fn new(config: Config) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("tvb-detect-worker-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("建临时目录");
+            let mut config = config;
+            config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+            let state = Arc::new(
+                AppState::new(
+                    dir.join("tvb.db"),
+                    config,
+                    Arc::new(crate::logging::RingBuffer::default()),
+                )
+                .expect("创建测试状态"),
+            );
+            let now = crate::schedule::now_epoch();
+            Self { state, dir, now }
+        }
+
+        fn tx<T>(
+            &self,
+            run: impl FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T>,
+        ) -> anyhow::Result<T> {
+            let mut conn = self
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let tx = conn.transaction()?;
+            let value = run(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        }
+
+        fn seed_source_state(
+            &self,
+            source_id: &str,
+            incarnation: &str,
+            generation: u64,
+        ) -> crate::quality::task_store::SourceState {
+            let config = self.state.snapshot();
+            let source = config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| source.id == source_id)
+                .expect("测试源存在");
+            let row = crate::quality::task_store::SourceState {
+                source_id: source_id.to_string(),
+                incarnation: incarnation.to_string(),
+                generation,
+                plan_hash: identity::plan_hash(&config, source),
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: self.now,
+            };
+            let clone = row.clone();
+            self.tx(|tx| TaskStore::put_source_state_tx(tx, &clone))
+                .expect("写入源状态");
+            row
+        }
+
+        fn put_result(&self, result: &crate::quality::store::QualityResult) {
+            let result = result.clone();
+            self.tx(|tx| self.state.quality_store.upsert_many_tx(tx, &[result]))
+                .expect("写入结果");
+        }
+
+        fn result(&self, key: &str) -> Option<crate::quality::store::QualityResult> {
+            self.state.quality_store.get(key).expect("查询结果")
+        }
+
+        fn meta(&self, key: &str) -> Option<String> {
+            self.state.quality_store.meta_get(key).expect("查询元数据")
+        }
+    }
+
+    impl Drop for DetectFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn detect_config() -> Config {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = true;
+        config.quality.probe_mode = "reachability".into();
+        config.quality.schedule = "interval".into();
+        config.quality.interval_hours = 6;
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config
+    }
+
+    fn detect_group(gid: &str, source_id: &str, cid: &str, key: &str, url: &str) -> Group {
+        Group {
+            id: gid.into(),
+            name: gid.into(),
+            origin: "sync".into(),
+            source_id: source_id.into(),
+            source_group: gid.into(),
+            channels: vec![Channel {
+                id: cid.into(),
+                name: cid.into(),
+                url: url.into(),
+                source_id: source_id.into(),
+                source_key: key.into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        }
+    }
+
+    fn periodic_parent(
+        run_id: &str,
+        scope: crate::quality::state::RunScope,
+        now: i64,
+    ) -> crate::quality::queue::ParentRun {
+        crate::quality::queue::ParentRun {
+            run_id: run_id.to_string(),
+            trigger: crate::quality::engine::RunTrigger::Schedule,
+            scope,
+            kind: crate::quality::queue::ParentKind::Periodic,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            children: std::collections::BTreeMap::new(),
+            stats: TaskStats::default(),
+            bypass_cache: false,
+            include_not_due: false,
+            measure_only: false,
+        }
+    }
+
+    async fn run_parent_children(
+        fixture: &DetectFixture,
+        parent: crate::quality::queue::ParentRun,
+        slots: Vec<SlotKey>,
+    ) -> (String, crate::quality::queue::ParentSnapshot) {
+        let queue = fixture.state.quality_queue.clone();
+        let run_id = parent.run_id.clone();
+        queue.register_parent(parent, slots, fixture.now);
+        let mut ready = false;
+        for _ in 0..8 {
+            let Some(dispatched) = queue.try_dispatch(fixture.now) else {
+                break;
+            };
+            let report = execute_task(&fixture.state, dispatched).await;
+            let task_id = report.task_id.clone();
+            let generation = report.generation;
+            let outcome = queue.finish(&task_id, generation, report, fixture.now);
+            if let Some(parent_id) = outcome.parent_ready.as_deref() {
+                assert_eq!(parent_id, run_id);
+                let runner = RealTaskRunner {
+                    state: Arc::downgrade(&fixture.state),
+                };
+                runner.after_finish(&outcome, &queue).await;
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "父运行应在子任务完成后就绪");
+        let snapshot = queue
+            .parent_snapshot(&run_id, fixture.now)
+            .expect("父运行快照");
+        (run_id, snapshot)
+    }
+
+    fn install_prober(fixture: &DetectFixture, prober: Arc<dyn Prober>) {
+        fixture.state.prober.store(Arc::new(prober));
+    }
+
+    struct UnreachableProber;
+
+    #[async_trait::async_trait]
+    impl Prober for UnreachableProber {
+        async fn probe(&self, _state: &Arc<AppState>, request: ProbeRequest) -> CandidateOutcome {
+            CandidateOutcome {
+                candidate: request.candidate,
+                measurement: Measurement {
+                    reachable: false,
+                    probe_error: false,
+                    http_status: None,
+                    delay_ms: None,
+                    speed_mib: None,
+                    width: None,
+                    height: None,
+                    error: Some("连接失败".into()),
+                },
+                verdict: Verdict {
+                    ok: false,
+                    reachable: false,
+                    reason: Reason::Unreachable,
+                },
+                bytes: 0,
+                duration_ms: 1,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_source_detect_parent_commits_once_and_marks_done() {
+        let mut config = detect_config();
+        config
+            .groups
+            .push(detect_group("g1", "s1", "c1", "k1", "http://up/c1.m3u8"));
+        let fixture = DetectFixture::new(config);
+        fixture.seed_source_state("s1", "inc", 1);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let slot = SlotKey::Source("s1".into());
+        let (run_id, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(
+                &run_id,
+                crate::quality::state::RunScope::Source("s1".into()),
+                fixture.now,
+            ),
+            vec![slot],
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(snapshot.stats.admitted, 1, "单个子任务只提交一次");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let result = fixture.result("sync:s1:k1").expect("物化频道结果");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.scope, "sync");
+        let last_run = fixture
+            .meta("last_run_at")
+            .expect("周期写入 last_run_at")
+            .parse::<i64>()
+            .expect("时间戳");
+        assert!(last_run >= fixture.now);
+        let config = fixture.state.snapshot();
+        let next = crate::quality::schedule::next_run_at(&config, last_run, last_run)
+            .expect("下一次运行时间");
+        assert_eq!(
+            fixture.meta("next_run_at").as_deref(),
+            Some(next.to_string().as_str())
+        );
+        assert_eq!(
+            fixture.meta("last_run_id").as_deref(),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            fixture
+                .state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|status| status.gate_phase.as_str()),
+            Some("done"),
+            "源任务结束后无 pending 且无排队任务时写 done"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_parent_commit_does_not_touch_periodic_meta() {
+        let mut config = detect_config();
+        config
+            .groups
+            .push(detect_group("g1", "s1", "c1", "k1", "http://up/c1.m3u8"));
+        let fixture = DetectFixture::new(config);
+        fixture.seed_source_state("s1", "inc", 1);
+        fixture
+            .state
+            .quality_store
+            .meta_set("last_run_at", "111")
+            .expect("写 last_run_at");
+        fixture
+            .state
+            .quality_store
+            .meta_set("next_run_at", "222")
+            .expect("写 next_run_at");
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("q-{}", uuid::Uuid::new_v4());
+        let parent = crate::quality::queue::ParentRun {
+            run_id: run_id.clone(),
+            trigger: crate::quality::engine::RunTrigger::Manual,
+            scope: crate::quality::state::RunScope::Source("s1".into()),
+            kind: crate::quality::queue::ParentKind::Manual,
+            state: ParentState::Queued,
+            cancel: CancelFlag::new(),
+            created_at: fixture.now,
+            started_at: None,
+            finished_at: None,
+            children: std::collections::BTreeMap::new(),
+            stats: TaskStats::default(),
+            bypass_cache: true,
+            include_not_due: true,
+            measure_only: false,
+        };
+        let (run_id, snapshot) =
+            run_parent_children(&fixture, parent, vec![SlotKey::Source("s1".into())]).await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(
+            fixture.result("sync:s1:k1").expect("结果").action,
+            "admitted"
+        );
+        assert_eq!(
+            fixture.meta("last_run_id").as_deref(),
+            Some(run_id.as_str())
+        );
+        let summary: serde_json::Value =
+            serde_json::from_str(&fixture.meta("last_run_summary").expect("运行摘要"))
+                .expect("摘要 JSON");
+        assert_eq!(summary["tested"], 1);
+        assert_eq!(summary["admitted"], 1);
+        assert_eq!(fixture.meta("last_run_at").as_deref(), Some("111"));
+        assert_eq!(fixture.meta("next_run_at").as_deref(), Some("222"));
+    }
+
+    #[tokio::test]
+    async fn quality_disabled_manual_measure_only_skips_sync_results() {
+        let mut config = detect_config();
+        config.quality.enabled = false;
+        config
+            .groups
+            .push(detect_group("g1", "s1", "c1", "k1", "http://up/c1.m3u8"));
+        config.groups.push(Group {
+            id: "gm".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "m1".into(),
+                name: "手动频道".into(),
+                url: "http://up/m1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = DetectFixture::new(config);
+        fixture.seed_source_state("s1", "inc", 1);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let before = serde_json::to_value(fixture.state.snapshot().as_ref()).expect("配置快照");
+        let enqueue = crate::quality::schedule::enqueue_manual_run(
+            &fixture.state,
+            crate::quality::state::RunScope::All,
+            true,
+        )
+        .expect("手动只测测量入队");
+        assert!(enqueue.measure_only);
+        assert!(enqueue.bypass_cache);
+        assert_eq!(enqueue.position, 0);
+        assert_eq!(enqueue.queued, 0);
+        let queue = fixture.state.quality_queue.clone();
+        let mut ready = false;
+        for _ in 0..4 {
+            let Some(dispatched) = queue.try_dispatch(fixture.now) else {
+                break;
+            };
+            let report = execute_task(&fixture.state, dispatched).await;
+            let task_id = report.task_id.clone();
+            let generation = report.generation;
+            let outcome = queue.finish(&task_id, generation, report, fixture.now);
+            if let Some(parent_id) = outcome.parent_ready.as_deref() {
+                assert_eq!(parent_id, enqueue.run_id);
+                let runner = RealTaskRunner {
+                    state: Arc::downgrade(&fixture.state),
+                };
+                runner.after_finish(&outcome, &queue).await;
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "手动父运行应完成");
+        assert_eq!(
+            queue
+                .parent_snapshot(&enqueue.run_id, fixture.now)
+                .expect("父运行")
+                .state,
+            ParentState::Done
+        );
+        assert!(
+            fixture.result("sync:s1:k1").is_none(),
+            "质量关闭时同步频道只测量，不写结果"
+        );
+        let manual = fixture.result("channel:gm/m1").expect("手动频道结果");
+        assert_eq!(manual.action, "kept");
+        assert_eq!(manual.scope, "manual");
+        assert!(
+            fixture.state.quality.get("gm", "m1").is_some(),
+            "手动频道更新内存状态"
+        );
+        let after = serde_json::to_value(fixture.state.snapshot().as_ref()).expect("配置快照");
+        assert_eq!(before, after, "measure_only 不得改配置");
+    }
+
+    fn materialized_group(gid: &str, source_id: &str, cid: &str, key: &str, url: &str) -> Group {
+        detect_group(gid, source_id, cid, key, url)
+    }
+
+    fn removal_paused_result(
+        config: &Config,
+        group: &Group,
+        channel: &Channel,
+        guard_scope: &str,
+        attempts: u32,
+        now: i64,
+    ) -> crate::quality::store::QualityResult {
+        let probe = ProbeSignature::from_config(config, false);
+        let rules = crate::quality::rules::effective_rules(config, group, channel);
+        crate::quality::store::QualityResult {
+            key: format!("sync:{}:{}", channel.source_id, channel.source_key),
+            scope: "sync".into(),
+            source_id: channel.source_id.clone(),
+            source_key: channel.source_key.clone(),
+            gid: group.id.clone(),
+            cid: channel.id.clone(),
+            name: channel.name.clone(),
+            target_group: group.name.clone(),
+            url_hash: url_hash_hex(&channel.url),
+            action: "removal_paused".into(),
+            reason: "unreachable".into(),
+            ok: false,
+            checked_at: now - 100,
+            next_check_at: now - 10,
+            rule_hash: rule_hash(&rules, &probe),
+            measured_at: now - 100,
+            source_generation: 1,
+            attempts,
+            guard_scope: guard_scope.into(),
+            ..crate::quality::store::QualityResult::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_removal_paused_is_retried_under_original_guard_scope() {
+        let mut config = detect_config();
+        config.quality.guard_enabled = true;
+        config.quality.min_remove_count = 1;
+        config.quality.max_remove_ratio = 0.5;
+        config.playlist.sources.push(PlaylistSource {
+            id: "s2".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config.groups.push(materialized_group(
+            "g1",
+            "s1",
+            "c1",
+            "k1",
+            "http://up/c1.m3u8",
+        ));
+        config.groups.push(materialized_group(
+            "g2",
+            "s2",
+            "c2",
+            "k2",
+            "http://up/c2.m3u8",
+        ));
+        let fixture = DetectFixture::new(config);
+        fixture.seed_source_state("s1", "inc1", 1);
+        fixture.seed_source_state("s2", "inc2", 1);
+        let config = fixture.state.snapshot();
+        let group1 = config.group("g1").expect("g1").clone();
+        let channel1 = group1.channels[0].clone();
+        let group2 = config.group("g2").expect("g2").clone();
+        let channel2 = group2.channels[0].clone();
+        fixture.put_result(&removal_paused_result(
+            &config,
+            &group1,
+            &channel1,
+            "source",
+            1,
+            fixture.now,
+        ));
+        fixture.put_result(&removal_paused_result(
+            &config,
+            &group2,
+            &channel2,
+            "all",
+            1,
+            fixture.now,
+        ));
+        let work = crate::quality::schedule::build_detect_work(
+            &fixture.state,
+            &config,
+            &crate::quality::state::RunScope::Source("s1".into()),
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("源检测工作项");
+        let keys: Vec<&str> = work
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert!(
+            keys.contains(&"sync:s1:k1"),
+            "source guard 结果由源检测重试"
+        );
+        assert!(
+            !keys.contains(&"sync:s2:k2"),
+            "all guard 结果不得由源检测重试"
+        );
+        let work_s2 = crate::quality::schedule::build_detect_work(
+            &fixture.state,
+            &config,
+            &crate::quality::state::RunScope::Source("s2".into()),
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("s2 源检测工作项");
+        assert!(work_s2
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .all(|item| item.candidate.key != "sync:s2:k2"));
+        let work_all = crate::quality::schedule::build_detect_work(
+            &fixture.state,
+            &config,
+            &crate::quality::state::RunScope::All,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("全部检测工作项");
+        let all_keys: Vec<&str> = work_all
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert!(all_keys.contains(&"sync:s1:k1"));
+        assert!(all_keys.contains(&"sync:s2:k2"));
+
+        install_prober(&fixture, Arc::new(UnreachableProber));
+        let source_run = format!("run-source-{}", uuid::Uuid::new_v4());
+        let (_, source_snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(
+                &source_run,
+                crate::quality::state::RunScope::Source("s1".into()),
+                fixture.now,
+            ),
+            vec![SlotKey::Source("s1".into())],
+        )
+        .await;
+        assert_eq!(source_snapshot.state, ParentState::Done);
+        let source_result = fixture.result("sync:s1:k1").expect("源重试结果");
+        assert_eq!(source_result.action, "removal_paused");
+        assert_eq!(source_result.guard_scope, "source");
+        assert_eq!(source_result.attempts, 2);
+        assert!(source_result.next_check_at > fixture.now);
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.id == "c1"));
+
+        let all_run = format!("run-all-{}", uuid::Uuid::new_v4());
+        let (_, all_snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(&all_run, crate::quality::state::RunScope::All, fixture.now),
+            vec![SlotKey::Source("s2".into())],
+        )
+        .await;
+        assert_eq!(all_snapshot.state, ParentState::Done);
+        let all_result = fixture.result("sync:s2:k2").expect("全局重试结果");
+        assert_eq!(all_result.action, "removal_paused");
+        assert_eq!(all_result.guard_scope, "all");
+        assert_eq!(all_result.attempts, 2);
+        assert!(all_result.next_check_at > fixture.now);
+        assert!(fixture
+            .state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .any(|channel| channel.id == "c2"));
     }
 }
