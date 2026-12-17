@@ -1114,7 +1114,7 @@ pub struct QualityCfg {
     pub worker_count: u32,
     /// 队列回滚开关。默认开启队列准入。
     pub queue_enabled: bool,
-    /// 测量缓存开关。缓存阶段验收通过后默认改为 true。
+    /// 测量缓存开关。默认 true。
     pub probe_cache_enabled: bool,
     /// 正缓存窗口（秒）。0 表示关闭。
     pub probe_cache_ttl_secs: u64,
@@ -1163,7 +1163,7 @@ impl Default for QualityCfg {
             concurrency: 2,
             worker_count: 2,
             queue_enabled: true,
-            probe_cache_enabled: false,
+            probe_cache_enabled: true,
             probe_cache_ttl_secs: 120,
             probe_cache_max_entries: 2048,
             speed_timeout_secs: 10,

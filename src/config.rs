@@ -911,12 +911,12 @@ mod tests {
     #[test]
     fn probe_cache_config_defaults_and_bounds() {
         let config = Config::default();
-        assert!(!config.quality.probe_cache_enabled);
+        assert!(config.quality.probe_cache_enabled);
         assert_eq!(config.quality.probe_cache_ttl_secs, 120);
         assert_eq!(config.quality.probe_cache_max_entries, 2048);
         let legacy: crate::config::model::QualityCfg =
             serde_json::from_str("{}").expect("旧配置缺字段用默认值");
-        assert!(!legacy.probe_cache_enabled);
+        assert!(legacy.probe_cache_enabled);
         assert_eq!(legacy.probe_cache_ttl_secs, 120);
         assert_eq!(legacy.probe_cache_max_entries, 2048);
         for (ttl, ok) in [(0u64, true), (600, true), (601, false)] {

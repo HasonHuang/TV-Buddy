@@ -10,6 +10,7 @@ use crate::{
     config::model::{Config, PlaylistSource, QualityOverride},
     quality::{
         admission::{candidate_rules, rule_hash, url_hash_hex, ProbeSignature},
+        cache::ProbeCacheKey,
         exempt,
         identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
         rules::{effective_rules, EffectiveRules},
@@ -39,8 +40,10 @@ pub struct HookEffects {
     pub cancel_manual_channels: Vec<(String, String)>,
     pub reconfigure_workers: bool,
     pub reconfigure_runtime: bool,
-    /// Plan 2 使用。
+    /// 关闭缓存、ttl=0、关闭质量、队列回滚或全量替换等需递增缓存代次。
     pub cache_epoch_bump: bool,
+    /// 按源清理时收集到的可定位探测缓存 key。
+    pub cache_remove_keys: Vec<ProbeCacheKey>,
 }
 
 /// 两份配置的序列化内容是否一致。用于快速跳过无变更编辑。
@@ -91,6 +94,12 @@ pub fn apply_config_effects(
     }
     let probe_changed = ProbeSignature::from_config(ctx.old, ctx.ffprobe_ready)
         != ProbeSignature::from_config(ctx.new, ctx.ffprobe_ready);
+    let queue_rollback = ctx.old.quality.queue_enabled && !ctx.new.quality.queue_enabled;
+    let quality_disabled = ctx.old.quality.enabled && !ctx.new.quality.enabled;
+    let cache_disabled =
+        ctx.old.quality.probe_cache_enabled && !ctx.new.quality.probe_cache_enabled;
+    let cache_zero_ttl =
+        ctx.new.quality.probe_cache_ttl_secs == 0 && ctx.old.quality.probe_cache_ttl_secs != 0;
     let mut effects = HookEffects {
         reconfigure_workers: ctx.old.quality.worker_count != ctx.new.quality.worker_count
             || ctx.old.quality.concurrency != ctx.new.quality.concurrency,
@@ -98,6 +107,7 @@ pub fn apply_config_effects(
             || ctx.old.quality.concurrency != ctx.new.quality.concurrency
             || ctx.old.quality.probe_concurrency != ctx.new.quality.probe_concurrency
             || ctx.old.quality.ffprobe_sample_kb != ctx.new.quality.ffprobe_sample_kb,
+        cache_epoch_bump: cache_disabled || cache_zero_ttl || quality_disabled || queue_rollback,
         ..HookEffects::default()
     };
 
@@ -138,8 +148,6 @@ pub fn apply_config_effects(
         }
     }
 
-    let queue_rollback = ctx.old.quality.queue_enabled && !ctx.new.quality.queue_enabled;
-    let quality_disabled = ctx.old.quality.enabled && !ctx.new.quality.enabled;
     let quality_enabled = !ctx.old.quality.enabled && ctx.new.quality.enabled;
     let normal_quality = ctx.old.quality.enabled && ctx.new.quality.enabled && !queue_rollback;
     let global_rules_changed = ctx.old.quality.rules != ctx.new.quality.rules
@@ -215,6 +223,15 @@ pub fn apply_config_effects(
                 TaskStore::clear_source_ledger_tx(tx, &plan.source_id)?;
                 TaskStore::delete_source_state_tx(tx, &plan.source_id)?;
                 push_cancelled(&mut effects.cancelled_sources, &plan.source_id);
+                if let Some(old_source) = old_sources.get(&plan.source_id) {
+                    collect_source_cache_keys(
+                        &mut effects,
+                        ctx.old,
+                        old_source,
+                        &plan.pending_rows,
+                        ctx.ffprobe_ready,
+                    );
+                }
             }
             BaseKind::New => {
                 let plan_hash = new_plan_hashes
@@ -235,6 +252,15 @@ pub fn apply_config_effects(
                 TaskStore::clear_source_ledger_tx(tx, &plan.source_id)?;
                 clear_recovery_tx(tx, &plan.source_id)?;
                 push_cancelled(&mut effects.cancelled_sources, &plan.source_id);
+                if let Some(old_source) = old_sources.get(&plan.source_id) {
+                    collect_source_cache_keys(
+                        &mut effects,
+                        ctx.old,
+                        old_source,
+                        &plan.pending_rows,
+                        ctx.ffprobe_ready,
+                    );
+                }
             }
             BaseKind::UrlReplaced => {
                 TaskStore::clear_source_pending_tx(tx, &plan.source_id)?;
@@ -314,6 +340,15 @@ pub fn apply_config_effects(
                 }
                 if plan.exempt.active {
                     apply_bump_tx(tx, &plan.source_id, &plan_hash, false, now, &mut bumped)?;
+                    if let Some(old_source) = old_sources.get(&plan.source_id) {
+                        collect_source_cache_keys(
+                            &mut effects,
+                            ctx.old,
+                            old_source,
+                            &plan.pending_rows,
+                            ctx.ffprobe_ready,
+                        );
+                    }
                     for row in &plan.exempt.restored_rows {
                         TaskStore::delete_pending_tx(tx, row.id)?;
                     }
@@ -391,6 +426,89 @@ pub fn apply_post_commit(state: &AppState, effects: &HookEffects, config: &Confi
     }
     if effects.reconfigure_runtime {
         state.probe_runtime.reconfigure(config);
+    }
+    apply_cache_effects(&state.probe_cache, effects, config);
+}
+
+/// 把配置变更联动应用到进程级探测缓存。
+///
+/// 先按新配置调整开关、TTL 与容量；若钩子要求递增代次但 configure 未清空
+/// （例如队列回滚或全量替换），再清空并递增一次。
+pub(crate) fn apply_cache_effects(
+    cache: &crate::quality::cache::ProbeCache,
+    effects: &HookEffects,
+    config: &Config,
+) {
+    let enabled = config.quality.probe_cache_enabled && config.quality.enabled;
+    let bumped_by_configure = cache.configure(
+        enabled,
+        config.quality.probe_cache_ttl_secs,
+        config.quality.probe_cache_max_entries,
+    );
+    let epoch_bumped = if effects.cache_epoch_bump && !bumped_by_configure {
+        cache.clear_and_bump_epoch();
+        true
+    } else {
+        bumped_by_configure
+    };
+    if epoch_bumped {
+        tracing::info!(epoch = cache.epoch(), "探测缓存代次递增");
+    }
+    if !effects.cache_remove_keys.is_empty() {
+        let removed = cache.remove_keys(&effects.cache_remove_keys);
+        tracing::debug!(
+            keys = effects.cache_remove_keys.len(),
+            removed,
+            "按配置变更清理探测缓存条目"
+        );
+    }
+}
+
+/// 收集源老化条目的可定位缓存 key：物化频道与 pending 载荷 URL。
+fn collect_source_cache_keys(
+    effects: &mut HookEffects,
+    config: &Config,
+    source: &PlaylistSource,
+    pending_rows: &[PendingRow],
+    ffprobe_ready: bool,
+) {
+    for group in &config.groups {
+        for channel in &group.channels {
+            if channel.source_id != source.id {
+                continue;
+            }
+            let candidate =
+                crate::quality::commit::materialized_candidate(config, source, group, channel);
+            if let Some(key) = crate::quality::gate::probe_cache_key_for_candidate(
+                config,
+                &candidate,
+                ffprobe_ready,
+                true,
+            ) {
+                effects.cache_remove_keys.push(key);
+            }
+        }
+    }
+    for row in pending_rows {
+        if row.source_id != source.id || row.payload_version != PENDING_PAYLOAD_VERSION {
+            continue;
+        }
+        let Some(payload) = pending_payload(row) else {
+            continue;
+        };
+        let Ok(Some(candidate)) =
+            crate::quality::worker::pending_candidate(config, source, row, &payload)
+        else {
+            continue;
+        };
+        if let Some(key) = crate::quality::gate::probe_cache_key_for_candidate(
+            config,
+            &candidate,
+            ffprobe_ready,
+            false,
+        ) {
+            effects.cache_remove_keys.push(key);
+        }
     }
 }
 
@@ -1167,6 +1285,7 @@ fn reenable_quality_tx(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use rusqlite::Transaction;
     use serde_json::Value;
@@ -1177,12 +1296,17 @@ mod tests {
         db::{self, SharedConn},
         quality::{
             admission::{rule_hash, url_hash_hex, ProbeSignature},
+            cache::{
+                probe_cache_key, CacheLookup, CachedProbe, Capabilities, ProbeCache, ProbeCacheKey,
+                ProbeKeyInputs,
+            },
             identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
+            probe::{ProbeLimits, ProbeMode},
             rules::effective_rules,
             store::{QualityResult, QualityStore},
             task_store::{
                 GuardScope, LedgerRow, LedgerStatus, NewPending, PendingPayload, PendingRow,
-                PendingState, SourceState, TaskStore,
+                PendingState, SourceState, StoredMeasurement, TaskStore,
             },
             worker::{self, AdmissionWork},
         },
@@ -1196,6 +1320,7 @@ mod tests {
         conn: SharedConn,
         task_store: TaskStore,
         results: QualityStore,
+        cache: ProbeCache,
     }
 
     impl Fixture {
@@ -1210,6 +1335,7 @@ mod tests {
                 conn,
                 task_store,
                 results,
+                cache: ProbeCache::new(),
             }
         }
 
@@ -1269,6 +1395,7 @@ mod tests {
             )
             .expect("执行钩子");
             tx.commit().expect("提交事务");
+            apply_cache_effects(&self.cache, &effects, new);
             effects
         }
 
@@ -1553,6 +1680,77 @@ mod tests {
         }
     }
 
+    fn cached_probe() -> CachedProbe {
+        CachedProbe {
+            measurement: StoredMeasurement {
+                reachable: true,
+                probe_error: false,
+                error: None,
+                http_status: Some(200),
+                delay_ms: Some(12),
+                speed_mib: Some(4.0),
+                width: None,
+                height: None,
+                bytes: 1024,
+                complete: true,
+            },
+            mode: ProbeMode::Speed,
+            capabilities: Capabilities::required(ProbeMode::Speed, false),
+            measured_at: 1_700_000_000,
+            complete: true,
+        }
+    }
+
+    fn cache_key_n(n: usize) -> ProbeCacheKey {
+        let limits = ProbeLimits::for_test();
+        let url = format!("http://a/{n}");
+        probe_cache_key(&ProbeKeyInputs {
+            actual_url: &url,
+            resolver_fingerprint: "r0",
+            mode: ProbeMode::Speed,
+            ffprobe_executed: false,
+            ffprobe_ready: false,
+            max_resolution_px: None,
+            limits: &limits,
+            headers: &[],
+            proxy_identity: "direct",
+        })
+    }
+
+    fn channel_cache_key(
+        config: &Config,
+        source_id: &str,
+        gid: &str,
+        cid: &str,
+    ) -> Option<ProbeCacheKey> {
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == source_id)?;
+        let group = config.groups.iter().find(|group| group.id == gid)?;
+        let channel = group.channels.iter().find(|channel| channel.id == cid)?;
+        let candidate =
+            crate::quality::commit::materialized_candidate(config, source, group, channel);
+        crate::quality::gate::probe_cache_key_for_candidate(config, &candidate, false, true)
+    }
+
+    fn pending_cache_key(
+        config: &Config,
+        source_id: &str,
+        row: &PendingRow,
+    ) -> Option<ProbeCacheKey> {
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == source_id)?;
+        let payload: PendingPayload = serde_json::from_str(&row.payload).ok()?;
+        let candidate =
+            crate::quality::worker::pending_candidate(config, source, row, &payload).ok()??;
+        crate::quality::gate::probe_cache_key_for_candidate(config, &candidate, false, false)
+    }
+
     fn channel_keys(config: &Config, source_id: &str) -> Vec<String> {
         config
             .groups
@@ -1580,6 +1778,7 @@ mod tests {
             && !effects.reconfigure_workers
             && !effects.reconfigure_runtime
             && !effects.cache_epoch_bump
+            && effects.cache_remove_keys.is_empty()
     }
 
     #[test]
@@ -2776,5 +2975,249 @@ mod tests {
         assert_eq!(fixture.state("s1").unwrap(), state);
         assert_eq!(fixture.pending("s1"), before_pending);
         assert!(fixture.ledger("s1", "inc-s1", "fp-s1").is_some());
+    }
+
+    #[tokio::test]
+    async fn disabling_cache_or_zero_ttl_clears_entries_and_bumps_epoch() {
+        for scenario in ["disable_cache", "zero_ttl"] {
+            let mut old = base_config();
+            old.quality.probe_cache_enabled = true;
+            old.quality.probe_cache_ttl_secs = 120;
+            old.quality.probe_cache_max_entries = 2048;
+            let fixture = Fixture::new();
+            assert!(!fixture.cache.configure(true, 120, 2048));
+            let key = channel_cache_key(&old, "s1", "g1", "c1").expect("构造缓存 key");
+            let now = Instant::now();
+            assert!(fixture
+                .cache
+                .put(key.clone(), cached_probe(), now, fixture.cache.epoch()));
+            let before = fixture.cache.epoch();
+
+            let mut new = old.clone();
+            match scenario {
+                "disable_cache" => new.quality.probe_cache_enabled = false,
+                _ => new.quality.probe_cache_ttl_secs = 0,
+            }
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+            assert!(effects.cache_epoch_bump, "{scenario}: 需递增缓存代次");
+            assert_eq!(fixture.cache.stats().entries, 0, "{scenario}: 清空条目");
+            assert_eq!(
+                fixture.cache.epoch(),
+                before + 1,
+                "{scenario}: epoch 递增一次"
+            );
+            assert!(
+                matches!(
+                    fixture.cache.get(&key, now, fixture.cache.epoch()),
+                    CacheLookup::Miss
+                ),
+                "{scenario}: 旧条目已清除"
+            );
+
+            let mut restored = new.clone();
+            restored.quality.probe_cache_enabled = true;
+            restored.quality.probe_cache_ttl_secs = 120;
+            let effects = fixture.apply(&new, &mut restored, ConfigWriteMode::Edit, NOW + 1);
+            assert!(
+                !effects.cache_epoch_bump,
+                "{scenario}: 重新开启不递增 epoch"
+            );
+            assert_eq!(fixture.cache.epoch(), before + 1);
+            assert_eq!(fixture.cache.stats().entries, 0);
+            assert!(
+                matches!(
+                    fixture.cache.get(&key, now, fixture.cache.epoch()),
+                    CacheLookup::Miss
+                ),
+                "{scenario}: 重新开启后旧条目不存在"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_off_or_queue_rollback_clears_cache_and_bumps_epoch() {
+        for scenario in ["quality_off", "queue_rollback"] {
+            let mut old = base_config();
+            old.quality.enabled = true;
+            old.quality.queue_enabled = true;
+            old.quality.probe_cache_enabled = true;
+            old.quality.probe_cache_ttl_secs = 120;
+            let fixture = Fixture::new();
+            assert!(!fixture.cache.configure(true, 120, 2048));
+            let key = channel_cache_key(&old, "s1", "g1", "c1").expect("构造缓存 key");
+            let now = Instant::now();
+            assert!(fixture
+                .cache
+                .put(key.clone(), cached_probe(), now, fixture.cache.epoch()));
+            let before = fixture.cache.epoch();
+
+            let mut new = old.clone();
+            match scenario {
+                "quality_off" => new.quality.enabled = false,
+                _ => new.quality.queue_enabled = false,
+            }
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+            assert!(effects.cache_epoch_bump, "{scenario}: 需递增缓存代次");
+            assert_eq!(fixture.cache.stats().entries, 0, "{scenario}: 清空条目");
+            assert_eq!(
+                fixture.cache.epoch(),
+                before + 1,
+                "{scenario}: epoch 递增一次"
+            );
+            assert!(
+                matches!(
+                    fixture.cache.get(&key, now, fixture.cache.epoch()),
+                    CacheLookup::Miss
+                ),
+                "{scenario}: 旧条目已清除"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shrinking_max_entries_trims_cache_immediately() {
+        let mut old = base_config();
+        old.quality.probe_cache_enabled = true;
+        old.quality.probe_cache_ttl_secs = 120;
+        old.quality.probe_cache_max_entries = 4;
+        let fixture = Fixture::new();
+        assert!(!fixture.cache.configure(true, 120, 4));
+        let now = Instant::now();
+        for n in 0..3 {
+            assert!(fixture
+                .cache
+                .put(cache_key_n(n), cached_probe(), now, fixture.cache.epoch()));
+        }
+        let epoch = fixture.cache.epoch();
+
+        let mut new = old.clone();
+        new.quality.probe_cache_max_entries = 2;
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+        assert!(!effects.cache_epoch_bump, "容量变化不递增 epoch");
+        assert_eq!(fixture.cache.epoch(), epoch);
+        assert_eq!(fixture.cache.stats().entries, 2, "立即裁剪到新上限");
+        assert_eq!(fixture.cache.stats().evicted, 1, "裁剪计入驱逐");
+    }
+
+    #[tokio::test]
+    async fn timeout_and_rule_edits_do_not_clear_cache_but_change_keys() {
+        for scenario in ["timeout", "rule"] {
+            let mut old = base_config();
+            old.quality.probe_cache_enabled = true;
+            old.quality.probe_cache_ttl_secs = 120;
+            if scenario == "rule" {
+                old.quality.rules.min_speed_mib = 0.0;
+            }
+            let fixture = Fixture::new();
+            assert!(!fixture.cache.configure(true, 120, 2048));
+            let old_key = channel_cache_key(&old, "s1", "g1", "c1").expect("旧 key");
+            let now = Instant::now();
+            assert!(fixture
+                .cache
+                .put(old_key.clone(), cached_probe(), now, fixture.cache.epoch()));
+            let epoch = fixture.cache.epoch();
+
+            let mut new = old.clone();
+            match scenario {
+                "timeout" => new.quality.timeout_secs += 5,
+                _ => new.quality.rules.min_speed_mib = 2.5,
+            }
+            let new_key = channel_cache_key(&new, "s1", "g1", "c1").expect("新 key");
+            assert_ne!(old_key, new_key, "{scenario}: 探测 key 改变");
+
+            let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+            assert!(!effects.cache_epoch_bump, "{scenario}: 不清空缓存");
+            assert_eq!(fixture.cache.stats().entries, 1, "{scenario}: 条目保留");
+            assert_eq!(fixture.cache.epoch(), epoch);
+            assert!(
+                matches!(
+                    fixture.cache.get(&old_key, now, fixture.cache.epoch()),
+                    CacheLookup::Hit(_)
+                ),
+                "{scenario}: 旧条目仍在缓存"
+            );
+            assert!(
+                matches!(
+                    fixture.cache.get(&new_key, now, fixture.cache.epoch()),
+                    CacheLookup::Miss
+                ),
+                "{scenario}: 新 key 不命中旧条目"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_source_does_not_clear_unrelated_cache_entries() {
+        let mut old = base_config();
+        old.groups.push(sync_group(
+            "g2",
+            "s2",
+            "新闻",
+            vec![sync_channel(
+                "s2",
+                "c2",
+                "k2",
+                "http://up/k2.m3u8",
+                "频道2",
+                "新闻",
+            )],
+        ));
+        old.quality.probe_cache_enabled = true;
+        old.quality.probe_cache_ttl_secs = 120;
+        let old_s1 = old.playlist.sources[0].clone();
+        let state_s1 = state_row("s1", "inc-s1", 1, &identity::plan_hash(&old, &old_s1));
+        let fixture = Fixture::new();
+        fixture.seed_state(&state_s1);
+        fixture.seed_pending(
+            "s1",
+            &[pending_new(&state_s1, "p1", "http://up/p1.m3u8", "体育", 1)],
+        );
+        let pending_row = fixture
+            .pending("s1")
+            .into_iter()
+            .next()
+            .expect("pending 行");
+        assert!(!fixture.cache.configure(true, 120, 2048));
+        let key_a = channel_cache_key(&old, "s1", "g1", "c1").expect("A 频道 key");
+        let key_pending_a = pending_cache_key(&old, "s1", &pending_row).expect("A pending key");
+        let key_b = channel_cache_key(&old, "s2", "g2", "c2").expect("B 频道 key");
+        let now = Instant::now();
+        let epoch = fixture.cache.epoch();
+        for key in [&key_a, &key_pending_a, &key_b] {
+            assert!(fixture
+                .cache
+                .put(key.clone(), cached_probe(), now, fixture.cache.epoch()));
+        }
+
+        let mut new = old.clone();
+        new.playlist.sources.retain(|source| source.id != "s1");
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+
+        assert!(!effects.cache_epoch_bump, "删除源不整体递增 epoch");
+        assert_eq!(fixture.cache.epoch(), epoch, "不整体清空缓存");
+        assert_eq!(fixture.cache.stats().entries, 1, "仅保留无关源条目");
+        assert!(
+            matches!(
+                fixture.cache.get(&key_b, now, fixture.cache.epoch()),
+                CacheLookup::Hit(_)
+            ),
+            "无关源 B 条目保留"
+        );
+        assert!(
+            matches!(
+                fixture.cache.get(&key_a, now, fixture.cache.epoch()),
+                CacheLookup::Miss
+            ),
+            "源 A 频道 key 被移除"
+        );
+        assert!(
+            matches!(
+                fixture
+                    .cache
+                    .get(&key_pending_a, now, fixture.cache.epoch()),
+                CacheLookup::Miss
+            ),
+            "源 A pending key 被移除"
+        );
     }
 }

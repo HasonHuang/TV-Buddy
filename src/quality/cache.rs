@@ -629,16 +629,21 @@ impl ProbeCache {
 
     /// 应用配置。
     ///
-    /// `enabled=false` 或 `ttl=0` 时清空条目与在途表并递增 epoch。
+    /// `enabled=false` 或 `ttl=0` 时：若缓存此前开启，或仍有条目/在途探测，
+    /// 清空并递增 epoch；已关闭状态下重复配置不再次递增。
     /// `max_entries` 缩小时立即裁剪最旧条目。返回本次是否递增了 epoch。
     pub fn configure(&self, enabled: bool, ttl_secs: u64, max_entries: usize) -> bool {
         let mut inner = self.lock();
+        let was_enabled = inner.enabled;
         inner.enabled = enabled && ttl_secs > 0;
         inner.ttl_secs = ttl_secs;
         inner.max_entries = max_entries;
         if !inner.enabled {
-            inner.clear_all();
-            return true;
+            if was_enabled || !inner.entries.is_empty() || !inner.inflight.is_empty() {
+                inner.clear_all();
+                return true;
+            }
+            return false;
         }
         inner.trim_to_capacity();
         false
@@ -1280,6 +1285,33 @@ mod tests {
         assert!(!cache.put(keys[0].clone(), cached_probe(), now, cache.epoch()));
         assert!(!cache.configure(true, 60, 2));
         assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn repeated_configure_while_disabled_does_not_bump_epoch() {
+        let cache = ProbeCache::new();
+        assert!(!cache.configure(true, 60, 16));
+        assert!(cache.configure(false, 60, 16), "首次关闭清空并递增 epoch");
+        let epoch = cache.epoch();
+        assert!(
+            !cache.configure(false, 60, 16),
+            "已关闭时再次配置不重复递增 epoch"
+        );
+        assert_eq!(cache.epoch(), epoch);
+        assert!(!cache.configure(true, 0, 16), "关闭状态下 ttl=0 不重复递增");
+        assert_eq!(cache.epoch(), epoch);
+
+        assert!(!cache.configure(true, 60, 16));
+        assert!(
+            cache.configure(true, 0, 16),
+            "启用中转 ttl=0 清空并递增一次"
+        );
+        let epoch = cache.epoch();
+        assert!(
+            !cache.configure(true, 0, 16),
+            "ttl=0 持续状态下再次配置不递增 epoch"
+        );
+        assert_eq!(cache.epoch(), epoch);
     }
 
     #[test]

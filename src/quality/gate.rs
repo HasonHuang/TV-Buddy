@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,7 +14,7 @@ use crate::{
         admission::{candidate_rules, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
         cache::{self, CacheKeyBuilder},
         identity::{encode_length_prefixed, sha256_hex},
-        probe::{probe, ProbeGates, ProbeLimits, ProbeMode},
+        probe::{clean_url, probe, ProbeGates, ProbeLimits, ProbeMode},
         rules::{effective_rules, evaluate, EffectiveRules, Measurement, Reason, Verdict},
         schedule::{probe_limits, required_probe_mode, run_limit},
         store::QualityResult,
@@ -975,6 +976,48 @@ pub(crate) fn proxy_identity(proxy: Option<&ProxyCfg>) -> String {
         pass.as_bytes(),
     ]));
     format!("proxy:{}", sha256_hex(&payload))
+}
+
+/// 同步构造候选的探测缓存 key。
+///
+/// 解析脚本需异步解析得到实际 URL 时返回 `None`；调用方按无法定位处理。
+/// 其余输入与 [`prepare_probe`] 和 worker 侧 key 构造保持一致。
+pub(crate) fn probe_cache_key_for_candidate(
+    config: &Config,
+    candidate: &Candidate,
+    ffprobe_ready: bool,
+    resolve_upstream: bool,
+) -> Option<cache::ProbeCacheKey> {
+    let setting = candidate_resolver_setting(config, candidate);
+    if resolve_upstream && setting.is_some() {
+        return None;
+    }
+    let resolver_fingerprint = resolver_fingerprint(setting.as_ref(), &candidate.url);
+    let dash_fallback = dash_url_change(candidate, config);
+    let mode = if dash_fallback {
+        ProbeMode::Reachability
+    } else {
+        required_probe_mode(config, &candidate.rules)
+    };
+    let ffprobe_ready = if config.quality.ffprobe {
+        ffprobe_ready
+    } else {
+        false
+    };
+    let limits = probe_limits(config, PathBuf::new(), ffprobe_ready);
+    let ffprobe_executed = mode == ProbeMode::Full && limits.ffprobe && ffprobe_ready;
+    let proxy_identity = proxy_identity(candidate.proxy.as_ref());
+    Some(cache::probe_cache_key(&cache::ProbeKeyInputs {
+        actual_url: clean_url(&candidate.url),
+        resolver_fingerprint: &resolver_fingerprint,
+        mode,
+        ffprobe_executed,
+        ffprobe_ready,
+        max_resolution_px: candidate.rules.max_resolution_px,
+        limits: &limits,
+        headers: &candidate.headers,
+        proxy_identity: &proxy_identity,
+    }))
 }
 
 /// 准备探测：解析脚本、实际 URL、档位、Host 键、请求头、代理与上限。

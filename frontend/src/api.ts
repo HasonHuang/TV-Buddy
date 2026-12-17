@@ -241,6 +241,18 @@ export type QualityRun = {
   host_reused: number;
 };
 
+/** 进程级探测缓存累计统计。 */
+export type QualityCacheStats = {
+  entries: number;
+  hits: number;
+  misses: number;
+  expired: number;
+  evicted: number;
+  single_flight_merged: number;
+  bypassed: number;
+  epoch: number;
+};
+
 export type QualityStatus = {
   enabled: boolean;
   quality_enabled: boolean;
@@ -260,6 +272,8 @@ export type QualityStatus = {
     exempt?: number;
     sources: number;
   };
+  /** 探测缓存统计。 */
+  cache: QualityCacheStats;
   source_errors: Array<{ id: string; name: string; error: string }>;
   guard: {
     enabled: boolean;

@@ -206,7 +206,7 @@ impl AppState {
         let quality_queue = Arc::new(crate::quality::queue::QualityQueue::new());
         let probe_cache = Arc::new(crate::quality::cache::ProbeCache::new());
         probe_cache.configure(
-            config.quality.probe_cache_enabled,
+            config.quality.probe_cache_enabled && config.quality.enabled,
             config.quality.probe_cache_ttl_secs,
             config.quality.probe_cache_max_entries,
         );

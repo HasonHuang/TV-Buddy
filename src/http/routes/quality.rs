@@ -344,8 +344,8 @@ fn quality_guard_tripped(state: &AppState) -> bool {
         .is_some_and(|value| value == crate::quality::GUARD_TRIPPED_QUALITY)
 }
 
-/// `GET /api/panel/quality/status`。
-pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
+/// 构造质量校验状态 JSON。`ready` 为 ffprobe 是否可用。
+fn status_json(state: &AppState, ready: bool) -> Value {
     let config = state.snapshot();
     let now = crate::schedule::now_epoch();
     state.quality_queue.prune_terminal_runs(now);
@@ -376,8 +376,6 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
     let statuses = state.sources.statuses();
-    // 只检测一次。三个字段共用同一结果。
-    let ready = state.ffprobe_ready().await;
     let source_errors: Vec<Value> = config
         .playlist
         .sources
@@ -401,10 +399,10 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
         });
     // 关闭质量校验或安全阀后，旧触发记录不再提示。
     let quality_tripped =
-        config.quality.enabled && config.quality.guard_enabled && quality_guard_tripped(&state);
+        config.quality.enabled && config.quality.guard_enabled && quality_guard_tripped(state);
     let sync_tripped = config.quality.enabled && config.quality.guard_enabled && sync_guard_paused;
     let tripped = quality_tripped || sync_tripped;
-    Json(json!({
+    json!({
         "enabled": config.quality.enabled,
         "quality_enabled": config.quality.enabled,
         "running": running,
@@ -422,6 +420,7 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
             "exempt": exempt_count(&config),
             "sources": config.playlist.sources.iter().filter(|source| source.mode == "sync").count(),
         },
+        "cache": state.probe_cache.stats(),
         "source_errors": source_errors,
         "ffprobe": {
             "installed": ready,
@@ -441,7 +440,14 @@ pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>)
             "quality_tripped": quality_tripped,
             "sync_tripped": sync_tripped,
         },
-    }))
+    })
+}
+
+/// `GET /api/panel/quality/status`。
+pub async fn status(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
+    // 只检测一次。ffprobe 相关字段共用同一结果。
+    let ready = state.ffprobe_ready().await;
+    Json(status_json(&state, ready))
 }
 
 /// 结果查询参数。
@@ -1763,5 +1769,129 @@ mod tests {
         assert_eq!(body["attempts"], 3);
         assert_eq!(body["source_generation"], 7);
         assert_eq!(body["guard_scope"], "all");
+    }
+
+    #[test]
+    fn quality_status_exposes_cache_stats_fields() {
+        let fixture = RouteFixture::new(quality_config());
+        let cache = &fixture.state.probe_cache;
+        assert!(!cache.configure(true, 120, 16));
+        let limits = crate::quality::probe::ProbeLimits::for_test();
+        let key_for = |url: &str| {
+            crate::quality::cache::probe_cache_key(&crate::quality::cache::ProbeKeyInputs {
+                actual_url: url,
+                resolver_fingerprint: "r0",
+                mode: crate::quality::probe::ProbeMode::Speed,
+                ffprobe_executed: false,
+                ffprobe_ready: false,
+                max_resolution_px: None,
+                limits: &limits,
+                headers: &[],
+                proxy_identity: "direct",
+            })
+        };
+        let key = key_for("http://up/live.m3u8");
+        let now = std::time::Instant::now();
+        let probe = crate::quality::cache::CachedProbe {
+            measurement: crate::quality::task_store::StoredMeasurement {
+                reachable: true,
+                probe_error: false,
+                error: None,
+                http_status: Some(200),
+                delay_ms: Some(10),
+                speed_mib: Some(5.0),
+                width: None,
+                height: None,
+                bytes: 512,
+                complete: true,
+            },
+            mode: crate::quality::probe::ProbeMode::Speed,
+            capabilities: crate::quality::cache::Capabilities::required(
+                crate::quality::probe::ProbeMode::Speed,
+                false,
+            ),
+            measured_at: 1,
+            complete: true,
+        };
+        assert!(cache.put(key.clone(), probe, now, cache.epoch()));
+        assert!(matches!(
+            cache.get(&key, now, cache.epoch()),
+            crate::quality::cache::CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.get(&key_for("http://up/other.m3u8"), now, cache.epoch()),
+            crate::quality::cache::CacheLookup::Miss
+        ));
+        let _ = cache.join_flight(
+            key,
+            crate::quality::cache::Capabilities::required(
+                crate::quality::probe::ProbeMode::Speed,
+                false,
+            ),
+            true,
+            now,
+        );
+        let stats = cache.stats();
+
+        let body = status_json(&fixture.state, false);
+        let cache_json = body.get("cache").expect("状态含 cache 对象");
+        for field in [
+            "entries",
+            "hits",
+            "misses",
+            "expired",
+            "evicted",
+            "single_flight_merged",
+            "bypassed",
+            "epoch",
+        ] {
+            let value = cache_json
+                .get(field)
+                .unwrap_or_else(|| panic!("cache 缺少字段 {field}"));
+            assert!(value.is_number(), "cache.{field} 应为数字");
+        }
+        assert_eq!(cache_json["entries"], stats.entries);
+        assert_eq!(cache_json["hits"], stats.hits);
+        assert_eq!(cache_json["misses"], stats.misses);
+        assert_eq!(cache_json["expired"], stats.expired);
+        assert_eq!(cache_json["evicted"], stats.evicted);
+        assert_eq!(
+            cache_json["single_flight_merged"],
+            stats.single_flight_merged
+        );
+        assert_eq!(cache_json["bypassed"], stats.bypassed);
+        assert_eq!(cache_json["epoch"], stats.epoch);
+    }
+
+    #[test]
+    fn run_summary_exposes_real_and_reused_counts() {
+        let fixture = RouteFixture::new(quality_config());
+        let queue = &fixture.state.quality_queue;
+        let slot = SlotKey::Source("s1".into());
+        let mut parent = parent_run(
+            "run-stats",
+            ParentKind::Periodic,
+            RunTrigger::Schedule,
+            RunScope::All,
+            std::slice::from_ref(&slot),
+            1,
+        );
+        parent.stats = TaskStats {
+            real_probes: 7,
+            cache_reused: 5,
+            host_reused: 3,
+            ..TaskStats::default()
+        };
+        queue.register_parent(parent, vec![slot], 1);
+
+        let body = status_json(&fixture.state, false);
+        let run = body.get("run").expect("状态含 run");
+        for (field, expected) in [("real_probes", 7), ("cache_reused", 5), ("host_reused", 3)] {
+            let value = run
+                .get(field)
+                .unwrap_or_else(|| panic!("run 缺少字段 {field}"));
+            assert!(value.is_number(), "run.{field} 应为数字");
+            assert_eq!(value, &serde_json::json!(expected));
+        }
     }
 }

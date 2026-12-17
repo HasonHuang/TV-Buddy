@@ -3722,7 +3722,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_task_cancel_keeps_pending_and_measurements() {
-        let fixture = ProbeFixture::new(1);
+        // 缓存关闭路径：取消后保留已探测项的测量账本行。
+        let fixture = ProbeFixture::new_with(1, |config| {
+            config.quality.probe_cache_enabled = false;
+        });
         let rows = fixture.seed_pending(&[
             new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
             new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
@@ -3760,6 +3763,60 @@ mod tests {
             .ledger_get("s1", "inc", &fingerprints[1])
             .expect("查询账本")
             .is_none());
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert!(
+            pending
+                .iter()
+                .all(|row| row.state == PendingState::AwaitingProbe),
+            "取消不得改剩余 pending 状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_probe_task_cancel_aborts_flight_without_ledger() {
+        let fixture = ProbeFixture::new_cached(1);
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let fingerprints: Vec<String> = items
+            .iter()
+            .map(|item| item.candidate_fingerprint.clone().expect("指纹"))
+            .collect();
+        let task = fixture.task();
+        let cancel = task.cancel.clone();
+        let mut fake = FakeProber::new();
+        fake.hook = Some(Arc::new(move |call| {
+            if call == 0 {
+                cancel.cancel();
+            }
+        }));
+        let fake = Arc::new(fake);
+        let budget = fixture.budget(&task);
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(outcome.remaining_pending_ids, vec![rows[1].id]);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            fixture
+                .state
+                .task_store
+                .ledger_get("s1", "inc", &fingerprints[0])
+                .expect("查询账本")
+                .is_none(),
+            "缓存路径取消中止在途探测，不写账本"
+        );
+        assert_eq!(
+            fixture.state.probe_cache.stats().entries,
+            0,
+            "取消的探测不写入缓存"
+        );
         let pending = fixture
             .state
             .task_store
