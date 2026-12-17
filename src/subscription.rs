@@ -1929,6 +1929,53 @@ fn source_channel_survived(
         .any(|(from, to)| from == key && after.contains(to))
 }
 
+/// 队列同步的源冲突检查。返回冲突消息。
+fn sync_source_conflict(
+    config: &Config,
+    source: &PlaylistSource,
+    fetched_url: &str,
+) -> Option<&'static str> {
+    if !config.quality.enabled || !config.quality.queue_enabled {
+        return Some("配置已变更，下一轮重试");
+    }
+    if source.mode != "sync" || !source.enabled || source.url.trim() != fetched_url.trim() {
+        return Some("源配置已变更，下一轮重试");
+    }
+    None
+}
+
+/// 同步计划的数量与空清单门限检查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanGuard {
+    Ok,
+    EmptyBlocked,
+    TooMany { planned: usize, max: u64 },
+}
+
+fn check_plan_guard(
+    config: &Config,
+    source: &PlaylistSource,
+    plan: &Plan,
+    existing: usize,
+    force: bool,
+) -> PlanGuard {
+    let max_channels = if source.max_channels > 0 {
+        source.max_channels
+    } else {
+        config.playlist.sync_max_channels
+    };
+    if max_channels > 0 && plan.channels.len() as u64 > max_channels {
+        return PlanGuard::TooMany {
+            planned: plan.channels.len(),
+            max: max_channels,
+        };
+    }
+    if plan.channels.is_empty() && existing > 0 && !config.playlist.sync_allow_empty && !force {
+        return PlanGuard::EmptyBlocked;
+    }
+    PlanGuard::Ok
+}
+
 /// 队列同步提交的抓取快照。
 struct SyncFetch {
     /// 抓取完成后的规划配置快照。
@@ -1939,18 +1986,23 @@ struct SyncFetch {
     body: Option<String>,
     /// 抓取实际使用的源地址。地址变化时必须返回冲突。
     fetched_url: String,
-    now: i64,
+    /// 是否强制放行空清单。
+    force: bool,
 }
 
 /// 队列同步事务结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct SyncCommitOutcome {
+    /// 最新配置触发空清单拦截，事务未提交。
+    blocked: bool,
     stats: ApplyStats,
     pending_count: usize,
     pending_changed: bool,
     generation: u64,
     incarnation: String,
     source_removed: usize,
+    /// 事务内应用前的现有频道数。
+    existing: usize,
 }
 
 /// 在调用方已持 `admission_lock` 时提交队列同步。
@@ -1962,6 +2014,7 @@ async fn sync_commit(
     fetched: SyncFetch,
 ) -> anyhow::Result<SyncCommitOutcome> {
     let ffprobe_ready = state.ffprobe_ready().await;
+    let now = crate::schedule::now_epoch();
     let SyncFetch {
         config: fetched_config,
         source: fetched_source,
@@ -1969,7 +2022,7 @@ async fn sync_commit(
         plan: fetched_plan,
         body,
         fetched_url,
-        now,
+        force,
     } = fetched;
     let fetched_plan_hash = identity::plan_hash(&fetched_config, &fetched_source);
     drop(fetched_config);
@@ -1986,14 +2039,8 @@ async fn sync_commit(
             else {
                 bail!("源已删除");
             };
-            if !config.quality.enabled || !config.quality.queue_enabled {
-                bail!("配置已变更，下一轮重试");
-            }
-            if current_source.mode != "sync" || !current_source.enabled {
-                bail!("源配置已变更，下一轮重试");
-            }
-            if current_source.url.trim() != fetched_url.trim() {
-                bail!("源配置已变更，下一轮重试");
+            if let Some(message) = sync_source_conflict(config, &current_source, &fetched_url) {
+                bail!("{message}");
             }
             let current_plan_hash = identity::plan_hash(config, &current_source);
             let plan = if current_plan_hash != fetched_plan_hash {
@@ -2001,6 +2048,24 @@ async fn sync_commit(
             } else {
                 fetched_plan
             };
+            // 事务内按最新配置重跑门限检查。触发时事务不写入任何数据。
+            let existing = count_source_channels(config, id);
+            match check_plan_guard(config, &current_source, &plan, existing, force) {
+                PlanGuard::Ok => {}
+                PlanGuard::TooMany { planned, max } => {
+                    bail!("计划 {planned} 条，超过上限 {max}");
+                }
+                PlanGuard::EmptyBlocked => {
+                    return Ok((
+                        SyncCommitOutcome {
+                            blocked: true,
+                            existing,
+                            ..SyncCommitOutcome::default()
+                        },
+                        false,
+                    ));
+                }
+            }
             let paired = pair_source_channels(config, id, &plan);
             let (state_row, is_new_state) = match TaskStore::source_state_tx(tx, id)? {
                 Some(existing) => (existing, false),
@@ -2126,11 +2191,16 @@ async fn sync_commit(
                     generation: final_generation,
                     incarnation: state_row.incarnation,
                     source_removed,
+                    existing,
+                    blocked: false,
                 },
                 true,
             ))
         },
     )?;
+    if outcome.blocked {
+        return Ok(outcome);
+    }
 
     // 键迁移后把旧结果行搬到新键，与既有同步逻辑一致。
     for (old, new) in &outcome.stats.migrations {
@@ -2182,38 +2252,34 @@ async fn sync_queue_path(
         finish_error(state, id, "源已删除".into());
         bail!("源已删除");
     };
-    if source.url.trim() != fetched_source.url.trim() || source.mode != "sync" {
-        let message = "源配置已变更，下一轮重试".to_string();
-        finish_error(state, id, message.clone());
+    if let Some(message) = sync_source_conflict(&config, &source, &fetched_source.url) {
+        finish_error(state, id, message.to_string());
         bail!("{message}");
     }
     let plan = plan(&config, &source, &entries);
     let existing = count_source_channels(&config, id);
-    let max_channels = if source.max_channels > 0 {
-        source.max_channels
-    } else {
-        config.playlist.sync_max_channels
-    };
-    if max_channels > 0 && plan.channels.len() as u64 > max_channels {
-        let message = format!("计划 {} 条，超过上限 {max_channels}", plan.channels.len());
-        finish_error(state, id, message.clone());
-        bail!("{message}");
-    }
-    if plan.channels.is_empty() && existing > 0 && !config.playlist.sync_allow_empty && !force {
-        state.sources.update_status(id, |status| {
-            status.syncing = false;
-            status.needs_review = true;
-            status.zero_blocked = true;
-            status.error = None;
-            status.duration_ms = started.elapsed().as_millis() as u64;
-        });
-        return Ok(SyncReport {
-            blocked: true,
-            ..SyncReport::default()
-        });
+    match check_plan_guard(&config, &source, &plan, existing, force) {
+        PlanGuard::Ok => {}
+        PlanGuard::TooMany { planned, max } => {
+            let message = format!("计划 {planned} 条，超过上限 {max}");
+            finish_error(state, id, message.clone());
+            bail!("{message}");
+        }
+        PlanGuard::EmptyBlocked => {
+            state.sources.update_status(id, |status| {
+                status.syncing = false;
+                status.needs_review = true;
+                status.zero_blocked = true;
+                status.error = None;
+                status.duration_ms = started.elapsed().as_millis() as u64;
+            });
+            return Ok(SyncReport {
+                blocked: true,
+                ..SyncReport::default()
+            });
+        }
     }
 
-    let now = crate::schedule::now_epoch();
     let fetched = SyncFetch {
         config: (*config).clone(),
         source: source.clone(),
@@ -2221,7 +2287,7 @@ async fn sync_queue_path(
         plan,
         body: Some(text),
         fetched_url: fetched_source.url.clone(),
-        now,
+        force,
     };
     let result = {
         let _admission = state.admission_lock.lock().await;
@@ -2235,10 +2301,23 @@ async fn sync_queue_path(
             return Err(error);
         }
     };
-    let shrink_permille = if existing == 0 {
+    if outcome.blocked {
+        state.sources.update_status(id, |status| {
+            status.syncing = false;
+            status.needs_review = true;
+            status.zero_blocked = true;
+            status.error = None;
+            status.duration_ms = started.elapsed().as_millis() as u64;
+        });
+        return Ok(SyncReport {
+            blocked: true,
+            ..SyncReport::default()
+        });
+    }
+    let shrink_permille = if outcome.existing == 0 {
         0
     } else {
-        (outcome.stats.removed as u64).saturating_mul(1000) / existing as u64
+        (outcome.stats.removed as u64).saturating_mul(1000) / outcome.existing as u64
     };
     let finished = now_secs();
     let snapshot = state.snapshot();
@@ -5837,7 +5916,16 @@ mod tests {
         id: &str,
         entries: &[Entry],
         body: Option<String>,
-        now: i64,
+    ) -> SyncFetch {
+        fetched_snapshot_with_force(state, id, entries, body, false)
+    }
+
+    fn fetched_snapshot_with_force(
+        state: &AppState,
+        id: &str,
+        entries: &[Entry],
+        body: Option<String>,
+        force: bool,
     ) -> SyncFetch {
         let config = state.snapshot().as_ref().clone();
         let source = config
@@ -5856,7 +5944,7 @@ mod tests {
             plan: planned,
             body,
             fetched_url,
-            now,
+            force,
         }
     }
 
@@ -5874,9 +5962,8 @@ mod tests {
         id: &str,
         entries: &[Entry],
         body: Option<String>,
-        now: i64,
     ) -> anyhow::Result<SyncCommitOutcome> {
-        let fetched = fetched_snapshot(state, id, entries, body, now);
+        let fetched = fetched_snapshot(state, id, entries, body);
         commit_fetched(state, id, fetched).await
     }
 
@@ -6071,9 +6158,8 @@ mod tests {
     #[tokio::test]
     async fn sync_commit_generation_bumps_only_when_pending_changes() {
         let (state, dir) = queue_state_with(queue_config()).await;
-        let now = 30_000i64;
         let entries_a = vec![entry("A", "组", "a", "http://up/a.m3u8")];
-        let first = commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now)
+        let first = commit_snapshot(&state, "s1", &entries_a, Some("body".into()))
             .await
             .expect("首次同步");
         assert_eq!(first.generation, 1);
@@ -6093,7 +6179,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].generation, 1);
 
-        let second = commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now + 10)
+        let second = commit_snapshot(&state, "s1", &entries_a, Some("body".into()))
             .await
             .expect("同内容再同步");
         assert_eq!(second.generation, 1);
@@ -6112,7 +6198,7 @@ mod tests {
             entry("A", "组", "a", "http://up/a.m3u8"),
             entry("B", "组", "b", "http://up/b.m3u8"),
         ];
-        let third = commit_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 20)
+        let third = commit_snapshot(&state, "s1", &entries_ab, Some("body".into()))
             .await
             .expect("新增频道同步");
         assert_eq!(third.generation, 2);
@@ -6182,8 +6268,8 @@ mod tests {
             "#EXTINF:-1 tvg-id=\"a\" group-title=\"延迟\",A\nhttp://up/a.m3u8\n",
         )
         .to_string();
-        let now = 40_000i64;
-        let outcome = commit_snapshot(&state, "s1", &new_entries, Some(body.clone()), now)
+        let now_before = crate::schedule::now_epoch();
+        let outcome = commit_snapshot(&state, "s1", &new_entries, Some(body.clone()))
             .await
             .expect("同步");
         assert_eq!(outcome.pending_count, 2);
@@ -6231,6 +6317,9 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|row| row.kind == PendingKind::New));
         assert!(rows.iter().any(|row| row.kind == PendingKind::UrlChange));
+        assert!(rows
+            .iter()
+            .all(|row| row.next_due >= now_before + LEASE_SECS));
         let work = crate::quality::worker::build_admission_work(
             &snapshot,
             &snapshot.playlist.sources[0],
@@ -6255,7 +6344,8 @@ mod tests {
             .expect("R 应写 source_removed");
         assert_eq!(removed.action, "source_removed");
         assert_eq!(removed.source_generation, outcome.generation);
-        assert_eq!(removed.measured_at, now);
+        assert_eq!(removed.measured_at, removed.checked_at);
+        assert!(removed.measured_at > 0);
         assert!(state
             .quality_store
             .get(&format!("sync:s1:{}", old_b.2))
@@ -6280,13 +6370,12 @@ mod tests {
             entry("E", "免检", "e", "http://up/e.m3u8"),
             entry("A", "延迟", "a", "http://up/a.m3u8"),
         ];
-        let now = 45_000i64;
-        let first = commit_snapshot(&state, "s1", &new_entries, Some("body".into()), now)
+        let first = commit_snapshot(&state, "s1", &new_entries, Some("body".into()))
             .await
             .expect("首次同步");
         assert_eq!(first.generation, 1);
         assert_eq!(first.pending_count, 1);
-        let second = commit_snapshot(&state, "s1", &new_entries, Some("body".into()), now + 10)
+        let second = commit_snapshot(&state, "s1", &new_entries, Some("body".into()))
             .await
             .expect("重复同步");
         assert_eq!(second.pending_count, 1);
@@ -6301,16 +6390,15 @@ mod tests {
     #[tokio::test]
     async fn sync_commit_replans_with_latest_config_or_returns_conflict() {
         let (state, dir) = queue_state_with(queue_config()).await;
-        let now = 50_000i64;
         let entries_a = vec![entry("A", "组", "a", "http://up/a.m3u8")];
-        commit_snapshot(&state, "s1", &entries_a, Some("body".into()), now)
+        commit_snapshot(&state, "s1", &entries_a, Some("body".into()))
             .await
             .expect("首次同步");
         let entries_ab = vec![
             entry("A", "组", "a", "http://up/a.m3u8"),
             entry("B", "组", "b", "http://up/b.m3u8"),
         ];
-        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 5);
+        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()));
         let original_url = fetched.fetched_url.clone();
         state
             .commit_quality_config_tx(|_, config| {
@@ -6348,7 +6436,7 @@ mod tests {
                 Ok(((), true))
             })
             .unwrap();
-        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()), now + 10);
+        let fetched = fetched_snapshot(&state, "s1", &entries_ab, Some("body".into()));
         let outcome = commit_fetched(&state, "s1", fetched)
             .await
             .expect("非规划字段变更应提交");
@@ -6367,9 +6455,8 @@ mod tests {
     #[tokio::test]
     async fn sync_commit_replans_planning_fields_from_latest_config() {
         let (state, dir) = queue_state_with(queue_config()).await;
-        let now = 52_000i64;
         let entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
-        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()), now);
+        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()));
         assert_eq!(fetched.plan.groups[0].name, "组");
         state
             .commit_quality_config_tx(|_, config| {
@@ -6390,12 +6477,12 @@ mod tests {
     #[tokio::test]
     async fn sync_commit_enqueues_admission_sync_with_generation_and_body() {
         let (state, dir) = queue_state_with(queue_config()).await;
-        let now = 60_000i64;
         let entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
         let body = "#EXTM3U\n#EXTINF:-1,A\nhttp://up/a.m3u8\n".to_string();
-        let outcome = commit_snapshot(&state, "s1", &entries, Some(body.clone()), now)
+        let outcome = commit_snapshot(&state, "s1", &entries, Some(body.clone()))
             .await
             .expect("同步");
+        let now = crate::schedule::now_epoch();
         let slot = SlotKey::Source("s1".into());
         let queue_snapshot = state.quality_queue.snapshot(now);
         assert_eq!(queue_snapshot.queued, 1);
@@ -6435,10 +6522,11 @@ mod tests {
         // 正文超过队列预算时由队列置为 lazy。
         let (state, dir) = queue_state_with(queue_config()).await;
         let oversized = "x".repeat(crate::quality::queue::MAX_QUEUED_BODY_BYTES.saturating_add(1));
-        let outcome = commit_snapshot(&state, "s1", &entries, Some(oversized), now)
+        let outcome = commit_snapshot(&state, "s1", &entries, Some(oversized))
             .await
             .expect("同步");
         assert_eq!(outcome.pending_count, 1);
+        let now = crate::schedule::now_epoch();
         let dispatched = state.quality_queue.try_dispatch(now).expect("应派发任务");
         assert!(dispatched.task.body.is_none());
         assert!(dispatched.task.body_lazy);
@@ -6452,14 +6540,14 @@ mod tests {
         let entries = vec![entry("O", "组", "o", "http://up/o.m3u8")];
         run(&mut config, &source, &entries);
         let (state, dir) = queue_state_with(config).await;
-        let now = 70_000i64;
+        let now = crate::schedule::now_epoch();
         let slot = SlotKey::Source("s1".into());
         state.quality_queue.enqueue(
             Task::admission_sync(slot, "s1", "old", 9, Some("old".into()), false, now),
             now,
         );
         assert_eq!(state.quality_queue.snapshot(now).queued, 1);
-        let outcome = commit_snapshot(&state, "s1", &entries, Some("body".into()), now)
+        let outcome = commit_snapshot(&state, "s1", &entries, Some("body".into()))
             .await
             .expect("同步");
         assert_eq!(outcome.pending_count, 0);
@@ -6479,6 +6567,233 @@ mod tests {
                 .map(|s| s.gate_phase.as_str()),
             Some("done")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_recheck_blocks_empty_replan_without_writes() {
+        let mut config = queue_config();
+        let source = config.playlist.sources[0].clone();
+        let old_entries = vec![entry("O", "组", "o", "http://up/o.m3u8")];
+        run(&mut config, &source, &old_entries);
+        let (state, dir) = queue_state_with(config).await;
+        let entries = vec![
+            entry("O", "组", "o", "http://up/o.m3u8"),
+            entry("N", "组", "n", "http://up/n.m3u8"),
+        ];
+        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()));
+        assert_eq!(fetched.plan.channels.len(), 2);
+        // 抓取后修改过滤器，事务内重规划为空清单。
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sources[0].exclude = vec!["*".into()];
+                Ok(((), true))
+            })
+            .unwrap();
+        let before_db = serde_json::to_string(&state.config_store.load().unwrap()).unwrap();
+        let before_snapshot = serde_json::to_string(&*state.snapshot()).unwrap();
+        let before_statuses = state.sources.statuses();
+        let before_pending = state.task_store.pending_for_source("s1").unwrap();
+        let before_source_state = state.task_store.source_state("s1").unwrap();
+        let now = crate::schedule::now_epoch();
+        let outcome = commit_fetched(&state, "s1", fetched)
+            .await
+            .expect("空清单应返回拦截结果");
+        assert!(outcome.blocked);
+        assert_eq!(outcome.pending_count, 0);
+        assert_eq!(outcome.stats, ApplyStats::default());
+        assert_eq!(
+            serde_json::to_string(&state.config_store.load().unwrap()).unwrap(),
+            before_db
+        );
+        assert_eq!(
+            serde_json::to_string(&*state.snapshot()).unwrap(),
+            before_snapshot
+        );
+        assert_eq!(
+            state.task_store.pending_for_source("s1").unwrap(),
+            before_pending
+        );
+        assert_eq!(
+            state.task_store.source_state("s1").unwrap(),
+            before_source_state
+        );
+        assert_eq!(state.sources.statuses(), before_statuses);
+        assert_eq!(state.quality_queue.snapshot(now).queued, 0);
+        assert!(state.quality_queue.snapshot(now).slots.is_empty());
+        let snapshot = state.snapshot();
+        assert!(
+            snapshot
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .any(|channel| channel.name == "O"),
+            "旧频道不得被清空拦截删除"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_recheck_blocks_per_source_limit_without_writes() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let entries = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("B", "组", "b", "http://up/b.m3u8"),
+        ];
+        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()));
+        // 源上限参与 plan_hash，事务内会重规划；最新上限 1 仍拒绝 2 条计划。
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sources[0].max_channels = 1;
+                Ok(((), true))
+            })
+            .unwrap();
+        let before_db = serde_json::to_string(&state.config_store.load().unwrap()).unwrap();
+        let before_snapshot = serde_json::to_string(&*state.snapshot()).unwrap();
+        let before_statuses = state.sources.statuses();
+        let before_pending = state.task_store.pending_for_source("s1").unwrap();
+        let before_source_state = state.task_store.source_state("s1").unwrap();
+        let error = commit_fetched(&state, "s1", fetched)
+            .await
+            .expect_err("超过源上限应返回错误");
+        assert!(
+            error.to_string().contains("计划 2 条，超过上限 1"),
+            "{error:#}"
+        );
+        assert_eq!(
+            serde_json::to_string(&state.config_store.load().unwrap()).unwrap(),
+            before_db
+        );
+        assert_eq!(
+            serde_json::to_string(&*state.snapshot()).unwrap(),
+            before_snapshot
+        );
+        assert_eq!(
+            state.task_store.pending_for_source("s1").unwrap(),
+            before_pending
+        );
+        assert_eq!(
+            state.task_store.source_state("s1").unwrap(),
+            before_source_state
+        );
+        assert_eq!(state.sources.statuses(), before_statuses);
+        assert!(state
+            .quality_queue
+            .snapshot(crate::schedule::now_epoch())
+            .slots
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_recheck_blocks_global_limit_without_writes() {
+        let (state, dir) = queue_state_with(queue_config()).await;
+        let entries = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("B", "组", "b", "http://up/b.m3u8"),
+        ];
+        let fetched = fetched_snapshot(&state, "s1", &entries, Some("body".into()));
+        let plan_hash_before =
+            identity::plan_hash(&state.snapshot(), &state.snapshot().playlist.sources[0]);
+        // 全局上限不在 plan_hash 中，直接使用同一计划但按最新全局上限拦截。
+        state
+            .commit_quality_config_tx(|_, config| {
+                config.playlist.sync_max_channels = 1;
+                Ok(((), true))
+            })
+            .unwrap();
+        assert_eq!(
+            identity::plan_hash(&state.snapshot(), &state.snapshot().playlist.sources[0]),
+            plan_hash_before,
+            "全局上限不应改变源级规划指纹"
+        );
+        let before_db = serde_json::to_string(&state.config_store.load().unwrap()).unwrap();
+        let before_snapshot = serde_json::to_string(&*state.snapshot()).unwrap();
+        let before_statuses = state.sources.statuses();
+        let before_pending = state.task_store.pending_for_source("s1").unwrap();
+        let before_source_state = state.task_store.source_state("s1").unwrap();
+        let error = commit_fetched(&state, "s1", fetched)
+            .await
+            .expect_err("超过全局上限应返回错误");
+        assert!(
+            error.to_string().contains("计划 2 条，超过上限 1"),
+            "{error:#}"
+        );
+        assert_eq!(
+            serde_json::to_string(&state.config_store.load().unwrap()).unwrap(),
+            before_db
+        );
+        assert_eq!(
+            serde_json::to_string(&*state.snapshot()).unwrap(),
+            before_snapshot
+        );
+        assert_eq!(
+            state.task_store.pending_for_source("s1").unwrap(),
+            before_pending
+        );
+        assert_eq!(
+            state.task_store.source_state("s1").unwrap(),
+            before_source_state
+        );
+        assert_eq!(state.sources.statuses(), before_statuses);
+        assert!(state
+            .quality_queue
+            .snapshot(crate::schedule::now_epoch())
+            .slots
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_commit_ambiguous_replacement_protects_old_from_source_removed() {
+        let mut config = queue_config();
+        let mut group = Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "组".into(),
+            ..Group::default()
+        };
+        for (index, key) in ["old1", "old2"].into_iter().enumerate() {
+            let mut channel = Channel {
+                id: format!("c{}", index + 1),
+                name: "同名".into(),
+                source_name: "同名".into(),
+                url: format!("http://up/{key}.m3u8"),
+                source_id: "s1".into(),
+                source_key: key.into(),
+                sync_follow: true,
+                ..Channel::default()
+            };
+            set_extra(&mut channel, "group_title", Some("组"));
+            group.channels.push(channel);
+        }
+        config.groups.push(group);
+        let (state, dir) = queue_state_with(config).await;
+        let entries = vec![entry("同名", "组", "newid", "http://up/new.m3u8")];
+        let outcome = commit_snapshot(&state, "s1", &entries, Some("body".into()))
+            .await
+            .expect("同步");
+        assert_eq!(outcome.pending_count, 1);
+        assert_eq!(
+            outcome.source_removed, 0,
+            "保护旧频道不得生成 source_removed"
+        );
+        let rows = state.task_store.pending_for_source("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, PendingKind::New);
+        assert!(state.quality_store.get("sync:s1:old1").unwrap().is_none());
+        assert!(state.quality_store.get("sync:s1:old2").unwrap().is_none());
+        let snapshot = state.snapshot();
+        let keys: Vec<&str> = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .map(|channel| channel.source_key.as_str())
+            .collect();
+        assert!(keys.contains(&"old1"));
+        assert!(keys.contains(&"old2"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
