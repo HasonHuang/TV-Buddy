@@ -686,6 +686,17 @@ pub async fn run_now(
     Ok((run_id, 0))
 }
 
+/// 队列路径单轮检查：启动 worker 池，质量开启时触发周期入队。
+fn queue_loop_tick(state: &Arc<AppState>, config: &Config, now: i64) {
+    super::worker::spawn_quality_workers(state.clone());
+    if config.quality.enabled {
+        // Task 16: scan_due_pending
+        if check_periodic_due(state, now) {
+            let _ = enqueue_periodic_all(state, now);
+        }
+    }
+}
+
 /// 周期调度。启动后等待 60 秒，每 30 秒检查一次。
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -701,12 +712,8 @@ pub fn spawn(state: Arc<AppState>) {
                 }
                 last_cleanup = now;
             }
-            if config.quality.queue_enabled && config.quality.enabled {
-                super::worker::spawn_quality_workers(state.clone());
-                // Task 16: scan_due_pending
-                if check_periodic_due(&state, now) {
-                    let _ = enqueue_periodic_all(&state, now);
-                }
+            if config.quality.queue_enabled {
+                queue_loop_tick(&state, &config, now);
                 tokio::time::sleep(Duration::from_secs(PENDING_SCAN_INTERVAL_SECS)).await;
                 continue;
             }
@@ -1260,6 +1267,29 @@ mod tests {
         assert!(
             !check_periodic_due(state, now),
             "本轮已运行且间隔未到时不再触发"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_path_starts_workers_when_quality_disabled() {
+        let mut config = quality_config();
+        config.quality.enabled = false;
+        let fixture = Fixture::new(config);
+        let state = fixture.state.clone();
+        let config = state.snapshot();
+        assert!(!state
+            .quality_workers_started
+            .load(std::sync::atomic::Ordering::SeqCst));
+        queue_loop_tick(&state, &config, fixture.now);
+        assert!(
+            state
+                .quality_workers_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "queue_enabled 时即使质量关闭也必须启动 worker 池"
+        );
+        assert!(
+            state.quality_queue.parent_runs(fixture.now).is_empty(),
+            "质量关闭时不得入队周期父运行"
         );
     }
 

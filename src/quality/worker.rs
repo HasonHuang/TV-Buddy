@@ -991,6 +991,10 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
         .map(|snapshot| snapshot.measure_only)
         .unwrap_or(false)
         || !config.quality.enabled;
+    if config.quality.ffprobe {
+        // 预热缓存，保证工作项、探测与提交使用同一就绪状态。
+        let _ = state.ffprobe_ready().await;
+    }
     let mut work = match crate::quality::schedule::build_detect_work(
         state,
         &config,
@@ -3938,6 +3942,54 @@ http://up/new.m3u8\n";
                 .map(|status| status.gate_phase.as_str()),
             Some("done"),
             "源任务结束后无 pending 且无排队任务时写 done"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_ffprobe_cache_still_admits_materialized_channel() {
+        let mut config = detect_config();
+        config.quality.ffprobe = true;
+        config
+            .groups
+            .push(detect_group("g1", "s1", "c1", "k1", "http://up/c1.m3u8"));
+        let fixture = DetectFixture::new(config);
+        let tools = fixture.dir.join("tools");
+        std::fs::create_dir_all(&tools).expect("建工具目录");
+        let script = tools.join("ffprobe");
+        std::fs::write(&script, b"#!/bin/sh\necho 'ffprobe version 6.0'\n").expect("写 ffprobe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).expect("属性").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).expect("设权限");
+        }
+        assert!(
+            (*fixture.state.ffprobe_ready.try_read().expect("缓存锁")).is_none(),
+            "测试开始时 ffprobe 缓存应为冷"
+        );
+        fixture.seed_source_state("s1", "inc", 1);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-ffprobe-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(
+                &run_id,
+                crate::quality::state::RunScope::Source("s1".into()),
+                fixture.now,
+            ),
+            vec![SlotKey::Source("s1".into())],
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(snapshot.stats.admitted, 1, "冷缓存预热后指纹应一致");
+        let result = fixture.result("sync:s1:k1").expect("物化频道结果");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(
+            *fixture.state.ffprobe_ready.read().await,
+            Some(true),
+            "ffprobe 就绪状态已缓存"
         );
     }
 
