@@ -75,6 +75,7 @@ pub struct ProbeOutput {
     pub measurement: Measurement,
     pub bytes: u64,
     pub duration_ms: u64,
+    pub ffprobe_skipped: bool,
 }
 
 /// 主清单中的一个变体。
@@ -507,6 +508,7 @@ pub async fn probe(
     let started = Instant::now();
     let url = clean_url(url);
     let mut total_bytes = 0u64;
+    let mut ffprobe_skipped = false;
     let effective_mode = if mode == ProbeMode::Full && !limits.ffprobe {
         tracing::debug!(source = "unknown", "ffprobe 未启用，完整档按测速执行");
         ProbeMode::Speed
@@ -530,6 +532,7 @@ pub async fn probe(
             measurement: probe_error("DASH 清单暂不支持", true),
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
         };
     }
 
@@ -542,6 +545,7 @@ pub async fn probe(
                 measurement,
                 bytes: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
             };
         }
     };
@@ -553,6 +557,7 @@ pub async fn probe(
             measurement,
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
         };
     }
 
@@ -566,6 +571,7 @@ pub async fn probe(
             measurement,
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
         };
     }
 
@@ -598,6 +604,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 };
             }
             if bytes == 0 {
@@ -607,6 +614,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 };
             }
             measurement.speed_mib = Some(if elapsed > Duration::ZERO {
@@ -618,6 +626,7 @@ pub async fn probe(
                 measurement,
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
             };
         }
         Err(error) => {
@@ -627,6 +636,7 @@ pub async fn probe(
                 measurement,
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
             };
         }
     };
@@ -643,6 +653,7 @@ pub async fn probe(
                 measurement,
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
             };
         };
         let request = with_headers(
@@ -657,6 +668,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 };
             }
             Err(error) => {
@@ -666,6 +678,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 };
             }
         };
@@ -684,6 +697,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 };
             }
         };
@@ -710,6 +724,7 @@ pub async fn probe(
             measurement,
             bytes: total_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
         };
     }
 
@@ -723,6 +738,7 @@ pub async fn probe(
                 measurement,
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
             },
             Ok(response) => {
                 measurement.reachable = false;
@@ -731,6 +747,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 }
             }
             Err(error) => {
@@ -740,6 +757,7 @@ pub async fn probe(
                     measurement,
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
                 }
             }
         };
@@ -754,6 +772,7 @@ pub async fn probe(
     let geometry_unknown = measurement.width.is_none() || measurement.height.is_none();
     if effective_mode == ProbeMode::Full && limits.ffprobe && geometry_unknown {
         if !limits.ffprobe_ready {
+            ffprobe_skipped = true;
             tracing::debug!(
                 source = "unknown",
                 reason = "ffprobe 未就绪",
@@ -772,6 +791,7 @@ pub async fn probe(
                     capture = Some(Vec::with_capacity(limits.ffprobe_sample_bytes));
                 }
                 _ => {
+                    ffprobe_skipped = true;
                     tracing::debug!(
                         source = "unknown",
                         reason = "等待采集许可超时",
@@ -830,6 +850,9 @@ pub async fn probe(
         let speed_ok = measurement
             .speed_mib
             .is_some_and(|speed| speed >= limits.ffprobe_min_speed_mib);
+        if !speed_ok || bytes.is_empty() {
+            ffprobe_skipped = true;
+        }
         if speed_ok && !bytes.is_empty() {
             // 进程许可限制 CPU 并发。排队有上限，超时只跳过识别，不判不可达。
             match tokio::time::timeout(
@@ -862,6 +885,7 @@ pub async fn probe(
                             }
                         }
                     } else {
+                        ffprobe_skipped = true;
                         tracing::debug!(
                             source = "unknown",
                             reason = "单轮上限达到",
@@ -871,6 +895,7 @@ pub async fn probe(
                     drop(process_permit);
                 }
                 _ => {
+                    ffprobe_skipped = true;
                     tracing::debug!(
                         source = "unknown",
                         reason = "等待 ffprobe 进程许可超时",
@@ -886,6 +911,7 @@ pub async fn probe(
         measurement,
         bytes: total_bytes,
         duration_ms: started.elapsed().as_millis() as u64,
+        ffprobe_skipped,
     }
 }
 

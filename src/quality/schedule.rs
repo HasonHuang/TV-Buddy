@@ -2636,6 +2636,7 @@ mod tests {
                 },
                 bytes: 0,
                 duration_ms: 1,
+                ffprobe_skipped: false,
             }
         }
     }

@@ -7,11 +7,12 @@ use std::{
 };
 
 use crate::{
-    config::model::{Config, PlaylistSource},
+    config::model::{Config, PlaylistSource, ProxyCfg},
     http::routes::stream as stream_headers,
     quality::{
         admission::{candidate_rules, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
-        probe::{probe, ProbeGates, ProbeMode, ProbeOutput},
+        identity::{encode_length_prefixed, sha256_hex},
+        probe::{probe, ProbeGates, ProbeLimits, ProbeMode, ProbeOutput},
         rules::{effective_rules, evaluate, EffectiveRules, Measurement, Reason, Verdict},
         schedule::{probe_limits, required_probe_mode, run_limit},
         store::QualityResult,
@@ -84,6 +85,23 @@ pub struct CandidateOutcome {
     pub verdict: Verdict,
     pub bytes: u64,
     pub duration_ms: u64,
+    pub ffprobe_skipped: bool,
+}
+
+/// 已解析、已计算的探测准备工作。
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedProbe {
+    pub probe_url: String,
+    pub resolver_fingerprint: String,
+    pub mode: ProbeMode,
+    pub ffprobe_executed: bool,
+    pub ffprobe_skipped: bool,
+    pub host_key: Option<u64>,
+    pub headers: Vec<(String, String)>,
+    pub proxy: Option<ProxyCfg>,
+    pub limits: ProbeLimits,
+    /// 解析脚本失败时记录错误文本；真实探测阶段直接产出探测错误。
+    pub resolve_error: Option<String>,
 }
 
 /// 门控结果。
@@ -474,6 +492,7 @@ fn header_pairs(headers: &[serde_json::Value]) -> Vec<(String, String)> {
 pub struct RunMemo {
     by_url: HashMap<u64, Measurement>,
     by_host: HashMap<u64, Measurement>,
+    ffprobe_skipped: HashMap<u64, bool>,
 }
 
 impl RunMemo {
@@ -492,14 +511,35 @@ impl RunMemo {
         measurement: Measurement,
         host_cache: bool,
     ) {
+        self.insert_with_skip(url_hash, host_key, measurement, host_cache, false);
+    }
+
+    pub fn insert_with_skip(
+        &mut self,
+        url_hash: u64,
+        host_key: Option<u64>,
+        measurement: Measurement,
+        host_cache: bool,
+        ffprobe_skipped: bool,
+    ) {
         self.by_url
             .entry(url_hash)
             .or_insert_with(|| measurement.clone());
+        self.ffprobe_skipped
+            .entry(url_hash)
+            .or_insert(ffprobe_skipped);
         if host_cache {
             if let Some(host_key) = host_key {
                 self.by_host.entry(host_key).or_insert(measurement);
             }
         }
+    }
+
+    fn ffprobe_skipped(&self, url_hash: u64) -> bool {
+        self.ffprobe_skipped
+            .get(&url_hash)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -792,7 +832,7 @@ async fn resolved_probe_url(
     Ok(url.filter(|url| !url.trim().is_empty()))
 }
 
-fn reachability_only_verdict(measurement: &Measurement) -> Verdict {
+pub(crate) fn reachability_only_verdict(measurement: &Measurement) -> Verdict {
     if measurement.probe_error {
         Verdict {
             ok: false,
@@ -814,57 +854,147 @@ fn reachability_only_verdict(measurement: &Measurement) -> Verdict {
     }
 }
 
-fn dash_url_change(candidate: &Candidate, config: &Config) -> bool {
+pub(crate) fn dash_url_change(candidate: &Candidate, config: &Config) -> bool {
     candidate.is_url_change
         && crate::config::model::is_dash_url(&candidate.url)
         && required_probe_mode(config, &candidate.rules) != ProbeMode::Reachability
 }
 
-/// 探测一个候选。`resolve` 时先执行频道的解析脚本。
-pub(crate) async fn probe_candidate(
+/// 解析器配置对应的指纹：脚本、参数与配置 URL。
+fn resolver_fingerprint(
+    setting: Option<&crate::resolver::Setting>,
+    configured_url: &str,
+) -> String {
+    let script = setting.map(|setting| setting.script.as_str()).unwrap_or("");
+    let arg = setting.map(|setting| setting.arg.as_str()).unwrap_or("");
+    let mut payload = b"quality-resolver:v1".to_vec();
+    payload.extend_from_slice(&encode_length_prefixed(&[
+        script.as_bytes(),
+        arg.as_bytes(),
+        configured_url.as_bytes(),
+    ]));
+    sha256_hex(&payload)
+}
+
+fn candidate_resolver_setting(
+    config: &Config,
+    candidate: &Candidate,
+) -> Option<crate::resolver::Setting> {
+    config
+        .group(&candidate.gid)
+        .and_then(|group| {
+            group
+                .channels
+                .iter()
+                .find(|channel| channel.id == candidate.cid)
+        })
+        .and_then(crate::resolver::Setting::from_channel)
+}
+
+/// 代理身份，与 `AppState::probe_client` 构造同源。无效代理按直连处理。
+pub(crate) fn proxy_identity(proxy: Option<&ProxyCfg>) -> String {
+    let Some(proxy) = proxy else {
+        return "direct".to_string();
+    };
+    let Some(url) = proxy.url() else {
+        return "direct".to_string();
+    };
+    if reqwest::Proxy::all(&url).is_err() {
+        return "direct".to_string();
+    }
+    format!(
+        "proxy|{}|{}|{}",
+        url,
+        proxy.username().unwrap_or(""),
+        proxy.password().unwrap_or("")
+    )
+}
+
+/// 准备探测：解析脚本、实际 URL、档位、Host 键、请求头、代理与上限。
+pub(crate) async fn prepare_probe(
     state: &Arc<AppState>,
     config: &Config,
     candidate: &Candidate,
-    memo: &std::sync::Mutex<RunMemo>,
     resolve: bool,
-    gates: &ProbeGates,
-) -> CandidateOutcome {
-    let probe_url = if resolve {
+) -> PreparedProbe {
+    let setting = candidate_resolver_setting(config, candidate);
+    let resolver_fingerprint = resolver_fingerprint(setting.as_ref(), &candidate.url);
+    let mut resolve_error = None;
+    let probe_url = if resolve && setting.is_some() {
         match resolved_probe_url(state, config, candidate).await {
             Ok(Some(url)) => url,
             Ok(None) => candidate.url.clone(),
             Err(error) => {
-                let measurement = Measurement {
-                    reachable: true,
-                    probe_error: true,
-                    error: Some(format!("解析脚本失败: {error:#}")),
-                    ..Measurement::default()
-                };
-                let verdict = evaluate(&candidate.rules, &measurement);
-                return CandidateOutcome {
-                    candidate: candidate.clone(),
-                    measurement,
-                    verdict,
-                    bytes: 0,
-                    duration_ms: 0,
-                };
+                resolve_error = Some(format!("解析脚本失败: {error:#}"));
+                candidate.url.clone()
             }
         }
     } else {
         candidate.url.clone()
     };
-
     let dash_fallback = dash_url_change(candidate, config);
-    let probe_mode = if dash_fallback {
+    let mode = if dash_fallback {
         ProbeMode::Reachability
     } else {
         required_probe_mode(config, &candidate.rules)
     };
+    let ffprobe_ready = if config.quality.ffprobe {
+        state.ffprobe_ready().await
+    } else {
+        false
+    };
+    let limits = probe_limits(config, state.ffprobe(), ffprobe_ready);
+    let ffprobe_executed = mode == ProbeMode::Full && limits.ffprobe && ffprobe_ready;
+    let ffprobe_skipped = mode == ProbeMode::Full && limits.ffprobe && !ffprobe_ready;
     let host_key = host_cache_key(&probe_url, candidate);
-    let key = memo_fingerprint(&probe_url, candidate, probe_mode);
-    let (url_cached, host_cached) = {
+    PreparedProbe {
+        probe_url,
+        resolver_fingerprint,
+        mode,
+        ffprobe_executed,
+        ffprobe_skipped,
+        host_key,
+        headers: candidate.headers.clone(),
+        proxy: candidate.proxy.clone(),
+        limits,
+        resolve_error,
+    }
+}
+
+/// 用已准备的参数执行一次无缓存探测（保留旧引擎行为）。
+pub(crate) async fn execute_prepared_probe(
+    state: &Arc<AppState>,
+    config: &Config,
+    candidate: &Candidate,
+    prepared: &PreparedProbe,
+    memo: &std::sync::Mutex<RunMemo>,
+    gates: &ProbeGates,
+) -> CandidateOutcome {
+    if let Some(error) = &prepared.resolve_error {
+        let measurement = Measurement {
+            reachable: true,
+            probe_error: true,
+            error: Some(error.clone()),
+            ..Measurement::default()
+        };
+        let verdict = evaluate(&candidate.rules, &measurement);
+        return CandidateOutcome {
+            candidate: candidate.clone(),
+            measurement,
+            verdict,
+            bytes: 0,
+            duration_ms: 0,
+            ffprobe_skipped: false,
+        };
+    }
+    let dash_fallback = dash_url_change(candidate, config);
+    let probe_mode = prepared.mode;
+    let host_key = prepared.host_key;
+    let key = memo_fingerprint(&prepared.probe_url, candidate, probe_mode);
+    let (url_cached, url_ffprobe_skipped, host_cached) = {
         let memo = memo.lock().unwrap_or_else(|error| error.into_inner());
         let url_cached = memo.get(key).cloned();
+        let url_ffprobe_skipped = memo.ffprobe_skipped(key);
         let host_cached =
             should_use_host_cache(candidate, probe_mode, config.quality.ffprobe, dash_fallback)
                 .then(|| {
@@ -878,23 +1008,24 @@ pub(crate) async fn probe_candidate(
                         .cloned()
                 })
                 .flatten();
-        (url_cached, host_cached)
+        (url_cached, url_ffprobe_skipped, host_cached)
     };
     let output = match (url_cached, host_cached) {
         (Some(measurement), _) => ProbeOutput {
             measurement,
             bytes: 0,
             duration_ms: 0,
+            ffprobe_skipped: url_ffprobe_skipped,
         },
         (None, Some(cached)) => {
-            let client = state.probe_client_for_candidate(candidate.proxy.as_ref());
+            let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
             let mut output = probe(
                 &client,
-                &probe_url,
-                &candidate.headers,
+                &prepared.probe_url,
+                &prepared.headers,
                 host_cache_probe_mode(&candidate.rules),
                 candidate.rules.max_resolution_px,
-                &probe_limits(config, state.ffprobe(), state.ffprobe_ready().await),
+                &prepared.limits,
                 gates,
             )
             .await;
@@ -902,24 +1033,25 @@ pub(crate) async fn probe_candidate(
             output
         }
         (None, None) => {
-            let client = state.probe_client_for_candidate(candidate.proxy.as_ref());
+            let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
             let output = probe(
                 &client,
-                &probe_url,
-                &candidate.headers,
+                &prepared.probe_url,
+                &prepared.headers,
                 probe_mode,
                 candidate.rules.max_resolution_px,
-                &probe_limits(config, state.ffprobe(), state.ffprobe_ready().await),
+                &prepared.limits,
                 gates,
             )
             .await;
             memo.lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(
+                .insert_with_skip(
                     key,
                     host_key,
                     output.measurement.clone(),
                     candidate.rules.host_cache,
+                    output.ffprobe_skipped,
                 );
             output
         }
@@ -935,7 +1067,21 @@ pub(crate) async fn probe_candidate(
         verdict,
         bytes: output.bytes,
         duration_ms: output.duration_ms,
+        ffprobe_skipped: output.ffprobe_skipped,
     }
+}
+
+/// 探测一个候选。`resolve` 时先执行频道的解析脚本。
+pub(crate) async fn probe_candidate(
+    state: &Arc<AppState>,
+    config: &Config,
+    candidate: &Candidate,
+    memo: &std::sync::Mutex<RunMemo>,
+    resolve: bool,
+    gates: &ProbeGates,
+) -> CandidateOutcome {
+    let prepared = prepare_probe(state, config, candidate, resolve).await;
+    execute_prepared_probe(state, config, candidate, &prepared, memo, gates).await
 }
 
 fn paused_outcome(
@@ -1110,6 +1256,7 @@ mod tests {
             },
             bytes: 0,
             duration_ms: 0,
+            ffprobe_skipped: false,
         }
     }
 

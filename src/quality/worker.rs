@@ -24,7 +24,11 @@ use crate::{
         admission::{
             candidate_rules, rule_hash, url_hash_hex, Candidate, CandidateScope, ProbeSignature,
         },
-        gate::{self, CandidateOutcome, RunMemo},
+        cache::{
+            self, Capabilities, FlightAwait, FlightOutcome, FlightTicket, ProbeCacheKey,
+            ProbeKeyInputs,
+        },
+        gate::{self, CandidateOutcome, PreparedProbe, RunMemo},
         identity::{
             self, candidate_fingerprint, encode_length_prefixed, sha256_hex, FingerprintInput,
             PendingKind, PENDING_PAYLOAD_VERSION,
@@ -190,6 +194,19 @@ pub struct ProbeRequest {
     pub yield_requested: CancelFlag,
     /// 任务级测量缓存。同任务的多个候选共享同一实例。
     pub memo: Arc<Mutex<RunMemo>>,
+    /// 缓存路径已准备并解析的探测参数。为空时由探测适配器自行准备。
+    pub(crate) prepared: Option<PreparedProbe>,
+}
+
+/// worker 单次探测结果：真实探测、缓存复用或等待共享。
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerProbeResult {
+    pub outcome: CandidateOutcome,
+    pub class: SampleClass,
+    pub measured_at: i64,
+    pub cached: bool,
+    pub cacheable: bool,
+    pub probe_group: String,
 }
 
 /// 单候选探测接口。
@@ -204,15 +221,30 @@ pub struct RealProber;
 #[async_trait::async_trait]
 impl Prober for RealProber {
     async fn probe(&self, state: &Arc<AppState>, request: ProbeRequest) -> CandidateOutcome {
-        gate::probe_candidate(
-            state,
-            request.config.as_ref(),
-            &request.candidate,
-            &request.memo,
-            request.resolve_upstream,
-            &request.gates,
-        )
-        .await
+        match request.prepared.as_ref() {
+            Some(prepared) => {
+                gate::execute_prepared_probe(
+                    state,
+                    request.config.as_ref(),
+                    &request.candidate,
+                    prepared,
+                    &request.memo,
+                    &request.gates,
+                )
+                .await
+            }
+            None => {
+                gate::probe_candidate(
+                    state,
+                    request.config.as_ref(),
+                    &request.candidate,
+                    &request.memo,
+                    request.resolve_upstream,
+                    &request.gates,
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -1557,7 +1589,7 @@ fn resolve_upstream_for(item: &WorkItem) -> bool {
     )
 }
 
-fn stored_measurement(outcome: &CandidateOutcome) -> StoredMeasurement {
+fn stored_measurement(outcome: &CandidateOutcome, budget_cut: bool) -> StoredMeasurement {
     let measurement = &outcome.measurement;
     StoredMeasurement {
         reachable: measurement.reachable,
@@ -1572,7 +1604,7 @@ fn stored_measurement(outcome: &CandidateOutcome) -> StoredMeasurement {
         width: measurement.width.map(u32::from),
         height: measurement.height.map(u32::from),
         bytes: outcome.bytes,
-        complete: !measurement.probe_error,
+        complete: !measurement.probe_error && !outcome.ffprobe_skipped && !budget_cut,
     }
 }
 
@@ -1636,12 +1668,11 @@ fn ledger_reuse_sample(
     }
     let (class, outcome, measurement) = match row.status {
         LedgerStatus::Admitted | LedgerStatus::Kept => {
-            let measurement = serde_json::from_str::<StoredMeasurement>(&row.measurement).ok();
-            (
-                SampleClass::LedgerVerdictReuse,
-                SampleOutcome::Pass,
-                measurement,
-            )
+            let stored = serde_json::from_str::<StoredMeasurement>(&row.measurement).ok()?;
+            if !stored.complete || stored.probe_error {
+                return None;
+            }
+            (SampleClass::LedgerVerdictReuse, SampleOutcome::Pass, None)
         }
         LedgerStatus::Measured => {
             let stored = serde_json::from_str::<StoredMeasurement>(&row.measurement).ok()?;
@@ -1709,9 +1740,271 @@ fn evaluate_stop_reason(
 enum BatchItemResult {
     Reused(Box<SampleSummary>),
     Probed {
-        outcome: Box<CandidateOutcome>,
+        result: Box<WorkerProbeResult>,
         stored: StoredMeasurement,
+        write_ledger: bool,
     },
+    CancelledWaiter,
+}
+
+fn probe_flight_key(
+    candidate: &Candidate,
+    prepared: &PreparedProbe,
+) -> (ProbeCacheKey, Capabilities) {
+    let proxy_identity = gate::proxy_identity(prepared.proxy.as_ref());
+    let key = cache::probe_cache_key(&ProbeKeyInputs {
+        actual_url: probe::clean_url(&prepared.probe_url),
+        resolver_fingerprint: &prepared.resolver_fingerprint,
+        mode: prepared.mode,
+        ffprobe_executed: prepared.ffprobe_executed,
+        ffprobe_ready: prepared.limits.ffprobe_ready,
+        max_resolution_px: candidate.rules.max_resolution_px,
+        limits: &prepared.limits,
+        headers: &prepared.headers,
+        proxy_identity: &proxy_identity,
+    });
+    let required = Capabilities::required(prepared.mode, prepared.ffprobe_executed);
+    (key, required)
+}
+
+fn candidate_verdict(config: &Config, candidate: &Candidate, measurement: &Measurement) -> Verdict {
+    if gate::dash_url_change(candidate, config) {
+        gate::reachability_only_verdict(measurement)
+    } else {
+        evaluate(&candidate.rules, measurement)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_real_probe(
+    state: &Arc<AppState>,
+    config: &Arc<Config>,
+    item: &WorkItem,
+    prepared: Option<&PreparedProbe>,
+    prober: &Arc<dyn Prober>,
+    runtime: &Arc<ProbeRuntime>,
+    budget: &Arc<TaskGroupBudget>,
+    memo: &Arc<Mutex<RunMemo>>,
+    ctx: &ProbeContext,
+    class: SampleClass,
+    probe_group: String,
+) -> (WorkerProbeResult, StoredMeasurement) {
+    let permit = runtime.acquire_probe().await;
+    let gates = ProbeGates {
+        capture_semaphore: runtime.captures_arc(),
+        ffprobe_semaphore: runtime.ffprobes_arc(),
+        ffprobe_counter: budget.ffprobe_count.clone(),
+        max_ffprobe_per_run: budget.max_ffprobe,
+    };
+    let request = ProbeRequest {
+        candidate: item.candidate.clone(),
+        config: config.clone(),
+        resolve_upstream: resolve_upstream_for(item),
+        gates,
+        cancel: ctx.cancel.clone(),
+        yield_requested: ctx.yield_requested.clone(),
+        memo: memo.clone(),
+        prepared: prepared.cloned(),
+    };
+    let mut outcome = prober.probe(state, request).await;
+    drop(permit);
+    budget.add_bytes(outcome.bytes);
+    if prepared.is_some_and(|prepared| prepared.ffprobe_skipped) {
+        outcome.ffprobe_skipped = true;
+    }
+    let budget_cut =
+        budget.byte_budget_exceeded() || budget.time_exceeded() || budget.soft_exceeded();
+    let stored = stored_measurement(&outcome, budget_cut);
+    let measured_at = crate::schedule::now_epoch();
+    let result = WorkerProbeResult {
+        outcome,
+        class,
+        measured_at,
+        cached: false,
+        cacheable: stored.complete,
+        probe_group,
+    };
+    (result, stored)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_batch_item(
+    state: Arc<AppState>,
+    config: Arc<Config>,
+    item: WorkItem,
+    prober: Arc<dyn Prober>,
+    runtime: Arc<ProbeRuntime>,
+    budget: Arc<TaskGroupBudget>,
+    memo: Arc<Mutex<RunMemo>>,
+    ctx: ProbeContext,
+    attempts: u32,
+    now: i64,
+    batch_index: usize,
+    index: usize,
+) -> BatchItemResult {
+    if let Some(sample) = ledger_reuse_sample(&state, &ctx, &item, attempts, now) {
+        return BatchItemResult::Reused(Box::new(sample));
+    }
+    let resolve_upstream = resolve_upstream_for(&item);
+    let class = if item.class == WorkItemClass::ManualChannel {
+        SampleClass::ManualChannel
+    } else {
+        SampleClass::RealProbe
+    };
+    if !config.quality.probe_cache_enabled {
+        let probe_group = format!("{}:{}:{}", ctx.task_id, batch_index, index);
+        let (result, stored) = run_real_probe(
+            &state,
+            &config,
+            &item,
+            None,
+            &prober,
+            &runtime,
+            &budget,
+            &memo,
+            &ctx,
+            class,
+            probe_group,
+        )
+        .await;
+        return BatchItemResult::Probed {
+            result: Box::new(result),
+            stored,
+            write_ledger: true,
+        };
+    }
+
+    let prepared =
+        gate::prepare_probe(&state, config.as_ref(), &item.candidate, resolve_upstream).await;
+    let (key, required) = probe_flight_key(&item.candidate, &prepared);
+    let bypass = ctx.bypass_cache;
+    let mut skip_cache = false;
+    loop {
+        let ticket = if skip_cache {
+            state
+                .probe_cache
+                .join_flight_uncached(key.clone(), required)
+        } else {
+            state
+                .probe_cache
+                .join_flight(key.clone(), required, bypass, Instant::now())
+        };
+        match ticket {
+            FlightTicket::Cached(cached) => {
+                let stored = cached.measurement.clone();
+                let measurement = measurement_from_stored(&stored);
+                let verdict = candidate_verdict(&config, &item.candidate, &measurement);
+                let pass = verdict.ok && cached.complete && stored.complete && !stored.probe_error;
+                if pass {
+                    let outcome = CandidateOutcome {
+                        candidate: item.candidate.clone(),
+                        measurement,
+                        verdict,
+                        bytes: 0,
+                        duration_ms: 0,
+                        ffprobe_skipped: !cached.complete && !stored.probe_error,
+                    };
+                    return BatchItemResult::Probed {
+                        result: Box::new(WorkerProbeResult {
+                            outcome,
+                            class: SampleClass::CacheReuse,
+                            measured_at: cached.measured_at,
+                            cached: true,
+                            cacheable: false,
+                            probe_group: key.as_hex().to_string(),
+                        }),
+                        stored,
+                        write_ledger: false,
+                    };
+                }
+                state.probe_cache.mark_cached_hit_as_miss();
+                skip_cache = true;
+            }
+            FlightTicket::Leader(leader) => {
+                let probe_group = leader.probe_group().to_string();
+                let (result, stored) = run_real_probe(
+                    &state,
+                    &config,
+                    &item,
+                    Some(&prepared),
+                    &prober,
+                    &runtime,
+                    &budget,
+                    &memo,
+                    &ctx,
+                    class,
+                    probe_group,
+                )
+                .await;
+                if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
+                    state.probe_cache.abort_flight(leader);
+                    return BatchItemResult::Probed {
+                        result: Box::new(result),
+                        stored,
+                        write_ledger: false,
+                    };
+                }
+                let flight_outcome = FlightOutcome {
+                    measurement: stored.clone(),
+                    measured_at: result.measured_at,
+                    complete: stored.complete,
+                    probe_group: result.probe_group.clone(),
+                };
+                state.probe_cache.complete_flight(
+                    leader,
+                    flight_outcome,
+                    Instant::now(),
+                    result.cacheable,
+                );
+                return BatchItemResult::Probed {
+                    result: Box::new(result),
+                    stored,
+                    write_ledger: true,
+                };
+            }
+            FlightTicket::Waiter(waiter) => {
+                match state
+                    .probe_cache
+                    .wait_flight(waiter, ctx.cancel.clone())
+                    .await
+                {
+                    FlightAwait::Shared(shared) => {
+                        let stored = shared.measurement;
+                        let measurement = measurement_from_stored(&stored);
+                        let verdict = candidate_verdict(&config, &item.candidate, &measurement);
+                        let ffprobe_skipped = !shared.complete && !stored.probe_error;
+                        let outcome = CandidateOutcome {
+                            candidate: item.candidate.clone(),
+                            measurement,
+                            verdict,
+                            bytes: 0,
+                            duration_ms: 0,
+                            ffprobe_skipped,
+                        };
+                        let result = WorkerProbeResult {
+                            outcome,
+                            class: SampleClass::RealProbe,
+                            measured_at: shared.measured_at,
+                            cached: false,
+                            cacheable: shared.complete,
+                            probe_group: shared.probe_group,
+                        };
+                        return BatchItemResult::Probed {
+                            result: Box::new(result),
+                            stored,
+                            write_ledger: true,
+                        };
+                    }
+                    FlightAwait::Cancelled => return BatchItemResult::CancelledWaiter,
+                    FlightAwait::Retry => {
+                        if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
+                            return BatchItemResult::CancelledWaiter;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 执行一批探测并写入测量账本。不提交判定或配置。
@@ -1787,7 +2080,7 @@ pub async fn probe_task(
             .min(items.len() - processed)
             .max(1);
         let batch: Vec<WorkItem> = items[processed..processed + batch_len].to_vec();
-        let futures = batch.iter().cloned().map(|item| {
+        let futures = batch.iter().cloned().enumerate().map(|(index, item)| {
             let state = state.clone();
             let prober = prober.clone();
             let runtime = runtime.clone();
@@ -1797,56 +2090,47 @@ pub async fn probe_task(
             let ctx = ctx.clone();
             let attempts = attempts_for(&item, &pending_attempts);
             async move {
-                if let Some(sample) = ledger_reuse_sample(&state, &ctx, &item, attempts, now) {
-                    return BatchItemResult::Reused(Box::new(sample));
-                }
-                let permit = runtime.acquire_probe().await;
-                let gates = ProbeGates {
-                    capture_semaphore: runtime.captures_arc(),
-                    ffprobe_semaphore: runtime.ffprobes_arc(),
-                    ffprobe_counter: budget.ffprobe_count.clone(),
-                    max_ffprobe_per_run: budget.max_ffprobe,
-                };
-                let request = ProbeRequest {
-                    candidate: item.candidate.clone(),
-                    config: config.clone(),
-                    resolve_upstream: resolve_upstream_for(&item),
-                    gates,
-                    cancel: ctx.cancel.clone(),
-                    yield_requested: ctx.yield_requested.clone(),
-                    memo: memo.clone(),
-                };
-                let outcome = prober.probe(&state, request).await;
-                drop(permit);
-                budget.add_bytes(outcome.bytes);
-                let stored = stored_measurement(&outcome);
-                BatchItemResult::Probed {
-                    outcome: Box::new(outcome),
-                    stored,
-                }
+                probe_batch_item(
+                    state,
+                    config,
+                    item,
+                    prober,
+                    runtime,
+                    budget,
+                    memo,
+                    ctx,
+                    attempts,
+                    now,
+                    batch_index,
+                    index,
+                )
+                .await
             }
         });
         let results = futures_util::future::join_all(futures).await;
         let batch_now = crate::schedule::now_epoch();
         let mut ledger_rows = Vec::new();
         let mut ledger_recovery = Vec::new();
-        for (index, (item, result)) in batch.iter().zip(results).enumerate() {
+        for (item, result) in batch.iter().zip(results) {
             match result {
                 BatchItemResult::Reused(sample) => samples.push(*sample),
-                BatchItemResult::Probed { outcome, stored } => {
+                BatchItemResult::CancelledWaiter => {}
+                BatchItemResult::Probed {
+                    result,
+                    stored,
+                    write_ledger,
+                } => {
+                    let result = *result;
                     let attempts = attempts_for(item, &pending_attempts);
-                    let class = if item.class == WorkItemClass::ManualChannel {
-                        SampleClass::ManualChannel
+                    let verdict = if result.outcome.verdict.reason == Reason::Unknown {
+                        evaluate(&item.candidate.rules, &result.outcome.measurement)
                     } else {
-                        SampleClass::RealProbe
+                        result.outcome.verdict
                     };
-                    let verdict = if outcome.verdict.reason == Reason::Unknown {
-                        evaluate(&item.candidate.rules, &outcome.measurement)
-                    } else {
-                        outcome.verdict
-                    };
-                    let outcome_label = sample_outcome(outcome.measurement.probe_error, &verdict);
-                    let measurement = (class == SampleClass::ManualChannel).then(|| stored.clone());
+                    let outcome_label =
+                        sample_outcome(result.outcome.measurement.probe_error, &verdict);
+                    let measurement = (item.class == WorkItemClass::ManualChannel || result.cached)
+                        .then(|| stored.clone());
                     let sample_index = samples.len();
                     samples.push(SampleSummary {
                         slot: ctx.slot.clone(),
@@ -1861,21 +2145,19 @@ pub async fn probe_task(
                         identity_key: item.identity_key.clone(),
                         guard_scope: ctx.guard_scope,
                         outcome: outcome_label,
-                        class,
-                        measured_at: batch_now,
+                        class: result.class,
+                        measured_at: result.measured_at,
                         attempts,
-                        probe_group: format!("{}:{}:{}", ctx.task_id, batch_index, index),
+                        probe_group: result.probe_group,
                         measurement,
                         invalid: false,
                         note: None,
                     });
-                    if class != SampleClass::ManualChannel {
-                        ledger_recovery.push((sample_index, stored.clone()));
-                    }
-                    if class != SampleClass::ManualChannel
+                    let write_row = write_ledger
+                        && item.class != WorkItemClass::ManualChannel
                         && !item.candidate.source_id.is_empty()
-                        && !ctx.incarnation.is_empty()
-                    {
+                        && !ctx.incarnation.is_empty();
+                    if write_row {
                         if let Some(fingerprint) = item.candidate_fingerprint.clone() {
                             let rule = rule_hash(&item.candidate.rules, &probe_signature);
                             let encoded =
@@ -1890,10 +2172,11 @@ pub async fn probe_task(
                                 probe_fingerprint: probe_fp.clone(),
                                 status: LedgerStatus::Measured,
                                 attempts,
-                                checked_at: batch_now,
+                                checked_at: result.measured_at,
                                 next_check_at: 0,
                                 measurement: encoded,
                             });
+                            ledger_recovery.push((sample_index, stored.clone()));
                         }
                     }
                 }
@@ -2356,7 +2639,7 @@ mod tests {
             rules::{Measurement, Verdict},
             task_store::{
                 GuardScope, LedgerRow, LedgerStatus, NewPending, PendingPayload, PendingState,
-                StoredMeasurement, TaskStore, LEASE_SECS,
+                SourceState, StoredMeasurement, TaskStore, LEASE_SECS,
             },
         },
         subscription::{PlannedChannel, PlannedGroup},
@@ -2374,6 +2657,18 @@ mod tests {
 
     impl ProbeFixture {
         fn new(concurrency: u32) -> Self {
+            Self::new_with(concurrency, |_| {})
+        }
+
+        fn new_cached(concurrency: u32) -> Self {
+            Self::new_with(concurrency, |config| {
+                config.quality.probe_cache_enabled = true;
+                config.quality.probe_cache_ttl_secs = 120;
+                config.quality.probe_cache_max_entries = 2048;
+            })
+        }
+
+        fn new_with(concurrency: u32, patch: impl FnOnce(&mut Config)) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("tvb-worker-probe-{}", uuid::Uuid::new_v4()));
             let mut config = Config::default();
@@ -2388,6 +2683,7 @@ mod tests {
                 mode: "sync".into(),
                 ..PlaylistSource::default()
             });
+            patch(&mut config);
             let state = Arc::new(
                 AppState::new(
                     dir.join("tvb.db"),
@@ -2412,6 +2708,44 @@ mod tests {
                 source,
                 now,
             }
+        }
+
+        fn tx<T>(
+            &self,
+            run: impl FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T>,
+        ) -> anyhow::Result<T> {
+            let mut conn = self
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let tx = conn.transaction()?;
+            let value = run(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        }
+
+        fn seed_source_state(&self) -> SourceState {
+            let config = self.state.snapshot();
+            let source = config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| source.id == "s1")
+                .expect("测试源");
+            let row = SourceState {
+                source_id: "s1".into(),
+                incarnation: "inc".into(),
+                generation: 1,
+                plan_hash: identity::plan_hash(&config, source),
+                resync_due: 0,
+                recovery_attempts: 0,
+                recovery_next_due: 0,
+                updated_at: self.now,
+            };
+            self.tx(|tx| TaskStore::put_source_state_tx(tx, &row))
+                .expect("写入源状态");
+            row
         }
 
         fn seed_pending(&self, rows: &[NewPending]) -> Vec<crate::quality::task_store::PendingRow> {
@@ -2528,6 +2862,108 @@ mod tests {
         }
     }
 
+    fn fixture_pending(fixture: &ProbeFixture, key: &str, url: &str) -> NewPending {
+        let mut row = new_pending(key, url, 0, GuardScope::Source);
+        row.plan_hash = identity::plan_hash(&fixture.config, &fixture.source);
+        row
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn url_change_pending(
+        fixture: &ProbeFixture,
+        planned_key: &str,
+        new_url: &str,
+        group_name: &str,
+        gid: &str,
+        cid: &str,
+        old_key: &str,
+        old_url: &str,
+    ) -> NewPending {
+        let payload = PendingPayload {
+            channel: PlannedChannel {
+                key: planned_key.into(),
+                id_base: planned_key.into(),
+                name: format!("新频道{planned_key}"),
+                source_name: format!("新频道{planned_key}"),
+                rule_key: planned_key.into(),
+                output_hidden: false,
+                url: new_url.into(),
+                source_group: group_name.into(),
+                target: format!("group:{group_name}"),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo: None,
+                headers: Vec::new(),
+                dash: false,
+            },
+            group: PlannedGroup {
+                original: group_name.into(),
+                target: format!("group:{group_name}"),
+                name: group_name.into(),
+                merge_id: String::new(),
+                count: 1,
+                quality: None,
+            },
+        };
+        NewPending {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: PendingKind::UrlChange,
+            existing_gid: gid.into(),
+            existing_cid: cid.into(),
+            existing_key: old_key.into(),
+            existing_url_hash: url_hash_hex(old_url),
+            planned_key: planned_key.into(),
+            candidate_fingerprint: format!("pending-{planned_key}"),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).expect("序列化载荷"),
+            plan_hash: identity::plan_hash(&fixture.config, &fixture.source),
+            state: PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: GuardScope::Source,
+            next_due: 0,
+        }
+    }
+
+    async fn prepared_flight(
+        fixture: &ProbeFixture,
+        item: &WorkItem,
+    ) -> (ProbeCacheKey, Capabilities, PreparedProbe) {
+        let prepared = gate::prepare_probe(
+            &fixture.state,
+            fixture.config.as_ref(),
+            &item.candidate,
+            resolve_upstream_for(item),
+        )
+        .await;
+        let (key, required) = probe_flight_key(&item.candidate, &prepared);
+        (key, required, prepared)
+    }
+
+    fn seed_cached_measurement(
+        fixture: &ProbeFixture,
+        key: ProbeCacheKey,
+        required: Capabilities,
+        mode: probe::ProbeMode,
+        measurement: StoredMeasurement,
+        measured_at: i64,
+    ) {
+        let cached = crate::quality::cache::CachedProbe {
+            measurement,
+            mode,
+            capabilities: required,
+            measured_at,
+            complete: true,
+        };
+        assert!(fixture.state.probe_cache.put(
+            key,
+            cached,
+            Instant::now(),
+            fixture.state.probe_cache.epoch(),
+        ));
+    }
+
     type ProbeHook = Arc<dyn Fn(usize) + Send + Sync>;
 
     struct FakeProber {
@@ -2537,6 +2973,10 @@ mod tests {
         barrier: Option<Arc<tokio::sync::Barrier>>,
         hook: Option<ProbeHook>,
         bytes: u64,
+        fail: bool,
+        speed_mib: f64,
+        ffprobe_skipped: bool,
+        delay_ms: u64,
     }
 
     impl FakeProber {
@@ -2548,6 +2988,10 @@ mod tests {
                 barrier: None,
                 hook: None,
                 bytes: 1024,
+                fail: false,
+                speed_mib: 5.0,
+                ffprobe_skipped: false,
+                delay_ms: 0,
             }
         }
     }
@@ -2564,29 +3008,55 @@ mod tests {
             if let Some(hook) = &self.hook {
                 hook(call);
             }
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
             tokio::task::yield_now().await;
-            let measurement = Measurement {
-                reachable: true,
-                probe_error: false,
-                http_status: Some(200),
-                delay_ms: Some(12),
-                speed_mib: Some(5.0),
-                width: None,
-                height: None,
-                error: None,
+            let (measurement, verdict) = if self.fail {
+                (
+                    Measurement {
+                        reachable: false,
+                        probe_error: false,
+                        http_status: None,
+                        delay_ms: None,
+                        speed_mib: None,
+                        width: None,
+                        height: None,
+                        error: Some("连接失败".into()),
+                    },
+                    Verdict {
+                        ok: false,
+                        reachable: false,
+                        reason: Reason::Unreachable,
+                    },
+                )
+            } else {
+                (
+                    Measurement {
+                        reachable: true,
+                        probe_error: false,
+                        http_status: Some(200),
+                        delay_ms: Some(12),
+                        speed_mib: Some(self.speed_mib),
+                        width: None,
+                        height: None,
+                        error: None,
+                    },
+                    Verdict {
+                        ok: true,
+                        reachable: true,
+                        reason: Reason::Pass,
+                    },
+                )
             };
             self.active.fetch_sub(1, Ordering::SeqCst);
-            let verdict = Verdict {
-                ok: true,
-                reachable: true,
-                reason: crate::quality::rules::Reason::Pass,
-            };
             CandidateOutcome {
                 candidate: request.candidate,
                 measurement,
                 verdict,
                 bytes: self.bytes,
                 duration_ms: 1,
+                ffprobe_skipped: self.ffprobe_skipped,
             }
         }
     }
@@ -3922,6 +4392,7 @@ http://up/new.m3u8\n";
                 },
                 bytes: 0,
                 duration_ms: 1,
+                ffprobe_skipped: false,
             }
         }
     }
@@ -4354,5 +4825,673 @@ http://up/new.m3u8\n";
             .iter()
             .flat_map(|group| group.channels.iter())
             .any(|channel| channel.id == "c2"));
+    }
+
+    #[tokio::test]
+    async fn prepare_probe_returns_resolved_url_and_resolver_fingerprint() {
+        use crate::config::model::{Channel, Group};
+        use crate::quality::{admission::url_hash_hex, gate};
+
+        let dir = std::env::temp_dir().join(format!("tvb-prepare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("resolvers")).expect("建目录");
+        let mut config = Config::default();
+        config.cache.disk_path = dir.to_string_lossy().into_owned();
+        config.quality.enabled = true;
+        config.quality.probe_mode = "reachability".into();
+        let channel = Channel {
+            id: "c1".into(),
+            name: "频道".into(),
+            url: "http://up/live.m3u8".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            sync_follow: true,
+            ..Channel::default()
+        };
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "组".into(),
+            channels: vec![channel.clone()],
+            ..Group::default()
+        });
+        let state = Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config.clone(),
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("创建状态"),
+        );
+        let candidate = Candidate {
+            key: "sync:s1:k1".into(),
+            scope: CandidateScope::Sync,
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            gid: "g1".into(),
+            cid: "c1".into(),
+            name: "频道".into(),
+            target_group: "组".into(),
+            url: channel.url.clone(),
+            existing_url: None,
+            headers: Vec::new(),
+            proxy: None,
+            rules: crate::quality::rules::EffectiveRules::default(),
+            url_hash: url_hash_hex(&channel.url),
+            is_url_change: true,
+            sync_follow: true,
+            offline_on_fail: false,
+            interval_secs: 6 * 3_600,
+            previous_first_fail_at: None,
+        };
+
+        let plain = gate::prepare_probe(&state, &config, &candidate, true).await;
+        assert_eq!(plain.probe_url, candidate.url, "无脚本沿用配置 URL");
+        assert!(!plain.resolver_fingerprint.is_empty());
+        let mut changed_url = candidate.clone();
+        changed_url.url = "http://up/other.m3u8".into();
+        let other_url = gate::prepare_probe(&state, &config, &changed_url, false).await;
+        assert_ne!(
+            plain.resolver_fingerprint, other_url.resolver_fingerprint,
+            "配置 URL 进入解析指纹"
+        );
+
+        let mut script_config = config.clone();
+        script_config.groups[0].channels[0]
+            .extra
+            .insert("resolver_script".into(), serde_json::json!("resolve.py"));
+        script_config.groups[0].channels[0]
+            .extra
+            .insert("resolver_arg".into(), serde_json::json!("a"));
+        std::fs::write(
+            dir.join("resolvers/resolve.py"),
+            "print('http://resolved/live.m3u8')\n",
+        )
+        .expect("写脚本");
+        let with_script = gate::prepare_probe(&state, &script_config, &candidate, false).await;
+        assert_ne!(
+            with_script.resolver_fingerprint, plain.resolver_fingerprint,
+            "脚本进入解析指纹"
+        );
+        let mut other_arg = script_config.clone();
+        other_arg.groups[0].channels[0]
+            .extra
+            .insert("resolver_arg".into(), serde_json::json!("b"));
+        let with_arg = gate::prepare_probe(&state, &other_arg, &candidate, false).await;
+        assert_ne!(
+            with_arg.resolver_fingerprint, with_script.resolver_fingerprint,
+            "参数进入解析指纹"
+        );
+        let resolved = gate::prepare_probe(&state, &script_config, &candidate, true).await;
+        assert_eq!(resolved.probe_url, "http://resolved/live.m3u8");
+        let script_changed_url =
+            gate::prepare_probe(&state, &script_config, &changed_url, false).await;
+        assert_ne!(
+            script_changed_url.resolver_fingerprint, with_script.resolver_fingerprint,
+            "指纹覆盖脚本与配置 URL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fail_stored() -> StoredMeasurement {
+        StoredMeasurement {
+            reachable: false,
+            probe_error: false,
+            error: Some("连接失败".into()),
+            http_status: None,
+            delay_ms: None,
+            speed_mib: None,
+            width: None,
+            height: None,
+            bytes: 0,
+            complete: true,
+        }
+    }
+
+    async fn run_probe_and_commit(
+        fixture: &ProbeFixture,
+        items: Vec<WorkItem>,
+        task: &Task,
+        fake: Arc<FakeProber>,
+    ) -> (ProbeOutcome, TaskReport) {
+        let budget = fixture.budget(task);
+        let outcome = run_probe(fixture, items, task, budget, fake).await;
+        let report = crate::quality::commit::commit_single(
+            &fixture.state,
+            task,
+            &outcome.samples,
+            outcome.stop,
+            crate::schedule::now_epoch(),
+        )
+        .await;
+        (outcome, report)
+    }
+
+    #[tokio::test]
+    async fn probe_task_uses_cached_pass_without_prober_and_marks_cached() {
+        let fixture = ProbeFixture::new_cached(1);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("指纹");
+        let (key, required, prepared) = prepared_flight(&fixture, &items[0]).await;
+        let cached_at = fixture.now - 30;
+        seed_cached_measurement(
+            &fixture,
+            key,
+            required,
+            prepared.mode,
+            pass_stored(),
+            cached_at,
+        );
+        let task = fixture.task();
+        let fake = Arc::new(FakeProber::new());
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            0,
+            "缓存命中不得调用 Prober"
+        );
+        assert_eq!(outcome.samples.len(), 1);
+        let sample = &outcome.samples[0];
+        assert_eq!(sample.class, SampleClass::CacheReuse);
+        assert_eq!(sample.measured_at, cached_at);
+        assert_eq!(fixture.state.probe_cache.stats().hits, 1);
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert!(result.cached, "缓存复用结果必须标记 cached");
+        assert_eq!(result.measured_at, cached_at);
+        assert_eq!(result.next_check_at, cached_at + 6 * 3_600);
+        assert!(
+            fixture
+                .state
+                .task_store
+                .ledger_get("s1", "inc", &fingerprint)
+                .expect("查询账本")
+                .is_none(),
+            "缓存命中不得新增或推进账本"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_failed_verdict_triggers_real_probe() {
+        let fixture = ProbeFixture::new_cached(1);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("指纹");
+        let (key, required, prepared) = prepared_flight(&fixture, &items[0]).await;
+        let cached_at = fixture.now - 40;
+        seed_cached_measurement(
+            &fixture,
+            key,
+            required,
+            prepared.mode,
+            fail_stored(),
+            cached_at,
+        );
+        let task = fixture.task();
+        let mut fake = FakeProber::new();
+        fake.fail = true;
+        let fake = Arc::new(fake);
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "缓存判定失败必须真实探测"
+        );
+        assert_eq!(outcome.samples.len(), 1);
+        let sample = &outcome.samples[0];
+        assert_eq!(sample.class, SampleClass::RealProbe);
+        assert_ne!(sample.measured_at, cached_at);
+        assert_eq!(report.stats.real_probes, 1, "guard 真实样本计入真实探测");
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "rejected");
+        assert!(!result.cached);
+        assert_eq!(result.measured_at, sample.measured_at);
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本")
+            .expect("账本 verdict");
+        assert_eq!(ledger.status, LedgerStatus::Rejected);
+        let stored: StoredMeasurement =
+            serde_json::from_str(&ledger.measurement).expect("解析测量");
+        assert_eq!(
+            stored.error.as_deref(),
+            Some("连接失败"),
+            "账本基于真实探测"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_hit_failure_reroute_counts_as_miss_and_success_hit_counts_as_hit() {
+        // 成功命中计 hit。
+        {
+            let fixture = ProbeFixture::new_cached(1);
+            let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+            let items = fixture.work_items(&rows);
+            let (key, required, prepared) = prepared_flight(&fixture, &items[0]).await;
+            seed_cached_measurement(
+                &fixture,
+                key,
+                required,
+                prepared.mode,
+                pass_stored(),
+                fixture.now - 10,
+            );
+            let task = fixture.task();
+            let budget = fixture.budget(&task);
+            let fake = Arc::new(FakeProber::new());
+            let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(outcome.samples.len(), 1);
+            let stats = fixture.state.probe_cache.stats();
+            assert_eq!(stats.hits, 1, "成功命中计 hit");
+            assert_eq!(stats.misses, 0);
+            assert_eq!(stats.single_flight_merged, 0);
+        }
+        // 命中判定失败后转真实探测计 miss，不计 hit。
+        {
+            let fixture = ProbeFixture::new_cached(1);
+            let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+            let items = fixture.work_items(&rows);
+            let (key, required, prepared) = prepared_flight(&fixture, &items[0]).await;
+            seed_cached_measurement(
+                &fixture,
+                key,
+                required,
+                prepared.mode,
+                fail_stored(),
+                fixture.now - 10,
+            );
+            let task = fixture.task();
+            let budget = fixture.budget(&task);
+            let fake = Arc::new(FakeProber::new());
+            let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.samples.len(), 1);
+            assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+            let stats = fixture.state.probe_cache.stats();
+            assert_eq!(stats.hits, 0, "失败命中改计 miss");
+            assert_eq!(stats.misses, 1);
+            assert_eq!(stats.entries, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_bypass_skips_ledger_cache_and_single_flight() {
+        let fixture = ProbeFixture::new_cached(1);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("指纹");
+        let (key, required, prepared) = prepared_flight(&fixture, &items[0]).await;
+        let _inflight = match fixture.state.probe_cache.join_flight(
+            key.clone(),
+            required,
+            false,
+            Instant::now(),
+        ) {
+            FlightTicket::Leader(leader) => leader,
+            _ => panic!("预置 single-flight 应返回 Leader"),
+        };
+        let cached_at = fixture.now - 60;
+        seed_cached_measurement(
+            &fixture,
+            key.clone(),
+            required,
+            prepared.mode,
+            pass_stored(),
+            cached_at,
+        );
+        let config = fixture.state.snapshot();
+        let probe = ProbeSignature::from_config(&config, false);
+        fixture.put_ledger(&LedgerRow {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            candidate_fingerprint: fingerprint.clone(),
+            source_key: "k1".into(),
+            url_hash: items[0].candidate.url_hash.clone(),
+            rule_hash: rule_hash(&items[0].candidate.rules, &probe),
+            probe_fingerprint: probe_fingerprint(&probe),
+            status: LedgerStatus::Admitted,
+            attempts: 0,
+            checked_at: fixture.now,
+            next_check_at: fixture.now + 6 * 3_600,
+            measurement: serde_json::to_string(&pass_stored()).expect("序列化测量"),
+        });
+        let mut task = fixture.task();
+        task.bypass_cache = true;
+        let fake = Arc::new(FakeProber::new());
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "bypass 必须独立真实探测"
+        );
+        assert_eq!(outcome.samples.len(), 1);
+        let sample = &outcome.samples[0];
+        assert_eq!(sample.class, SampleClass::RealProbe);
+        assert!(sample.measured_at >= fixture.now);
+        assert_ne!(sample.measured_at, cached_at);
+        let stats = fixture.state.probe_cache.stats();
+        assert_eq!(stats.bypassed, 1);
+        assert_eq!(stats.single_flight_merged, 0, "bypass 不加入等待者");
+        let hit =
+            fixture
+                .state
+                .probe_cache
+                .get(&key, Instant::now(), fixture.state.probe_cache.epoch());
+        match hit {
+            crate::quality::cache::CacheLookup::Hit(probe) => {
+                assert_ne!(probe.measured_at, cached_at, "完成后刷新缓存");
+                assert_eq!(probe.measured_at, sample.measured_at);
+            }
+            _ => panic!("bypass 完成后应刷新缓存"),
+        }
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k1")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert!(!result.cached);
+        assert_eq!(result.measured_at, sample.measured_at);
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本")
+            .expect("刷新账本");
+        assert_eq!(ledger.status, LedgerStatus::Admitted);
+        assert!(ledger.checked_at >= fixture.now);
+    }
+
+    #[tokio::test]
+    async fn single_flight_waiter_is_real_sample_with_shared_probe_group() {
+        // 同任务两个同 key 新候选：leader 真实探测，等待者共享真实测量。
+        {
+            let fixture = ProbeFixture::new_cached(2);
+            fixture.seed_source_state();
+            let rows = fixture.seed_pending(&[
+                fixture_pending(&fixture, "k1", "http://up/shared.m3u8"),
+                fixture_pending(&fixture, "k2", "http://up/shared.m3u8"),
+            ]);
+            let items = fixture.work_items(&rows);
+            let fingerprints: Vec<String> = items
+                .iter()
+                .map(|item| item.candidate_fingerprint.clone().expect("指纹"))
+                .collect();
+            let task = fixture.task();
+            let mut fake = FakeProber::new();
+            fake.delay_ms = 50;
+            let fake = Arc::new(fake);
+            let budget = fixture.budget(&task);
+            let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+            assert_eq!(
+                fake.calls.load(Ordering::SeqCst),
+                1,
+                "同 key 只真实探测一次"
+            );
+            assert_eq!(outcome.samples.len(), 2);
+            assert!(outcome
+                .samples
+                .iter()
+                .all(|sample| sample.class == SampleClass::RealProbe));
+            assert_eq!(
+                outcome.samples[0].probe_group, outcome.samples[1].probe_group,
+                "leader 与等待者共享 probe_group"
+            );
+            assert_eq!(
+                outcome.samples[0].measured_at, outcome.samples[1].measured_at,
+                "等待者复用同一真实测量时间"
+            );
+            for fingerprint in &fingerprints {
+                let ledger = fixture
+                    .state
+                    .task_store
+                    .ledger_get("s1", "inc", fingerprint)
+                    .expect("查询账本")
+                    .expect("等待者写自己的测量行");
+                assert_eq!(ledger.status, LedgerStatus::Measured);
+                assert_eq!(
+                    ledger.checked_at, outcome.samples[0].measured_at,
+                    "等待者测量行 checked_at 取共享真实测量时间"
+                );
+            }
+            let report = crate::quality::commit::commit_single(
+                &fixture.state,
+                &task,
+                &outcome.samples,
+                outcome.stop,
+                crate::schedule::now_epoch(),
+            )
+            .await;
+            assert_eq!(report.disposition, TaskDisposition::Done);
+            assert_eq!(report.stats.real_probes, 1, "等待者共享不增加真实探测数");
+            for key in ["sync:s1:k1", "sync:s1:k2"] {
+                let result = fixture
+                    .state
+                    .quality_store
+                    .get(key)
+                    .expect("查询结果")
+                    .expect("结果已写入");
+                assert_eq!(result.action, "admitted");
+                assert!(!result.cached, "等待者仍是真实探测样本");
+                assert_eq!(result.measured_at, outcome.samples[0].measured_at);
+            }
+        }
+        // 等待者候选规则失败：仍按真实测量移出；guard tested 按 probe_group 去重。
+        for guard_enabled in [false, true] {
+            let fixture = ProbeFixture::new_with(2, move |config| {
+                config.quality.probe_cache_enabled = true;
+                config.quality.probe_cache_ttl_secs = 120;
+                config.quality.probe_cache_max_entries = 2048;
+                config.quality.probe_mode = "speed".into();
+                if guard_enabled {
+                    config.quality.guard_enabled = true;
+                    config.quality.max_remove_ratio = 0.75;
+                    config.quality.min_remove_count = 1;
+                }
+                config.groups.push(Group {
+                    id: "g1".into(),
+                    name: "宽松组".into(),
+                    origin: "sync".into(),
+                    source_id: "s1".into(),
+                    source_group: "宽松组".into(),
+                    quality: Some(QualityOverride {
+                        min_speed_mib: Some(1.0),
+                        ..QualityOverride::default()
+                    }),
+                    channels: vec![Channel {
+                        id: "c1".into(),
+                        name: "频道一".into(),
+                        url: "http://up/old1.m3u8".into(),
+                        source_id: "s1".into(),
+                        source_key: "old1".into(),
+                        sync_follow: true,
+                        ..Channel::default()
+                    }],
+                    ..Group::default()
+                });
+                config.groups.push(Group {
+                    id: "g2".into(),
+                    name: "严格组".into(),
+                    origin: "sync".into(),
+                    source_id: "s1".into(),
+                    source_group: "严格组".into(),
+                    quality: Some(QualityOverride {
+                        min_speed_mib: Some(10.0),
+                        ..QualityOverride::default()
+                    }),
+                    channels: vec![Channel {
+                        id: "c2".into(),
+                        name: "频道二".into(),
+                        url: "http://up/old2.m3u8".into(),
+                        source_id: "s1".into(),
+                        source_key: "old2".into(),
+                        sync_follow: true,
+                        ..Channel::default()
+                    }],
+                    ..Group::default()
+                });
+            });
+            fixture.seed_source_state();
+            let rows = fixture.seed_pending(&[
+                url_change_pending(
+                    &fixture,
+                    "new1",
+                    "http://up/new.m3u8",
+                    "新组",
+                    "g1",
+                    "c1",
+                    "old1",
+                    "http://up/old1.m3u8",
+                ),
+                url_change_pending(
+                    &fixture,
+                    "new2",
+                    "http://up/new.m3u8",
+                    "新组",
+                    "g2",
+                    "c2",
+                    "old2",
+                    "http://up/old2.m3u8",
+                ),
+            ]);
+            let items = fixture.work_items(&rows);
+            let task = fixture.task();
+            let mut fake = FakeProber::new();
+            fake.delay_ms = 50;
+            fake.speed_mib = 4.0;
+            let fake = Arc::new(fake);
+            let (outcome, report) =
+                run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.samples.len(), 2);
+            assert_eq!(
+                outcome.samples[0].probe_group, outcome.samples[1].probe_group,
+                "失败等待者仍共享 probe_group"
+            );
+            assert_eq!(outcome.samples[0].outcome, SampleOutcome::Pass);
+            assert_eq!(outcome.samples[1].outcome, SampleOutcome::Fail);
+            assert_eq!(report.stats.real_probes, 1);
+            let result = fixture
+                .state
+                .quality_store
+                .get("sync:s1:new2")
+                .expect("查询结果")
+                .expect("等待者结果");
+            if guard_enabled {
+                assert_eq!(
+                    result.action, "removal_paused",
+                    "guard tested 按 probe_group 只计 1 次，失败等待者触发 guard"
+                );
+                assert!(
+                    fixture
+                        .state
+                        .snapshot()
+                        .groups
+                        .iter()
+                        .flat_map(|group| group.channels.iter())
+                        .any(|channel| channel.id == "c2"),
+                    "guard 触发时不得移出"
+                );
+            } else {
+                assert_eq!(result.action, "removed", "失败等待者按真实测量移出");
+                assert!(!fixture
+                    .state
+                    .snapshot()
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.channels.iter())
+                    .any(|channel| channel.id == "c2"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ffprobe_skipped_measurement_is_not_reused_from_cache_or_ledger() {
+        let fixture = ProbeFixture::new_cached(1);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/1.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let fingerprint = items[0].candidate_fingerprint.clone().expect("指纹");
+        let task = fixture.task();
+        let mut skipped = FakeProber::new();
+        skipped.ffprobe_skipped = true;
+        let skipped = Arc::new(skipped);
+        let budget = fixture.budget(&task);
+        let outcome = run_probe(&fixture, items.clone(), &task, budget, skipped.clone()).await;
+        assert_eq!(skipped.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.samples.len(), 1);
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+        let ledger = fixture
+            .state
+            .task_store
+            .ledger_get("s1", "inc", &fingerprint)
+            .expect("查询账本")
+            .expect("测量行");
+        assert_eq!(ledger.status, LedgerStatus::Measured);
+        let stored: StoredMeasurement =
+            serde_json::from_str(&ledger.measurement).expect("解析测量");
+        assert!(!stored.complete, "ffprobe 跳过必须标记不完整");
+        assert_eq!(
+            fixture.state.probe_cache.stats().entries,
+            0,
+            "不完整测量不得入缓存"
+        );
+
+        // 不完整 measured 行不得作为账本复用。
+        let budget = fixture.budget(&task);
+        let fake = Arc::new(FakeProber::new());
+        let outcome = run_probe(&fixture, items.clone(), &task, budget, fake.clone()).await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "不完整测量不得复用");
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+
+        // 不完整 admitted verdict 同样不得复用。
+        fixture.state.probe_cache.clear_and_bump_epoch();
+        fixture.put_ledger(&LedgerRow {
+            source_id: "s1".into(),
+            incarnation: "inc".into(),
+            candidate_fingerprint: fingerprint.clone(),
+            source_key: "k1".into(),
+            url_hash: items[0].candidate.url_hash.clone(),
+            rule_hash: rule_hash(
+                &items[0].candidate.rules,
+                &ProbeSignature::from_config(&fixture.state.snapshot(), false),
+            ),
+            probe_fingerprint: probe_fingerprint(&ProbeSignature::from_config(
+                &fixture.state.snapshot(),
+                false,
+            )),
+            status: LedgerStatus::Admitted,
+            attempts: 0,
+            checked_at: fixture.now,
+            next_check_at: fixture.now + 6 * 3_600,
+            measurement: serde_json::to_string(&stored).expect("序列化测量"),
+        });
+        let budget = fixture.budget(&task);
+        let fake = Arc::new(FakeProber::new());
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "不完整 verdict 不得复用"
+        );
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
     }
 }

@@ -410,13 +410,19 @@ pub(crate) fn startup_flush_source_tx(
 }
 
 pub(crate) fn fill_probe_counts(stats: &mut TaskStats, samples: &[SampleSummary]) {
+    let mut seen_probes: HashSet<&str> = HashSet::new();
     for sample in samples {
         match sample.class {
             SampleClass::RealProbe | SampleClass::ManualChannel => {
-                stats.real_probes = stats.real_probes.saturating_add(1);
+                if seen_probes.insert(sample.probe_group.as_str()) {
+                    stats.real_probes = stats.real_probes.saturating_add(1);
+                }
             }
-            SampleClass::LedgerVerdictReuse => {
+            SampleClass::CacheReuse => {
                 stats.cache_reused = stats.cache_reused.saturating_add(1);
+            }
+            SampleClass::HostReuse => {
+                stats.host_reused = stats.host_reused.saturating_add(1);
             }
             _ => {}
         }
@@ -508,16 +514,21 @@ fn process_commit(
                 {
                     continue;
                 }
-                if matches!(
+                let real_measurement = matches!(
                     resolved.sample.class,
                     SampleClass::RealProbe | SampleClass::LedgerMeasurementReuse
-                ) && seen_probe_groups.insert((
-                    resolved.sample.source_id.clone(),
-                    resolved.sample.probe_group.clone(),
-                )) {
+                );
+                if real_measurement
+                    && seen_probe_groups.insert((
+                        resolved.sample.source_id.clone(),
+                        resolved.sample.probe_group.clone(),
+                    ))
+                {
                     tested += 1;
                 }
-                if resolved.sample.outcome == SampleOutcome::Fail && is_removal_candidate(resolved)
+                if real_measurement
+                    && resolved.sample.outcome == SampleOutcome::Fail
+                    && is_removal_candidate(resolved)
                 {
                     removals += 1;
                 }
@@ -1016,24 +1027,30 @@ fn validate_materialized(
     if sample_fingerprint != current_fingerprint {
         return Ok(Validation::Drop("fingerprint_mismatch"));
     }
-    let Some(ledger_row) =
-        TaskStore::ledger_get_tx(tx, &source.id, &state_row.incarnation, &current_fingerprint)?
-    else {
-        return Ok(Validation::Drop("ledger_missing"));
-    };
-    let current_rule_hash = rule_hash(&candidate.rules, ctx.probe);
-    if ledger_row.candidate_fingerprint != current_fingerprint
-        || ledger_row.source_key != candidate.source_key
-        || ledger_row.url_hash != candidate.url_hash
-        || ledger_row.rule_hash != current_rule_hash
-        || ledger_row.probe_fingerprint != ctx.probe_fp
-    {
-        return Ok(Validation::Drop("ledger_mismatch"));
+    let cached_reuse = matches!(
+        sample.class,
+        SampleClass::CacheReuse | SampleClass::HostReuse
+    );
+    let ledger_row =
+        TaskStore::ledger_get_tx(tx, &source.id, &state_row.incarnation, &current_fingerprint)?;
+    if !cached_reuse {
+        let Some(ledger_row) = ledger_row.as_ref() else {
+            return Ok(Validation::Drop("ledger_missing"));
+        };
+        let current_rule_hash = rule_hash(&candidate.rules, ctx.probe);
+        if ledger_row.candidate_fingerprint != current_fingerprint
+            || ledger_row.source_key != candidate.source_key
+            || ledger_row.url_hash != candidate.url_hash
+            || ledger_row.rule_hash != current_rule_hash
+            || ledger_row.probe_fingerprint != ctx.probe_fp
+        {
+            return Ok(Validation::Drop("ledger_mismatch"));
+        }
     }
     let result_key = format!("sync:{}:{}", source.id, channel.source_key);
     let previous = quality_store.get_tx(tx, &result_key)?;
     candidate.previous_first_fail_at = previous.as_ref().and_then(|row| row.first_fail_at);
-    let (measurement, measurement_json) = measurement_from_ledger(sample, Some(&ledger_row))?;
+    let (measurement, measurement_json) = measurement_from_ledger(sample, ledger_row.as_ref())?;
     Ok(Validation::Sync(Box::new(ResolvedSync {
         kind: SyncKind::Materialized,
         candidate,
@@ -1182,6 +1199,14 @@ fn measurement_from_ledger(
     sample: &SampleSummary,
     ledger_row: Option<&LedgerRow>,
 ) -> anyhow::Result<(StoredMeasurement, String)> {
+    if matches!(
+        sample.class,
+        SampleClass::CacheReuse | SampleClass::HostReuse
+    ) {
+        let stored = sample.measurement.clone().unwrap_or_default();
+        let json = serde_json::to_string(&stored)?;
+        return Ok((stored, json));
+    }
     if let Some(row) = ledger_row {
         if let Ok(stored) = serde_json::from_str::<StoredMeasurement>(&row.measurement) {
             return Ok((stored, row.measurement.clone()));
@@ -1244,6 +1269,7 @@ fn build_result(
     action: Action,
     measured_at: i64,
     cached: bool,
+    preserve_first_fail: bool,
     source_generation: u64,
     attempts: u32,
     guard_scope: &str,
@@ -1255,7 +1281,9 @@ fn build_result(
         CandidateScope::Manual => format!("channel:{}/{}", candidate.gid, candidate.cid),
         CandidateScope::Sync => format!("sync:{}:{}", candidate.source_id, candidate.source_key),
     };
-    let first_fail_at = if verdict.ok {
+    let first_fail_at = if preserve_first_fail {
+        candidate.previous_first_fail_at
+    } else if verdict.ok {
         None
     } else if verdict.reason == Reason::ProbeError {
         candidate.previous_first_fail_at
@@ -1324,6 +1352,14 @@ fn process_manual(
     } else {
         now
     };
+    let cached = matches!(
+        sample.class,
+        SampleClass::CacheReuse | SampleClass::HostReuse | SampleClass::LedgerVerdictReuse
+    );
+    let reuse_pass = matches!(
+        sample.class,
+        SampleClass::CacheReuse | SampleClass::HostReuse
+    );
     let prev_attempts = resolved
         .previous_result
         .as_ref()
@@ -1331,7 +1367,7 @@ fn process_manual(
     let (action, attempts, next_check_at, update_entry) = if measure_only {
         (
             Action::Kept,
-            0,
+            if reuse_pass { prev_attempts } else { 0 },
             measured_at.saturating_add(interval_secs),
             true,
         )
@@ -1346,7 +1382,7 @@ fn process_manual(
     } else if sample.outcome == SampleOutcome::Pass {
         (
             Action::Kept,
-            0,
+            if reuse_pass { prev_attempts } else { 0 },
             measured_at.saturating_add(interval_secs),
             true,
         )
@@ -1371,6 +1407,7 @@ fn process_manual(
             verdict,
             bytes: 0,
             duration_ms: 0,
+            ffprobe_skipped: false,
         };
         manual_entries.push((
             candidate.gid.clone(),
@@ -1385,7 +1422,8 @@ fn process_manual(
         &verdict,
         action,
         measured_at,
-        false,
+        cached,
+        cached,
         0,
         attempts,
         "source",
@@ -1429,6 +1467,10 @@ fn process_sync(
     let cached = matches!(
         sample.class,
         SampleClass::LedgerVerdictReuse | SampleClass::CacheReuse | SampleClass::HostReuse
+    );
+    let cached_reuse = matches!(
+        sample.class,
+        SampleClass::CacheReuse | SampleClass::HostReuse
     );
     let mut candidate = resolved.candidate.clone();
     let mut applied_gid_cid: Option<(String, String)> = None;
@@ -1492,6 +1534,7 @@ fn process_sync(
             &verdict,
             Action::Admitted,
             now,
+            false,
             false,
             resolved.source_generation,
             0,
@@ -1594,7 +1637,7 @@ fn process_sync(
                     applied_gid_cid = Some((applied.gid, applied.cid));
                     delete_pending_row = true;
                     action = Action::Admitted;
-                    attempts = 0;
+                    attempts = if cached_reuse { prev_attempts } else { 0 };
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     action = Action::Rejected;
@@ -1642,7 +1685,7 @@ fn process_sync(
                     applied_gid_cid = Some((applied.gid, applied.cid));
                     delete_pending_row = true;
                     action = Action::Admitted;
-                    attempts = 0;
+                    attempts = if cached_reuse { prev_attempts } else { 0 };
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     let (gid, cid) = resolved
@@ -1663,7 +1706,7 @@ fn process_sync(
             SyncKind::Materialized => {
                 if is_pass {
                     action = Action::Admitted;
-                    attempts = 0;
+                    attempts = if cached_reuse { prev_attempts } else { 0 };
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else if !resolved.sync_follow {
                     action = Action::Kept;
@@ -1722,6 +1765,7 @@ fn process_sync(
         &verdict,
         action,
         measured_at,
+        cached,
         cached,
         resolved.source_generation,
         attempts,
@@ -3822,6 +3866,7 @@ mod tests {
                 },
                 bytes: 512,
                 duration_ms: 1,
+                ffprobe_skipped: false,
             }
         }
     }
@@ -3937,6 +3982,7 @@ mod tests {
             },
             bytes: 512,
             duration_ms: 1,
+            ffprobe_skipped: false,
         }
     }
 

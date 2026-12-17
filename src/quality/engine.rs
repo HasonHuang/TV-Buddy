@@ -905,6 +905,7 @@ mod tests {
             },
             bytes: 0,
             duration_ms: 0,
+            ffprobe_skipped: false,
         }
     }
 
@@ -1313,6 +1314,7 @@ mod tests {
             },
             bytes: 0,
             duration_ms: 0,
+            ffprobe_skipped: false,
         };
         let decision = decide(
             std::slice::from_ref(&outcome),
