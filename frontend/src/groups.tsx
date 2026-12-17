@@ -26,6 +26,7 @@ import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
 import { QualityBadges, qualityCounts } from './quality';
+import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
 import { ScriptManagerModal } from './scripts';
 import {
@@ -985,11 +986,7 @@ export function GroupsPage() {
     setCheckingQuality(key);
     try {
       const result = await runQuality('channel', key, 'quick', ignoreCache);
-      if (result.position > 0) {
-        ok(`已排入质量校验：队列第 ${result.position} 位，前方 ${result.queued} 个任务`);
-      } else {
-        ok(result.measure_only ? '质量已关闭，本次只测量' : '已排入质量校验');
-      }
+      ok(manualRunMessage(result));
       window.dispatchEvent(new Event('tv-buddy:quality-changed'));
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
@@ -3044,19 +3041,10 @@ export function GroupsPage() {
             void checkQuality(target.gid, target.cid, qualityIgnoreCache);
           }}
         >
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={qualityIgnoreCache}
-              onChange={(event) => setQualityIgnoreCache(event.target.checked)}
-            />
-            <span>忽略缓存</span>
-          </label>
-          <p className="hint">
-            {qualityIgnoreCache
-              ? '绕过探测缓存与账本复用，本次做真实探测。'
-              : '允许复用短时间内通过的测量；失败判定仍会真实探测。'}
-          </p>
+          <BypassCacheOption
+            checked={qualityIgnoreCache}
+            onChange={setQualityIgnoreCache}
+          />
         </Confirm>
       ) : null}
 

@@ -31,6 +31,8 @@ import {
   type QualityStatus,
 } from './api';
 import { Icon } from './icons';
+import { sha256Hex } from './sha256';
+import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import {
   Badge,
   Card,
@@ -297,19 +299,6 @@ function runPercent(run: QualityRun): number | null {
   return runChildStats(run).percent;
 }
 
-/** 手动检测入队后的提示，带队列位置。 */
-function manualRunMessage(result: {
-  measure_only: boolean;
-  position: number;
-  queued: number;
-}): string {
-  const base = result.measure_only ? '质量已关闭，本次只测量' : '已排入手动检测';
-  if (result.position > 0) {
-    return `${base}：队列第 ${result.position} 位，前方 ${result.queued} 个任务`;
-  }
-  return result.measure_only ? base : `${base}，已开始运行`;
-}
-
 function scheduleText(status: QualityStatus): string {
   if (status.schedule.mode === 'cron') return `cron ${status.schedule.cron}`;
   return `每 ${status.schedule.interval_hours} 小时`;
@@ -571,7 +560,10 @@ function sourceChannelLabel(key: string): string {
 /** 源内手动检测范围的目标数据。 */
 type SourceScopeTarget = {
   groups: string[];
+  /** 仅含物化频道的 `source_key`，可直接作为 `source_channel` 范围键。 */
   channels: Array<{ key: string; label: string }>;
+  /** 源频道规则键 → 可匹配的物化频道 `source_key`。 */
+  keyMap: Record<string, string>;
 };
 
 type DetectScope = 'source' | 'source_group' | 'source_channel';
@@ -583,26 +575,69 @@ type DetectRequest = {
   key?: string;
 };
 
-const EMPTY_SCOPE_TARGET: SourceScopeTarget = { groups: [], channels: [] };
+const EMPTY_SCOPE_TARGET: SourceScopeTarget = {
+  groups: [],
+  channels: [],
+  keyMap: {},
+};
 
 function readMapKeys(value: unknown): string[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
   return Object.keys(value as Cfg);
 }
 
-/** 从配置汇总每个源可手动检测的上游分组名与源频道键。 */
+/** 去掉规则键末尾的 `#<8 位十六进制>` 后缀。 */
+function keyBase(key: string): string {
+  return key.replace(/#[0-9a-fA-F]{8}$/, '');
+}
+
+/** 物化频道可匹配的源频道规则键，与后端 `naming::channel_quality_keys` 对齐。 */
+function channelQualityKeys(channel: Cfg): string[] {
+  const url = String(channel.url ?? '').trim();
+  if (!url) return [];
+  const urlHash = sha256Hex(url);
+  const address = url.split('$')[0]?.trim() ?? '';
+  const addressKey = `url:${sha256Hex(address)}`;
+  const tvgId = String(channel.tvg_id ?? '').trim().toLowerCase();
+  const sourceName = String(channel.source_name ?? '').trim();
+  const name = sourceName !== '' ? sourceName : String(channel.name ?? '').trim();
+  const groupTitle = String(channel.group_title ?? '').trim();
+  const group = groupTitle === '' ? '(无分组)' : groupTitle;
+  const base =
+    tvgId !== ''
+      ? `id:${tvgId}`
+      : name !== ''
+        ? `name:${group.toLowerCase()}\u001f${name.toLowerCase()}`
+        : `url:${urlHash}`;
+  const primary = base.startsWith('url:') ? base : `${base}#${urlHash.slice(0, 8)}`;
+  const sourceKey = String(channel.source_key ?? '').trim();
+  const fallbackBase =
+    sourceKey === '' || sourceKey.startsWith('url:') ? base : keyBase(sourceKey);
+  const fallback = fallbackBase.startsWith('url:')
+    ? fallbackBase
+    : `${fallbackBase}#${urlHash.slice(0, 8)}`;
+  return [...new Set([addressKey, `url:${urlHash}`, primary, fallback, sourceKey])].filter(
+    (key) => key !== '',
+  );
+}
+
+/** 从配置汇总每个源可手动检测的上游分组名与物化源频道键。 */
 function sourceScopeTargets(
   config: Cfg | null,
   sourceList?: PlaylistSourceConfig[],
 ): Map<string, SourceScopeTarget> {
   const collected = new Map<
     string,
-    { groups: Set<string>; channels: Map<string, string> }
+    {
+      groups: Set<string>;
+      channels: Map<string, string>;
+      keyMap: Map<string, string>;
+    }
   >();
   const ensure = (sourceId: string) => {
     let entry = collected.get(sourceId);
     if (!entry) {
-      entry = { groups: new Set(), channels: new Map() };
+      entry = { groups: new Set(), channels: new Map(), keyMap: new Map() };
       collected.set(sourceId, entry);
     }
     return entry;
@@ -622,12 +657,6 @@ function sourceScopeTargets(
         if (name) entry.groups.add(name);
       }
     }
-    for (const rawKey of readMapKeys(source.quality_channels)) {
-      const key = rawKey.trim();
-      if (key && !entry.channels.has(key)) {
-        entry.channels.set(key, sourceChannelLabel(key));
-      }
-    }
   }
   const groups = config && Array.isArray(config.groups) ? (config.groups as Cfg[]) : [];
   for (const group of groups) {
@@ -640,9 +669,13 @@ function sourceScopeTargets(
       const groupTitle = String(channel.group_title ?? '').trim();
       if (groupTitle) entry.groups.add(groupTitle);
       const key = String(channel.source_key ?? '').trim();
-      if (key) {
-        const name = String(channel.name || channel.id || '').trim();
-        entry.channels.set(key, name || sourceChannelLabel(key));
+      if (!key) continue;
+      const name = String(channel.name || channel.id || '').trim();
+      entry.channels.set(key, name || sourceChannelLabel(key));
+      for (const ruleKey of channelQualityKeys(channel)) {
+        const existing = entry.keyMap.get(ruleKey);
+        if (existing === undefined) entry.keyMap.set(ruleKey, key);
+        else if (existing !== key) entry.keyMap.set(ruleKey, '');
       }
     }
   }
@@ -656,6 +689,7 @@ function sourceScopeTargets(
           (left, right) =>
             left.label.localeCompare(right.label) || left.key.localeCompare(right.key),
         ),
+      keyMap: Object.fromEntries(entry.keyMap),
     });
   }
   return result;
@@ -672,33 +706,6 @@ function configSourceOptions(config: Cfg | null): Array<{ id: string; name: stri
       name: String(source.name || source.id || '未命名').trim(),
     }))
     .filter((source) => source.id !== '');
-}
-
-/** 手动检测的「忽略缓存」选项。默认勾选。 */
-function BypassCacheOption({
-  checked,
-  onChange,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={(event) => onChange(event.target.checked)}
-        />
-        <span>忽略缓存</span>
-      </label>
-      <p className="hint">
-        {checked
-          ? '绕过探测缓存与账本复用，本次做真实探测。'
-          : '允许复用短时间内通过的测量；失败判定仍会真实探测。'}
-      </p>
-    </>
-  );
 }
 
 /** 手动检测范围对话框：选择源、上游分组或源频道，并可忽略缓存。 */
@@ -745,14 +752,7 @@ function ManualDetectModal({
     if (initial && !names.includes(initial)) names.unshift(initial);
     return names;
   }, [initialGroup, initialSourceId, sourceId, targets.groups]);
-  const channelOptions = useMemo(() => {
-    const items = [...targets.channels];
-    const initial = sourceId === initialSourceId ? initialKey.trim() : '';
-    if (initial && !items.some((item) => item.key === initial)) {
-      items.unshift({ key: initial, label: sourceChannelLabel(initial) });
-    }
-    return items;
-  }, [initialKey, initialSourceId, sourceId, targets.channels]);
+  const channelOptions = targets.channels;
 
   const changeSource = (next: string) => {
     setSourceId(next);
@@ -906,7 +906,7 @@ function ManualDetectModal({
               options={channelOptions.map((item) => ({
                 value: item.key,
                 label: item.label,
-                desc: item.key,
+                desc: sourceChannelLabel(item.key),
               }))}
               onChange={setKey}
               disabled={busy || channelOptions.length === 0}
@@ -954,6 +954,8 @@ type OverrideRow = {
   layer: string;
   /** 源、上游分组与源频道行可手动检测；其余行为空。 */
   detect?: DetectRequest;
+  /** 源频道规则键无法定位物化频道时的禁用原因。 */
+  detectHint?: string;
 };
 
 /** 顶部状态条：所有标签共用，显示开关、调度、进度与告警。 */
@@ -1591,6 +1593,9 @@ function RulesTab({
     }
   };
 
+  const scopeTargets = useMemo(() => sourceScopeTargets(original), [original]);
+  const sourceOptions = useMemo(() => configSourceOptions(original), [original]);
+
   const overrideRows = useMemo<OverrideRow[]>(() => {
     if (!draft) return [];
     const rows: OverrideRow[] = [];
@@ -1626,6 +1631,7 @@ function RulesTab({
         });
       }
       for (const [channel, value] of toggleMap(source.quality_channels)) {
+        const sourceKey = scopeTargets.get(sourceId)?.keyMap[channel.trim()] ?? '';
         rows.push({
           key: `source-channel:${sourceId}:${channel}`,
           scope: '源频道',
@@ -1633,7 +1639,12 @@ function RulesTab({
           mode: qualityModeText(value),
           thresholds: '继承',
           layer: '源频道',
-          detect: { sourceId, scope: 'source_channel', key: channel },
+          detect: sourceKey
+            ? { sourceId, scope: 'source_channel', key: sourceKey }
+            : undefined,
+          detectHint: sourceKey
+            ? undefined
+            : '未找到唯一匹配的物化源频道；待处理候选同步后再检测。',
         });
       }
     }
@@ -1666,10 +1677,7 @@ function RulesTab({
       }
     }
     return rows;
-  }, [draft]);
-
-  const scopeTargets = useMemo(() => sourceScopeTargets(original), [original]);
-  const sourceOptions = useMemo(() => configSourceOptions(original), [original]);
+  }, [draft, scopeTargets]);
 
   if (loading) return <Loading text="读取质量规则…" />;
 
@@ -2399,6 +2407,16 @@ function RulesTab({
                         className="chip"
                         title="手动检测这个范围（使用已保存的配置）"
                         onClick={() => setDetect(row.detect ?? null)}
+                      >
+                        检测
+                      </button>
+                    ) : row.detectHint ? (
+                      <button
+                        type="button"
+                        className="chip"
+                        disabled
+                        title={row.detectHint}
+                        aria-label={`检测不可用：${row.detectHint}`}
                       >
                         检测
                       </button>
