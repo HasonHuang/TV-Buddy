@@ -902,12 +902,15 @@ pub(crate) fn proxy_identity(proxy: Option<&ProxyCfg>) -> String {
     if reqwest::Proxy::all(&url).is_err() {
         return "direct".to_string();
     }
-    format!(
-        "proxy|{}|{}|{}",
-        url,
-        proxy.username().unwrap_or(""),
-        proxy.password().unwrap_or("")
-    )
+    let user = proxy.username().unwrap_or("");
+    let pass = proxy.pass.as_deref().unwrap_or("");
+    let mut payload = b"quality-proxy-identity:v1".to_vec();
+    payload.extend_from_slice(&encode_length_prefixed(&[
+        url.as_bytes(),
+        user.as_bytes(),
+        pass.as_bytes(),
+    ]));
+    format!("proxy:{}", sha256_hex(&payload))
 }
 
 /// 准备探测：解析脚本、实际 URL、档位、Host 键、请求头、代理与上限。
@@ -1308,6 +1311,61 @@ mod tests {
         changed.proxy = None;
         changed.headers = vec![("X-Test".into(), "a".into())];
         assert_ne!(key, host_cache_key(&base.url, &changed));
+    }
+
+    fn cache_key_with_proxy_identity(proxy_identity: &str) -> String {
+        let limits = probe_limits(&Config::default(), "ffprobe".into(), false);
+        crate::quality::cache::probe_cache_key(&crate::quality::cache::ProbeKeyInputs {
+            actual_url: "http://up/live.m3u8",
+            resolver_fingerprint: "resolver",
+            mode: ProbeMode::Reachability,
+            ffprobe_executed: false,
+            ffprobe_ready: false,
+            max_resolution_px: None,
+            limits: &limits,
+            headers: &[],
+            proxy_identity,
+        })
+        .as_hex()
+        .to_string()
+    }
+
+    #[test]
+    fn proxy_identity_length_prefixes_credentials_and_cache_key() {
+        let proxy = |user: &str, pass: &str| ProxyCfg {
+            kind: "http".into(),
+            addr: "http://proxy.example:8080".into(),
+            user: Some(user.into()),
+            pass: Some(pass.into()),
+        };
+        let left = proxy("alice|p", "q");
+        let right = proxy("alice", "p|q");
+        let same = proxy("alice|p", "q");
+        let left_identity = proxy_identity(Some(&left));
+        let right_identity = proxy_identity(Some(&right));
+        let same_identity = proxy_identity(Some(&same));
+        assert_eq!(left_identity, same_identity, "相同代理凭据身份稳定");
+        assert_ne!(left_identity, right_identity, "凭据边界不得因分隔符碰撞");
+        let direct = proxy_identity(None);
+        assert_eq!(direct, "direct");
+        assert_eq!(
+            proxy_identity(Some(&ProxyCfg::default())),
+            direct,
+            "无效代理按直连处理"
+        );
+        assert_ne!(left_identity, direct, "代理与直连身份必须不同");
+        let left_key = cache_key_with_proxy_identity(&left_identity);
+        assert_eq!(left_key, cache_key_with_proxy_identity(&same_identity));
+        assert_ne!(
+            left_key,
+            cache_key_with_proxy_identity(&right_identity),
+            "不同代理凭据不得共享缓存 key"
+        );
+        assert_ne!(
+            left_key,
+            cache_key_with_proxy_identity(&direct),
+            "代理与直连不得共享缓存 key"
+        );
     }
 
     #[test]
