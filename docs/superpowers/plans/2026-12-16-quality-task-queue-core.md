@@ -2018,7 +2018,7 @@ fn manual_channel_quality_edit_has_no_hook_effect() {
 fn disabling_queue_rolls_back_by_flushing_pending_and_cancelling_all() {
     // quality.queue_enabled true->false：
     // 所有 pending 用 payload 无探测 flush（新候选加入、URL 变化更新、结果 admitted measured_at=now）；
-    // pending/ledger 清理；cancel_all=true；cache_epoch_bump=true；reconfigure_workers=true
+    // pending 清理；账本保留（Spec §14.3，旧路径不读取）；cancel_all=true；cache_epoch_bump=true；reconfigure_workers=true
 }
 ```
 
