@@ -31,8 +31,10 @@ use crate::{
     state::AppState,
 };
 
-/// 请求字段长度上限（字符数）。防止超长范围键占用内存。
+/// 旧范围字段长度上限（字符数）。保持旧行为。
 const MAX_FIELD_CHARS: usize = 256;
+/// 源分组与源频道范围字段长度上限（字符数）。
+const MAX_SCOPE_FIELD_CHARS: usize = 512;
 
 /// 手动校验请求。
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +60,23 @@ fn clean_field(value: &str, name: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+/// 校验源分组与源频道范围字段：trim 后不得为空、含 NUL 或超过 512 字符。
+fn validate_scope_field(label: &str, value: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(format!("字段 {label} 不能为空")));
+    }
+    if trimmed.contains('\0') {
+        return Err(ApiError::bad_request(format!("字段 {label} 不能包含 NUL")));
+    }
+    if trimmed.chars().count() > MAX_SCOPE_FIELD_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "字段 {label} 超过 {MAX_SCOPE_FIELD_CHARS} 字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn optional_string(body: &Value, name: &str) -> Result<Option<String>, ApiError> {
     match body.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -66,27 +85,67 @@ fn optional_string(body: &Value, name: &str) -> Result<Option<String>, ApiError>
     }
 }
 
+fn optional_scope_string(body: &Value, name: &str) -> Result<Option<String>, ApiError> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => validate_scope_field(name, raw).map(Some),
+        Some(_) => Err(ApiError::bad_request(format!("字段 {name} 需为字符串"))),
+    }
+}
+
+fn required_scope_field(body: &Value, scope: &str, name: &str) -> Result<String, ApiError> {
+    optional_scope_string(body, name)?
+        .ok_or_else(|| ApiError::bad_request(format!("scope={scope} 需要 {name}")))
+}
+
+fn reject_scope_field(body: &Value, scope: &str, name: &str) -> Result<(), ApiError> {
+    if body.get(name).is_some() {
+        return Err(ApiError::bad_request(format!(
+            "scope={scope} 不得使用 {name}"
+        )));
+    }
+    Ok(())
+}
+
 impl RunRequest {
     /// 从 JSON 请求体解析。`scope` 缺省为 `all`，`run_mode` 缺省为 `quick`，
     /// `bypass_cache` 缺省为 `true`。所有字段先 trim，空值、NUL 与超长返回 400。
     fn from_json(body: &Value) -> Result<Self, ApiError> {
         let scope_name = optional_string(body, "scope")?.unwrap_or_else(|| "all".to_string());
-        // Plan B 将使用 source/group/key 的新范围字段；这里先做统一字段校验。
-        let _ = optional_string(body, "source")?;
-        let _ = optional_string(body, "group")?;
-        let _ = optional_string(body, "key")?;
         let scope = match scope_name.as_str() {
-            "all" => RunScope::All,
-            "source" => RunScope::Source(required_id(body, "source")?),
-            "group" => RunScope::Group(required_id(body, "group")?),
-            "channel" => {
-                let id = required_id(body, "channel")?;
-                let Some((gid, cid)) = id.split_once('/') else {
-                    return Err(ApiError::bad_request("scope=channel 的 id 需为 gid/cid"));
-                };
-                let gid = clean_field(gid, "id")?;
-                let cid = clean_field(cid, "id")?;
-                RunScope::Channel(gid, cid)
+            "all" | "source" | "group" | "channel" => {
+                // 旧范围字段沿用原 256 字符上限与统一校验。
+                let _ = optional_string(body, "source")?;
+                let _ = optional_string(body, "group")?;
+                let _ = optional_string(body, "key")?;
+                match scope_name.as_str() {
+                    "all" => RunScope::All,
+                    "source" => RunScope::Source(required_id(body, "source")?),
+                    "group" => RunScope::Group(required_id(body, "group")?),
+                    _ => {
+                        let id = required_id(body, "channel")?;
+                        let Some((gid, cid)) = id.split_once('/') else {
+                            return Err(ApiError::bad_request("scope=channel 的 id 需为 gid/cid"));
+                        };
+                        let gid = clean_field(gid, "id")?;
+                        let cid = clean_field(cid, "id")?;
+                        RunScope::Channel(gid, cid)
+                    }
+                }
+            }
+            "source_group" => {
+                reject_scope_field(body, "source_group", "id")?;
+                reject_scope_field(body, "source_group", "key")?;
+                let source_id = required_scope_field(body, "source_group", "source")?;
+                let name = required_scope_field(body, "source_group", "group")?;
+                RunScope::UpstreamGroup { source_id, name }
+            }
+            "source_channel" => {
+                reject_scope_field(body, "source_channel", "id")?;
+                reject_scope_field(body, "source_channel", "group")?;
+                let source_id = required_scope_field(body, "source_channel", "source")?;
+                let key = required_scope_field(body, "source_channel", "key")?;
+                RunScope::SourceKey { source_id, key }
             }
             other => return Err(ApiError::bad_request(format!("未知 scope: {other}"))),
         };
@@ -1135,6 +1194,181 @@ mod tests {
             }))
             .is_err(),
             "bypass_cache 需为布尔值"
+        );
+    }
+
+    #[test]
+    fn parse_source_group_and_source_channel_requests() {
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "source_group",
+            "source": " s1 ",
+            "group": " 新闻 ",
+        }))
+        .expect("解析源分组请求");
+        assert_eq!(
+            request.scope,
+            RunScope::UpstreamGroup {
+                source_id: "s1".into(),
+                name: "新闻".into(),
+            }
+        );
+        assert_eq!(request.mode, RunMode::Quick);
+        assert!(request.bypass_cache);
+
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "source_channel",
+            "source": " s1 ",
+            "key": " k1 ",
+            "bypass_cache": false,
+        }))
+        .expect("解析源频道请求");
+        assert_eq!(
+            request.scope,
+            RunScope::SourceKey {
+                source_id: "s1".into(),
+                key: "k1".into(),
+            }
+        );
+        assert_eq!(request.mode, RunMode::Quick);
+        assert!(!request.bypass_cache);
+    }
+
+    #[test]
+    fn parse_rejects_mixed_or_invalid_scope_fields() {
+        for body in [
+            serde_json::json!({
+                "scope": "source_group",
+                "source": "s1",
+                "group": "新闻",
+                "id": "g1",
+            }),
+            serde_json::json!({
+                "scope": "source_group",
+                "source": "s1",
+                "group": "新闻",
+                "key": "k1",
+            }),
+            serde_json::json!({
+                "scope": "source_group",
+                "source": "s1",
+            }),
+            serde_json::json!({
+                "scope": "source_group",
+                "group": "新闻",
+            }),
+            serde_json::json!({
+                "scope": "source_channel",
+                "source": "s1",
+                "key": "k1",
+                "id": "g1",
+            }),
+            serde_json::json!({
+                "scope": "source_channel",
+                "source": "s1",
+                "key": "k1",
+                "group": "新闻",
+            }),
+            serde_json::json!({
+                "scope": "source_channel",
+                "source": "s1",
+            }),
+            serde_json::json!({
+                "scope": "source_channel",
+                "key": "k1",
+            }),
+        ] {
+            assert!(
+                RunRequest::from_json(&body).is_err(),
+                "混用或缺少必填字段应返回 400: {body}"
+            );
+        }
+
+        for body in [
+            serde_json::json!({ "scope": "source_group", "source": " ", "group": "新闻" }),
+            serde_json::json!({ "scope": "source_group", "source": "s1", "group": "  " }),
+            serde_json::json!({ "scope": "source_group", "source": "s\u{0}1", "group": "新闻" }),
+            serde_json::json!({ "scope": "source_group", "source": "s1", "group": "新\u{0}闻" }),
+            serde_json::json!({ "scope": "source_channel", "source": "s1", "key": " " }),
+            serde_json::json!({ "scope": "source_channel", "source": "s1", "key": "k\u{0}1" }),
+            serde_json::json!({ "scope": "source_channel", "source": 1, "key": "k1" }),
+            serde_json::json!({
+                "scope": "source_group",
+                "source": "s".repeat(513),
+                "group": "新闻",
+            }),
+            serde_json::json!({
+                "scope": "source_group",
+                "source": "s1",
+                "group": "新".repeat(513),
+            }),
+            serde_json::json!({
+                "scope": "source_channel",
+                "source": "s1",
+                "key": "k".repeat(513),
+            }),
+        ] {
+            assert!(
+                RunRequest::from_json(&body).is_err(),
+                "空值、NUL、超长或非字符串应返回 400: {body}"
+            );
+        }
+
+        let limit = "新".repeat(512);
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "source_group",
+            "source": "s1",
+            "group": limit,
+        }))
+        .expect("512 字符上限内合法");
+        assert_eq!(
+            request.scope,
+            RunScope::UpstreamGroup {
+                source_id: "s1".into(),
+                name: limit,
+            }
+        );
+
+        let request = RunRequest::from_json(&serde_json::json!({
+            "scope": "source_channel",
+            "source": "s1",
+            "key": "k".repeat(512),
+        }))
+        .expect("512 字符上限内合法");
+        assert_eq!(
+            request.scope,
+            RunScope::SourceKey {
+                source_id: "s1".into(),
+                key: "k".repeat(512),
+            }
+        );
+
+        // 旧 scope 保持原行为与原 256 字符上限。
+        let old = RunRequest::from_json(&serde_json::json!({ "scope": "group", "id": "g1" }))
+            .expect("旧分组范围");
+        assert_eq!(old.scope, RunScope::Group("g1".into()));
+        assert!(
+            RunRequest::from_json(&serde_json::json!({
+                "scope": "source",
+                "id": "a".repeat(257),
+            }))
+            .is_err(),
+            "旧 scope 字段仍为 256 字符上限"
+        );
+        assert!(
+            RunRequest::from_json(&serde_json::json!({
+                "scope": "all",
+                "group": "a".repeat(257),
+            }))
+            .is_err(),
+            "旧 scope 统一字段校验保持不变"
+        );
+        assert!(
+            RunRequest::from_json(&serde_json::json!({
+                "scope": "unknown",
+                "source": "s1",
+            }))
+            .is_err(),
+            "未知 scope 返回 400"
         );
     }
 

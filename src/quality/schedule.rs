@@ -45,12 +45,32 @@ pub fn run_limit(budget_mb: u64, per_channel_mb: f64, max_channels: u64) -> usiz
 /// 队列路径检查周期与扫描待决行的间隔。
 pub const PENDING_SCAN_INTERVAL_SECS: u64 = 30;
 
-fn scope_matches_channel(scope: &RunScope, group: &Group, channel: &Channel) -> bool {
+/// 物化频道的上游分组名。读取 `extra["group_title"]`，不读取 `Group.source_group`。
+fn channel_upstream_group(channel: &Channel) -> &str {
+    channel
+        .extra
+        .get("group_title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+pub(crate) fn scope_matches_channel(scope: &RunScope, group: &Group, channel: &Channel) -> bool {
     match scope {
         RunScope::All => true,
         RunScope::Source(id) => &channel.source_id == id,
         RunScope::Group(id) => &group.id == id,
         RunScope::Channel(gid, cid) => &group.id == gid && &channel.id == cid,
+        RunScope::UpstreamGroup { source_id, name } => {
+            let name = name.trim();
+            &channel.source_id == source_id
+                && !name.is_empty()
+                && channel_upstream_group(channel) == name
+        }
+        RunScope::SourceKey { source_id, key } => {
+            let key = key.trim();
+            &channel.source_id == source_id && !key.is_empty() && channel.source_key.as_str() == key
+        }
     }
 }
 
@@ -58,20 +78,18 @@ fn pending_payload(row: &PendingRow) -> Option<PendingPayload> {
     serde_json::from_str::<PendingPayload>(&row.payload).ok()
 }
 
-fn pending_row_in_scope(
+/// 判断 pending 行是否属于范围。上游分组只取 `payload.channel.source_group`。
+pub fn pending_matches_scope(
     config: &Config,
     scope: &RunScope,
     row: &PendingRow,
-    payload: Option<&PendingPayload>,
+    payload: &PendingPayload,
 ) -> bool {
     match scope {
         RunScope::All => true,
         RunScope::Source(id) => &row.source_id == id,
         RunScope::Group(gid) => {
-            let Some(payload) = payload else {
-                return false;
-            };
-            if &payload.group.merge_id == gid {
+            if payload.group.merge_id == *gid {
                 return true;
             }
             let Some(source) = config
@@ -83,9 +101,35 @@ fn pending_row_in_scope(
                 return false;
             };
             crate::subscription::find_target_group(&config.groups, source, &payload.group)
-                .is_some_and(|index| &config.groups[index].id == gid)
+                .is_some_and(|index| config.groups[index].id == *gid)
         }
         RunScope::Channel(gid, cid) => &row.existing_gid == gid && &row.existing_cid == cid,
+        RunScope::UpstreamGroup { source_id, name } => {
+            let name = name.trim();
+            &row.source_id == source_id
+                && !name.is_empty()
+                && payload.channel.source_group.trim() == name
+        }
+        RunScope::SourceKey { source_id, key } => {
+            let key = key.trim();
+            if &row.source_id != source_id || key.is_empty() {
+                return false;
+            }
+            if row.existing_key.as_str() == key || row.planned_key.as_str() == key {
+                return true;
+            }
+            // 当前配置中该源的 key 对应频道，其 pending 现有身份也命中。
+            !row.existing_gid.is_empty()
+                && !row.existing_cid.is_empty()
+                && config.groups.iter().any(|group| {
+                    group.id == row.existing_gid
+                        && group.channels.iter().any(|channel| {
+                            channel.id == row.existing_cid
+                                && channel.source_id.as_str() == source_id.as_str()
+                                && channel.source_key.as_str() == key
+                        })
+                })
+        }
     }
 }
 
@@ -119,6 +163,30 @@ fn pending_row_active(config: &Config, row: &PendingRow, payload: Option<&Pendin
     .is_none()
 }
 
+fn source_exists(config: &Config, source_id: &str) -> bool {
+    config
+        .playlist
+        .sources
+        .iter()
+        .any(|source| source.id.as_str() == source_id)
+}
+
+fn materialized_exists_in_scope(config: &Config, scope: &RunScope) -> bool {
+    config.groups.iter().any(|group| {
+        group
+            .channels
+            .iter()
+            .any(|channel| scope_matches_channel(scope, group, channel))
+    })
+}
+
+fn pending_exists_in_scope(config: &Config, rows: &[PendingRow], scope: &RunScope) -> bool {
+    rows.iter().any(|row| {
+        pending_payload(row)
+            .is_some_and(|payload| pending_matches_scope(config, scope, row, &payload))
+    })
+}
+
 /// 判断范围是否指向配置或待决行中存在对象。
 pub fn scope_exists(config: &Config, pending: &TaskStore, scope: &RunScope) -> bool {
     let pending_rows = pending.all_pending().unwrap_or_default();
@@ -140,8 +208,8 @@ pub fn scope_exists(config: &Config, pending: &TaskStore, scope: &RunScope) -> b
         RunScope::Group(id) => {
             config.group(id).is_some()
                 || pending_rows.iter().any(|row| {
-                    let payload = pending_payload(row);
-                    pending_row_in_scope(config, scope, row, payload.as_ref())
+                    pending_payload(row)
+                        .is_some_and(|payload| pending_matches_scope(config, scope, row, &payload))
                 })
         }
         RunScope::Channel(gid, cid) => {
@@ -150,7 +218,12 @@ pub fn scope_exists(config: &Config, pending: &TaskStore, scope: &RunScope) -> b
                 .is_some_and(|group| group.channels.iter().any(|channel| &channel.id == cid))
                 || pending_rows
                     .iter()
-                    .any(|row| pending_row_in_scope(config, scope, row, None))
+                    .any(|row| &row.existing_gid == gid && &row.existing_cid == cid)
+        }
+        RunScope::UpstreamGroup { source_id, .. } | RunScope::SourceKey { source_id, .. } => {
+            source_exists(config, source_id)
+                && (materialized_exists_in_scope(config, scope)
+                    || pending_exists_in_scope(config, &pending_rows, scope))
         }
     }
 }
@@ -167,10 +240,16 @@ pub fn scope_has_active(config: &Config, pending: &TaskStore, scope: &RunScope) 
     {
         return true;
     }
+    if !config.quality.enabled {
+        // 质量全局关闭时 pending 应已清理，不得单独构成活跃范围。
+        return false;
+    }
     pending.all_pending().unwrap_or_default().iter().any(|row| {
-        let payload = pending_payload(row);
-        pending_row_in_scope(config, scope, row, payload.as_ref())
-            && pending_row_active(config, row, payload.as_ref())
+        let Some(payload) = pending_payload(row) else {
+            return false;
+        };
+        pending_matches_scope(config, scope, row, &payload)
+            && pending_row_active(config, row, Some(&payload))
     })
 }
 
@@ -277,6 +356,12 @@ fn scope_shape_valid(scope: &RunScope) -> bool {
         RunScope::All => true,
         RunScope::Source(id) | RunScope::Group(id) => !id.trim().is_empty(),
         RunScope::Channel(gid, cid) => !gid.trim().is_empty() && !cid.trim().is_empty(),
+        RunScope::UpstreamGroup { source_id, name } => {
+            !source_id.trim().is_empty() && !name.trim().is_empty()
+        }
+        RunScope::SourceKey { source_id, key } => {
+            !source_id.trim().is_empty() && !key.trim().is_empty()
+        }
     }
 }
 
@@ -486,7 +571,7 @@ pub fn build_detect_work(
         let Ok(payload) = serde_json::from_str::<PendingPayload>(&row.payload) else {
             continue;
         };
-        if !pending_row_in_scope(config, scope, &row, Some(&payload)) {
+        if !pending_matches_scope(config, scope, &row, &payload) {
             continue;
         }
         let Some(source) =
@@ -1629,6 +1714,20 @@ mod tests {
         }
     }
 
+    fn upstream_channel(
+        id: &str,
+        source_id: &str,
+        source_key: &str,
+        upstream_group: &str,
+    ) -> Channel {
+        let mut channel = channel(id, source_id, source_key, &format!("http://up/{id}.m3u8"));
+        channel.extra.insert(
+            "group_title".into(),
+            serde_json::Value::String(upstream_group.into()),
+        );
+        channel
+    }
+
     fn planned_payload(key: &str, url: &str, source_group: &str, merge_id: &str) -> PendingPayload {
         PendingPayload {
             channel: PlannedChannel {
@@ -2211,6 +2310,761 @@ mod tests {
         empty.playlist.sources.clear();
         empty.groups.clear();
         assert!(!scope_exists(&empty, pending, &RunScope::All));
+    }
+
+    #[test]
+    fn upstream_group_scope_matches_materialized_and_pending() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.playlist.sources.push(sync_source("s2", true));
+        config.groups.push(Group {
+            id: "g_cfg".into(),
+            name: "配置组".into(),
+            source_group: "新闻".into(),
+            channels: vec![upstream_channel("c_sports", "s1", "k_sports", "体育")],
+            ..Group::default()
+        });
+        config.groups.push(Group {
+            id: "g_misnamed".into(),
+            name: "错名组".into(),
+            source_group: "体育".into(),
+            channels: vec![upstream_channel("c_news", "s1", "k_news", " 新闻 ")],
+            ..Group::default()
+        });
+        config.groups.push(Group {
+            id: "g_other_source".into(),
+            name: "他源组".into(),
+            source_group: "新闻".into(),
+            channels: vec![upstream_channel("c_s2_news", "s2", "k_s2", "新闻")],
+            ..Group::default()
+        });
+        let scope = RunScope::UpstreamGroup {
+            source_id: "s1".into(),
+            name: "新闻".into(),
+        };
+        let group_cfg = config.group("g_cfg").expect("配置组");
+        assert!(
+            !scope_matches_channel(&scope, group_cfg, &group_cfg.channels[0]),
+            "Group.source_group 不参与匹配"
+        );
+        let group_misnamed = config.group("g_misnamed").expect("错名组");
+        assert!(
+            scope_matches_channel(&scope, group_misnamed, &group_misnamed.channels[0]),
+            "物化频道读 extra[group_title] 并 trim"
+        );
+        let group_other = config.group("g_other_source").expect("他源组");
+        assert!(
+            !scope_matches_channel(&scope, group_other, &group_other.channels[0]),
+            "源不符合时不命中"
+        );
+        let missing = channel("c_missing", "s1", "k_missing", "http://up/missing.m3u8");
+        assert!(
+            !scope_matches_channel(&scope, group_cfg, &missing),
+            "缺少 group_title 不命中空名"
+        );
+
+        let fixture = Fixture::new(config);
+        let state_row = fixture.seed_source_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[
+                new_pending(
+                    &state_row,
+                    "p_news",
+                    "http://up/p_news.m3u8",
+                    "新闻",
+                    "g_news",
+                    fixture.now,
+                ),
+                new_pending(
+                    &state_row,
+                    "p_sports",
+                    "http://up/p_sports.m3u8",
+                    "体育",
+                    "g_sports",
+                    fixture.now,
+                ),
+                url_change_pending(
+                    &state_row,
+                    "g_cfg",
+                    "c_old",
+                    "k_old",
+                    "http://up/old.m3u8",
+                    "p_url",
+                    "http://up/new.m3u8",
+                    "新闻",
+                    "g_news",
+                    fixture.now,
+                ),
+            ],
+        );
+        let row_payload = |key: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.planned_key == key)
+                .expect("pending 行");
+            let payload = pending_payload(row).expect("载荷");
+            (row.clone(), payload)
+        };
+        let config = fixture.state.snapshot();
+
+        let (row, payload) = row_payload("p_news");
+        assert!(pending_matches_scope(&config, &scope, &row, &payload));
+        let (row_sports, payload_sports) = row_payload("p_sports");
+        assert!(!pending_matches_scope(
+            &config,
+            &scope,
+            &row_sports,
+            &payload_sports
+        ));
+        let (row_url, payload_url) = row_payload("p_url");
+        assert!(
+            pending_matches_scope(&config, &scope, &row_url, &payload_url),
+            "URL 变化 pending 取新候选上游分组"
+        );
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::UpstreamGroup {
+                source_id: "s1".into(),
+                name: "旧分组".into(),
+            },
+            &row_url,
+            &payload_url,
+        ));
+        let mut wrong_payload = payload_url.clone();
+        wrong_payload.channel.source_group = "体育".into();
+        wrong_payload.group.name = "新闻".into();
+        wrong_payload.group.original = "新闻".into();
+        assert!(
+            !pending_matches_scope(&config, &scope, &row_url, &wrong_payload),
+            "上游分组只取 payload.channel.source_group"
+        );
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::UpstreamGroup {
+                source_id: "s2".into(),
+                name: "新闻".into(),
+            },
+            &row_url,
+            &payload_url,
+        ));
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::UpstreamGroup {
+                source_id: "s1".into(),
+                name: String::new(),
+            },
+            &row_url,
+            &payload_url,
+        ));
+    }
+
+    #[test]
+    fn source_key_scope_matches_current_existing_and_planned_key_once() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.playlist.sources.push(sync_source("s2", true));
+        config.groups.push(group(
+            "g1",
+            vec![
+                channel("c1", "s1", "k1", "http://up/c1.m3u8"),
+                channel("c_same", "s1", "k_same", "http://up/same.m3u8"),
+                channel("c_old", "s1", "k_old", "http://up/old.m3u8"),
+                channel("c_identity", "s1", "k_identity", "http://up/identity.m3u8"),
+            ],
+        ));
+        config.groups.push(group(
+            "g2",
+            vec![channel("c3", "s2", "k1", "http://up/c3.m3u8")],
+        ));
+        let fixture = Fixture::new(config);
+        let state_row = fixture.seed_source_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[
+                new_pending(
+                    &state_row,
+                    "k_new",
+                    "http://up/p_new.m3u8",
+                    "组",
+                    "g1",
+                    fixture.now - 10,
+                ),
+                url_change_pending(
+                    &state_row,
+                    "g1",
+                    "c_old",
+                    "k_old",
+                    "http://up/old.m3u8",
+                    "k_planned",
+                    "http://up/planned.m3u8",
+                    "组",
+                    "g1",
+                    fixture.now + 9_999,
+                ),
+                url_change_pending(
+                    &state_row,
+                    "g1",
+                    "c_same",
+                    "k_same",
+                    "http://up/same.m3u8",
+                    "k_same",
+                    "http://up/same-new.m3u8",
+                    "组",
+                    "g1",
+                    fixture.now - 10,
+                ),
+                url_change_pending(
+                    &state_row,
+                    "g1",
+                    "c_identity",
+                    "",
+                    "http://up/identity.m3u8",
+                    "k_identity_new",
+                    "http://up/identity-new.m3u8",
+                    "组",
+                    "g1",
+                    fixture.now - 10,
+                ),
+            ],
+        );
+        let config = fixture.state.snapshot();
+        let group1 = config.group("g1").expect("g1");
+        let group2 = config.group("g2").expect("g2");
+        let k1_scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k1".into(),
+        };
+        assert!(scope_matches_channel(
+            &k1_scope,
+            group1,
+            &group1.channels[0]
+        ));
+        assert!(!scope_matches_channel(
+            &k1_scope,
+            group1,
+            &group1.channels[1]
+        ));
+        assert!(
+            !scope_matches_channel(&k1_scope, group2, &group2.channels[0]),
+            "同键不同源不命中"
+        );
+        let manual = channel("m1", "", "", "http://up/m1.m3u8");
+        assert!(
+            !scope_matches_channel(&k1_scope, group1, &manual),
+            "源不符不命中"
+        );
+
+        let payload_of = |planned_key: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.planned_key == planned_key)
+                .expect("pending 行");
+            let payload = pending_payload(row).expect("载荷");
+            (row.clone(), payload)
+        };
+        let (row_new, payload_new) = payload_of("k_new");
+        assert!(pending_matches_scope(
+            &config,
+            &RunScope::SourceKey {
+                source_id: "s1".into(),
+                key: "k_new".into(),
+            },
+            &row_new,
+            &payload_new,
+        ));
+        let (row_url, payload_url) = payload_of("k_planned");
+        assert!(
+            pending_matches_scope(
+                &config,
+                &RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_old".into(),
+                },
+                &row_url,
+                &payload_url,
+            ),
+            "pending existing_key 命中"
+        );
+        assert!(
+            pending_matches_scope(
+                &config,
+                &RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_planned".into(),
+                },
+                &row_url,
+                &payload_url,
+            ),
+            "pending planned_key 命中"
+        );
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::SourceKey {
+                source_id: "s2".into(),
+                key: "k_planned".into(),
+            },
+            &row_url,
+            &payload_url,
+        ));
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::SourceKey {
+                source_id: "s1".into(),
+                key: "missing".into(),
+            },
+            &row_url,
+            &payload_url,
+        ));
+
+        let work = build_detect_work(
+            &fixture.state,
+            &config,
+            &k1_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("源频道周期检测工作项");
+        let by_slot: BTreeMap<SlotKey, Vec<super::super::worker::WorkItem>> =
+            work.into_iter().collect();
+        assert_eq!(
+            by_slot.keys().cloned().collect::<Vec<_>>(),
+            vec![SlotKey::Source("s1".into())]
+        );
+        let keys: Vec<&str> = by_slot
+            .get(&SlotKey::Source("s1".into()))
+            .expect("源槽")
+            .iter()
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["sync:s1:k1"]);
+
+        let same_scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_same".into(),
+        };
+        let same_work = build_detect_work(
+            &fixture.state,
+            &config,
+            &same_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("同键源频道检测工作项");
+        let same_items: Vec<&super::super::worker::WorkItem> = same_work
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .collect();
+        assert_eq!(same_items.len(), 1, "同频道同时命中现有键与新键只计一次");
+        assert_eq!(same_items[0].candidate.key, "k_same");
+        assert_eq!(same_items[0].class, WorkItemClass::PendingUrlChange);
+
+        let planned_scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_planned".into(),
+        };
+        let periodic_planned = build_detect_work(
+            &fixture.state,
+            &config,
+            &planned_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("未到期源频道周期检测");
+        assert!(
+            periodic_planned
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .next()
+                .is_none(),
+            "周期不取未到期 pending"
+        );
+        let manual_planned = build_detect_work(
+            &fixture.state,
+            &config,
+            &planned_scope,
+            TaskTrigger::Manual,
+            true,
+            false,
+            fixture.now,
+        )
+        .expect("手动源频道检测");
+        let manual_keys: Vec<&str> = manual_planned
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert_eq!(manual_keys, vec!["k_planned"]);
+
+        let (row_identity, payload_identity) = payload_of("k_identity_new");
+        assert!(
+            pending_matches_scope(
+                &config,
+                &RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_identity".into(),
+                },
+                &row_identity,
+                &payload_identity,
+            ),
+            "当前配置中该 key 对应频道的 pending 现有身份命中"
+        );
+        let identity_scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_identity".into(),
+        };
+        let identity_work = build_detect_work(
+            &fixture.state,
+            &config,
+            &identity_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            fixture.now,
+        )
+        .expect("对应 pending 现有身份的源频道检测");
+        let identity_items: Vec<&super::super::worker::WorkItem> = identity_work
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .collect();
+        assert_eq!(identity_items.len(), 1, "物化频道与对应 pending 只处理一次");
+        assert_eq!(identity_items[0].candidate.key, "k_identity_new");
+        assert_eq!(identity_items[0].class, WorkItemClass::PendingUrlChange);
+    }
+
+    #[test]
+    fn scope_exists_and_active_allow_pending_only_upstream_group_and_source_key() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.playlist.sources.push(sync_source("s2", true));
+        let mut source3 = sync_source("s3", true);
+        source3.quality_groups.insert("免检组".into(), false);
+        config.playlist.sources.push(source3);
+        config.groups.push(group(
+            "g1",
+            vec![upstream_channel("c_other", "s1", "k_other", "其他")],
+        ));
+        let fixture = Fixture::new(config);
+        let state1 = fixture.seed_source_state("s1", "inc1", 1);
+        let state3 = fixture.seed_source_state("s3", "inc3", 1);
+        fixture.seed_pending(
+            "s1",
+            &[
+                new_pending(
+                    &state1,
+                    "k_pending",
+                    "http://up/k_pending.m3u8",
+                    "新闻",
+                    "g_missing",
+                    fixture.now,
+                ),
+                url_change_pending(
+                    &state1,
+                    "g1",
+                    "c_gone",
+                    "k_existing_only",
+                    "http://up/gone.m3u8",
+                    "k_planned",
+                    "http://up/planned.m3u8",
+                    "财经",
+                    "g1",
+                    fixture.now,
+                ),
+            ],
+        );
+        fixture.seed_pending(
+            "s3",
+            &[new_pending(
+                &state3,
+                "k_exempt",
+                "http://up/k_exempt.m3u8",
+                "免检组",
+                "g_exempt",
+                fixture.now,
+            )],
+        );
+        let config = fixture.state.snapshot();
+        let pending = &fixture.state.task_store;
+
+        for (scope, label) in [
+            (
+                RunScope::UpstreamGroup {
+                    source_id: "s1".into(),
+                    name: "新闻".into(),
+                },
+                "pending 新候选源分组",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_pending".into(),
+                },
+                "pending planned_key 源频道",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_existing_only".into(),
+                },
+                "pending existing_key 源频道",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_planned".into(),
+                },
+                "pending URL 变化 planned_key 源频道",
+            ),
+            (
+                RunScope::UpstreamGroup {
+                    source_id: "s1".into(),
+                    name: "财经".into(),
+                },
+                "pending URL 变化源分组",
+            ),
+        ] {
+            assert!(scope_exists(&config, pending, &scope), "{label} 应存在");
+            assert!(
+                scope_has_active(&config, pending, &scope),
+                "{label} 未免检应活跃"
+            );
+        }
+
+        for (scope, label) in [
+            (
+                RunScope::UpstreamGroup {
+                    source_id: "s1".into(),
+                    name: "不存在".into(),
+                },
+                "不存在的源分组",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_missing".into(),
+                },
+                "不存在的源频道",
+            ),
+            (
+                RunScope::UpstreamGroup {
+                    source_id: "s2".into(),
+                    name: "新闻".into(),
+                },
+                "无匹配 pending 的源分组",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k_no_match".into(),
+                },
+                "键不匹配的源频道",
+            ),
+        ] {
+            assert!(!scope_exists(&config, pending, &scope), "{label} 不应存在");
+            assert!(
+                !scope_has_active(&config, pending, &scope),
+                "{label} 不应活跃"
+            );
+        }
+        assert!(
+            !scope_exists(
+                &config,
+                pending,
+                &RunScope::UpstreamGroup {
+                    source_id: "s_missing".into(),
+                    name: "新闻".into(),
+                }
+            ),
+            "源不存在时源分组范围不存在"
+        );
+        assert!(
+            !scope_exists(
+                &config,
+                pending,
+                &RunScope::SourceKey {
+                    source_id: "s_missing".into(),
+                    key: "k_pending".into(),
+                }
+            ),
+            "源不存在时源频道范围不存在"
+        );
+
+        for scope in [
+            RunScope::UpstreamGroup {
+                source_id: "s3".into(),
+                name: "免检组".into(),
+            },
+            RunScope::SourceKey {
+                source_id: "s3".into(),
+                key: "k_exempt".into(),
+            },
+        ] {
+            assert!(scope_exists(&config, pending, &scope));
+            assert!(
+                !scope_has_active(&config, pending, &scope),
+                "免检 pending 不计入活跃"
+            );
+        }
+
+        let mut disabled = (*config).clone();
+        disabled.quality.enabled = false;
+        for scope in [
+            RunScope::UpstreamGroup {
+                source_id: "s1".into(),
+                name: "新闻".into(),
+            },
+            RunScope::SourceKey {
+                source_id: "s1".into(),
+                key: "k_pending".into(),
+            },
+        ] {
+            assert!(scope_exists(&disabled, pending, &scope));
+            assert!(
+                !scope_has_active(&disabled, pending, &scope),
+                "质量全局关闭下的 pending 不计入活跃"
+            );
+        }
+    }
+
+    #[test]
+    fn config_group_scope_includes_pending_resolving_to_group() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.groups.push(Group {
+            id: "g_merge".into(),
+            name: "合并组".into(),
+            ..Group::default()
+        });
+        let mut marker = Group {
+            id: "g_marker".into(),
+            name: "标记组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            ..Group::default()
+        };
+        marker.extra.insert(
+            "sync_target".into(),
+            serde_json::Value::String("group:标记组".into()),
+        );
+        config.groups.push(marker);
+        config.groups.push(Group {
+            id: "g_other".into(),
+            name: "错名组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "新闻".into(),
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let state_row = fixture.seed_source_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[
+                new_pending(
+                    &state_row,
+                    "k_merge",
+                    "http://up/k_merge.m3u8",
+                    "合并",
+                    "g_merge",
+                    fixture.now,
+                ),
+                new_pending(
+                    &state_row,
+                    "k_marker",
+                    "http://up/k_marker.m3u8",
+                    "标记组",
+                    "",
+                    fixture.now,
+                ),
+                new_pending(
+                    &state_row,
+                    "k_unresolved",
+                    "http://up/k_unresolved.m3u8",
+                    "新闻",
+                    "",
+                    fixture.now,
+                ),
+            ],
+        );
+        let config = fixture.state.snapshot();
+        let pending = &fixture.state.task_store;
+        let payload_of = |planned_key: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.planned_key == planned_key)
+                .expect("pending 行");
+            let payload = pending_payload(row).expect("载荷");
+            (row.clone(), payload)
+        };
+        let (row_merge, payload_merge) = payload_of("k_merge");
+        assert!(
+            pending_matches_scope(
+                &config,
+                &RunScope::Group("g_merge".into()),
+                &row_merge,
+                &payload_merge,
+            ),
+            "merge_id 命中配置分组"
+        );
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::Group("g_missing".into()),
+            &row_merge,
+            &payload_merge,
+        ));
+        let (row_marker, payload_marker) = payload_of("k_marker");
+        assert!(
+            pending_matches_scope(
+                &config,
+                &RunScope::Group("g_marker".into()),
+                &row_marker,
+                &payload_marker,
+            ),
+            "find_target_group 解析到配置分组"
+        );
+        assert!(!pending_matches_scope(
+            &config,
+            &RunScope::Group("g_other".into()),
+            &row_marker,
+            &payload_marker,
+        ));
+        let (row_unresolved, payload_unresolved) = payload_of("k_unresolved");
+        assert!(
+            !pending_matches_scope(
+                &config,
+                &RunScope::Group("g_other".into()),
+                &row_unresolved,
+                &payload_unresolved,
+            ),
+            "无法解析的 pending 不包含；Group.source_group 不参与匹配"
+        );
+
+        assert!(scope_exists(
+            &config,
+            pending,
+            &RunScope::Group("g_marker".into())
+        ));
+        assert!(scope_has_active(
+            &config,
+            pending,
+            &RunScope::Group("g_marker".into())
+        ));
+        assert!(scope_exists(
+            &config,
+            pending,
+            &RunScope::Group("g_merge".into())
+        ));
+        assert!(scope_has_active(
+            &config,
+            pending,
+            &RunScope::Group("g_merge".into())
+        ));
     }
 
     #[test]

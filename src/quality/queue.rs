@@ -116,10 +116,6 @@ fn new_task_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn scope_key(scope: &RunScope) -> String {
-    format!("{scope:?}")
-}
-
 impl Task {
     /// 构造准入同步任务。
     pub fn admission_sync(
@@ -209,7 +205,7 @@ impl Task {
         };
         let key = TaskKey::Detect {
             slot: slot.clone(),
-            scope: scope_key(&scope),
+            scope: scope.scope_label(),
             run_id: run_id.to_string(),
         };
         Self {

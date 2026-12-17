@@ -129,7 +129,9 @@ pub fn due_targets(
             continue;
         }
         for channel in &group.channels {
-            if channel.url.trim().is_empty() || !scope_matches(scope, group, channel) {
+            if channel.url.trim().is_empty()
+                || !crate::quality::schedule::scope_matches_channel(scope, group, channel)
+            {
                 continue;
             }
             // 同源地址变更尚未落地时，旧频道不得被周期校验重新判定。
@@ -715,15 +717,6 @@ fn source_of<'a>(
         .find(|source| source.id == channel.source_id)
 }
 
-fn scope_matches(scope: &RunScope, group: &Group, channel: &Channel) -> bool {
-    match scope {
-        RunScope::All => true,
-        RunScope::Source(id) => &channel.source_id == id,
-        RunScope::Group(id) => &group.id == id,
-        RunScope::Channel(gid, cid) => &group.id == gid && &channel.id == cid,
-    }
-}
-
 /// 本轮范围内可移出的同步频道总数，用于小源安全阀阈值。
 pub(crate) fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
     config
@@ -738,7 +731,9 @@ pub(crate) fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
                     group.effective_mode(channel) != "passthrough"
                         || config.quality.probe_passthrough
                 })
-                .filter(move |channel| scope_matches(scope, group, channel))
+                .filter(move |channel| {
+                    crate::quality::schedule::scope_matches_channel(scope, group, channel)
+                })
                 .filter(|channel| !channel.source_id.is_empty() && channel.sync_follow)
                 .filter(|channel| {
                     source_of(config, channel).is_some_and(|source| source.enabled)

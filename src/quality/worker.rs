@@ -5227,6 +5227,289 @@ http://up/new.m3u8\n";
     }
 
     #[tokio::test]
+    async fn detect_work_for_source_group_and_source_channel_includes_pending() {
+        let mut config = detect_config();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s2".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        let mut news = detect_group("g_news", "s1", "c_news", "k_news", "http://up/news.m3u8");
+        news.channels[0].extra.insert(
+            "group_title".into(),
+            serde_json::Value::String("新闻".into()),
+        );
+        let mut sports = detect_group(
+            "g_sports",
+            "s1",
+            "c_sports",
+            "k_sports",
+            "http://up/sports.m3u8",
+        );
+        sports.channels[0].extra.insert(
+            "group_title".into(),
+            serde_json::Value::String("体育".into()),
+        );
+        let mut other_source = detect_group("g_s2", "s2", "c_s2", "k_s2", "http://up/s2.m3u8");
+        other_source.channels[0].extra.insert(
+            "group_title".into(),
+            serde_json::Value::String("新闻".into()),
+        );
+        config.groups.push(news);
+        config.groups.push(sports);
+        config.groups.push(other_source);
+        let fixture = DetectFixture::new(config);
+        let state_row = fixture.seed_source_state("s1", "inc", 1);
+        let payload = |key: &str, source_group: &str, merge_id: &str| PendingPayload {
+            channel: PlannedChannel {
+                key: key.into(),
+                id_base: format!("id-{key}"),
+                name: format!("频道{key}"),
+                source_name: format!("频道{key}"),
+                rule_key: format!("id:{key}"),
+                output_hidden: false,
+                url: format!("http://up/{key}.m3u8"),
+                source_group: source_group.into(),
+                target: format!("group:{source_group}"),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo: None,
+                headers: Vec::new(),
+                dash: false,
+            },
+            group: PlannedGroup {
+                original: source_group.into(),
+                target: format!("group:{source_group}"),
+                name: source_group.into(),
+                merge_id: merge_id.into(),
+                count: 1,
+                quality: None,
+            },
+        };
+        let new_pending =
+            |key: &str, source_group: &str, merge_id: &str, next_due: i64| NewPending {
+                source_id: "s1".into(),
+                incarnation: state_row.incarnation.clone(),
+                generation: state_row.generation,
+                kind: PendingKind::New,
+                existing_gid: String::new(),
+                existing_cid: String::new(),
+                existing_key: String::new(),
+                existing_url_hash: String::new(),
+                planned_key: key.into(),
+                candidate_fingerprint: format!("pending-{key}"),
+                payload_version: PENDING_PAYLOAD_VERSION,
+                payload: serde_json::to_string(&payload(key, source_group, merge_id))
+                    .expect("序列化载荷"),
+                plan_hash: state_row.plan_hash.clone(),
+                state: PendingState::AwaitingProbe,
+                attempts: 0,
+                guard_scope: GuardScope::Source,
+                next_due,
+            };
+        let rows = [
+            new_pending("k_due", "新闻", "g_news", fixture.now - 10),
+            new_pending("k_later", "新闻", "g_news", fixture.now + 9_999),
+            new_pending("k_sports_pending", "体育", "g_sports", fixture.now - 10),
+            new_pending("k_finance", "金融", "g_missing", fixture.now - 10),
+        ];
+        {
+            let mut conn = fixture
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let tx = conn.transaction().expect("事务");
+            TaskStore::replace_source_pending_tx(&tx, "s1", &rows).expect("写入 pending");
+            tx.commit().expect("提交");
+        }
+        let config = fixture.state.snapshot();
+        let state = &fixture.state;
+        let now = fixture.now;
+
+        let group_scope = crate::quality::state::RunScope::UpstreamGroup {
+            source_id: "s1".into(),
+            name: "新闻".into(),
+        };
+        let periodic = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &group_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            now,
+        )
+        .expect("源分组周期工作项");
+        let by_slot: std::collections::BTreeMap<SlotKey, Vec<WorkItem>> =
+            periodic.into_iter().collect();
+        assert_eq!(
+            by_slot.keys().cloned().collect::<Vec<_>>(),
+            vec![SlotKey::Source("s1".into())],
+            "源分组范围只生成源槽"
+        );
+        let periodic_keys: Vec<&str> = by_slot
+            .get(&SlotKey::Source("s1".into()))
+            .expect("源槽")
+            .iter()
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert!(periodic_keys.contains(&"sync:s1:k_news"));
+        assert!(periodic_keys.contains(&"k_due"), "周期取到期 pending");
+        assert!(
+            !periodic_keys.contains(&"k_later"),
+            "周期不取未到期 pending"
+        );
+        assert!(!periodic_keys.contains(&"k_sports_pending"), "分组不匹配");
+        assert!(
+            !periodic_keys.contains(&"sync:s1:k_sports"),
+            "物化频道分组不匹配"
+        );
+        assert!(!periodic_keys.contains(&"sync:s2:k_s2"), "他源频道不参与");
+
+        let manual = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &group_scope,
+            TaskTrigger::Manual,
+            true,
+            false,
+            now,
+        )
+        .expect("源分组手动工作项");
+        let manual_keys: Vec<&str> = manual
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert!(manual_keys.contains(&"k_later"), "手动取全部 pending");
+        assert!(manual_keys.contains(&"k_due"));
+        assert!(!manual_keys.contains(&"k_sports_pending"));
+        assert!(!manual_keys.contains(&"sync:s1:k_sports"));
+
+        let channel_scope = crate::quality::state::RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_later".into(),
+        };
+        let channel_periodic = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &channel_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            now,
+        )
+        .expect("源频道周期工作项");
+        assert!(
+            channel_periodic
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .next()
+                .is_none(),
+            "源频道周期只取到期对象"
+        );
+        let channel_manual = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &channel_scope,
+            TaskTrigger::Manual,
+            true,
+            false,
+            now,
+        )
+        .expect("源频道手动工作项");
+        let channel_manual_keys: Vec<&str> = channel_manual
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert_eq!(
+            channel_manual_keys,
+            vec!["k_later"],
+            "源频道只取匹配的 pending"
+        );
+
+        let materialized_scope = crate::quality::state::RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_news".into(),
+        };
+        let materialized = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &materialized_scope,
+            TaskTrigger::Periodic,
+            false,
+            false,
+            now,
+        )
+        .expect("源频道物化工作项");
+        let materialized_keys: Vec<&str> = materialized
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .map(|item| item.candidate.key.as_str())
+            .collect();
+        assert_eq!(
+            materialized_keys,
+            vec!["sync:s1:k_news"],
+            "源频道只取匹配的物化频道"
+        );
+
+        let finance_scope = crate::quality::state::RunScope::UpstreamGroup {
+            source_id: "s1".into(),
+            name: "金融".into(),
+        };
+        let finance_key_scope = crate::quality::state::RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k_finance".into(),
+        };
+        let finance_work = crate::quality::schedule::build_detect_work(
+            state,
+            &config,
+            &finance_scope,
+            TaskTrigger::Manual,
+            true,
+            false,
+            now,
+        )
+        .expect("仅有 pending 的源分组工作项");
+        let finance_items: Vec<&WorkItem> = finance_work
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .collect();
+        assert_eq!(finance_items.len(), 1);
+        assert_eq!(finance_items[0].candidate.key, "k_finance");
+        assert_eq!(finance_items[0].class, WorkItemClass::PendingNew);
+        let finance_enqueue =
+            crate::quality::schedule::enqueue_manual_run(state, finance_scope.clone(), true)
+                .expect("仅有 pending 的源分组可创建父运行");
+        let after = crate::schedule::now_epoch();
+        let parent = state
+            .quality_queue
+            .parent_snapshot(&finance_enqueue.run_id, after)
+            .expect("父运行");
+        assert_eq!(parent.scope, finance_scope);
+        assert!(parent
+            .children
+            .iter()
+            .any(|child| child.slot == SlotKey::Source("s1".into())));
+        let key_enqueue =
+            crate::quality::schedule::enqueue_manual_run(state, finance_key_scope.clone(), true)
+                .expect("仅有 pending 的源频道可创建父运行");
+        let key_after = crate::schedule::now_epoch();
+        let key_parent = state
+            .quality_queue
+            .parent_snapshot(&key_enqueue.run_id, key_after)
+            .expect("源频道父运行");
+        assert_eq!(key_parent.scope, finance_key_scope);
+        assert!(key_parent
+            .children
+            .iter()
+            .any(|child| child.slot == SlotKey::Source("s1".into())));
+    }
+
+    #[tokio::test]
     async fn prepare_probe_returns_resolved_url_and_resolver_fingerprint() {
         use crate::config::model::{Channel, Group};
         use crate::quality::{admission::url_hash_hex, gate};

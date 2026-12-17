@@ -105,6 +105,52 @@ pub enum RunScope {
     Source(String),
     Group(String),
     Channel(String, String),
+    /// 源内上游分组。物化频道读 `extra["group_title"]`，pending 读 `payload.channel.source_group`。
+    UpstreamGroup {
+        source_id: String,
+        name: String,
+    },
+    /// 源内稳定键。覆盖物化频道与 pending 的现有键、计划键。
+    SourceKey {
+        source_id: String,
+        key: String,
+    },
+}
+
+impl RunScope {
+    /// 范围标签。用于任务键、错误信息与日志。
+    pub fn scope_label(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::Source(id) => format!("source:{}", scope_label_part(id)),
+            Self::Group(id) => format!("group:{}", scope_label_part(id)),
+            Self::Channel(gid, cid) => {
+                format!(
+                    "channel:{}/{}",
+                    scope_label_part(gid),
+                    scope_label_part(cid)
+                )
+            }
+            Self::UpstreamGroup { source_id, name } => format!(
+                "source_group:{}:{}",
+                scope_label_part(source_id),
+                scope_label_part(name)
+            ),
+            Self::SourceKey { source_id, key } => format!(
+                "source_channel:{}:{}",
+                scope_label_part(source_id),
+                scope_label_part(key)
+            ),
+        }
+    }
+}
+
+/// 转义范围标签里的分隔符，保证不同范围组合的任务键不冲突。
+fn scope_label_part(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('/', "%2F")
 }
 
 /// 运行模式。P1 一频道一地址，quick 与 full 行为相同。
@@ -468,6 +514,48 @@ mod tests {
         assert_ne!(
             url_hash("http://example.com/a.m3u8"),
             url_hash("http://example.com/b.m3u8")
+        );
+    }
+
+    #[test]
+    fn scope_label_is_stable_and_distinct() {
+        let labels = [
+            (RunScope::All, "all"),
+            (RunScope::Source("s1".into()), "source:s1"),
+            (RunScope::Group("g1".into()), "group:g1"),
+            (RunScope::Channel("g1".into(), "c1".into()), "channel:g1/c1"),
+            (
+                RunScope::UpstreamGroup {
+                    source_id: "s1".into(),
+                    name: "新闻".into(),
+                },
+                "source_group:s1:新闻",
+            ),
+            (
+                RunScope::SourceKey {
+                    source_id: "s1".into(),
+                    key: "k1".into(),
+                },
+                "source_channel:s1:k1",
+            ),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (scope, expected) in labels {
+            assert_eq!(scope.scope_label(), expected);
+            assert!(seen.insert(scope.scope_label()), "范围标签不得重复");
+        }
+        assert_ne!(
+            RunScope::UpstreamGroup {
+                source_id: "a:b".into(),
+                name: "c".into(),
+            }
+            .scope_label(),
+            RunScope::UpstreamGroup {
+                source_id: "a".into(),
+                name: "b:c".into(),
+            }
+            .scope_label(),
+            "分隔符转义后不同范围不得碰撞"
         );
     }
 
