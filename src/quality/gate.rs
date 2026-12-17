@@ -11,6 +11,7 @@ use crate::{
     http::routes::stream as stream_headers,
     quality::{
         admission::{candidate_rules, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
+        cache::{self, CacheKeyBuilder},
         identity::{encode_length_prefixed, sha256_hex},
         probe::{probe, ProbeGates, ProbeLimits, ProbeMode},
         rules::{effective_rules, evaluate, EffectiveRules, Measurement, Reason, Verdict},
@@ -792,78 +793,21 @@ fn memo_fingerprint(url: &str, candidate: &Candidate, mode: ProbeMode) -> u64 {
 /// Host 缓存 key 的域分隔与版本前缀。
 const HOST_CACHE_KEY_DOMAIN: &str = "quality-host-cache:v1";
 
-fn duration_millis(duration: Duration) -> [u8; 16] {
-    duration.as_millis().to_be_bytes()
-}
-
 /// Host 缓存键。输入 origin（scheme/host/port）、实际档位、分辨率上限、
 /// 全部探测限制（不含 `ffprobe_path`）、规范化请求头与代理身份。
 fn host_cache_key(candidate: &Candidate, prepared: &PreparedProbe) -> Option<String> {
     let parsed = url::Url::parse(&prepared.probe_url).ok()?;
     let host = parsed.host_str()?;
-    let scheme = parsed.scheme();
-    let port = parsed.port_or_known_default().unwrap_or(0).to_be_bytes();
-    let mode = [match prepared.mode {
-        ProbeMode::Reachability => 0u8,
-        ProbeMode::Playlist => 1,
-        ProbeMode::Speed => 2,
-        ProbeMode::Full => 3,
-    }];
-    let max_resolution_px = match candidate.rules.max_resolution_px {
-        Some(px) => {
-            let mut encoded = Vec::with_capacity(5);
-            encoded.push(1);
-            encoded.extend_from_slice(&px.to_be_bytes());
-            encoded
-        }
-        None => vec![0],
-    };
-    let limits = &prepared.limits;
-    let timeout = duration_millis(limits.timeout);
-    let speed_timeout = duration_millis(limits.speed_timeout);
-    let max_playlist_bytes = (limits.max_playlist_bytes as u64).to_be_bytes();
-    let max_sample_bytes = limits.max_sample_bytes.to_be_bytes();
-    let max_sample_secs = limits.max_sample_secs.to_bits().to_be_bytes();
-    let sample_segments = (limits.sample_segments as u64).to_be_bytes();
-    let ffprobe = [u8::from(limits.ffprobe)];
-    let ffprobe_ready = [u8::from(limits.ffprobe_ready)];
-    let ffprobe_timeout = duration_millis(limits.ffprobe_timeout);
-    let ffprobe_sample_bytes = (limits.ffprobe_sample_bytes as u64).to_be_bytes();
-    let ffprobe_min_speed_mib = limits.ffprobe_min_speed_mib.to_bits().to_be_bytes();
-    let mut headers: Vec<(String, &str)> = prepared
-        .headers
-        .iter()
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.as_str()))
-        .collect();
-    headers.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
-    let header_count = (headers.len() as u64).to_be_bytes();
-    let proxy = proxy_identity(prepared.proxy.as_ref());
-    let mut fields: Vec<&[u8]> = Vec::with_capacity(19 + headers.len() * 2);
-    fields.push(scheme.as_bytes());
-    fields.push(host.as_bytes());
-    fields.push(&port);
-    fields.push(&mode);
-    fields.push(&max_resolution_px);
-    fields.push(&timeout);
-    fields.push(&speed_timeout);
-    fields.push(&max_playlist_bytes);
-    fields.push(&max_sample_bytes);
-    fields.push(&max_sample_secs);
-    fields.push(&sample_segments);
-    fields.push(&ffprobe);
-    fields.push(&ffprobe_ready);
-    fields.push(&ffprobe_timeout);
-    fields.push(&ffprobe_sample_bytes);
-    fields.push(&ffprobe_min_speed_mib);
-    fields.push(&header_count);
-    for (name, value) in &headers {
-        fields.push(name.as_bytes());
-        fields.push(value.as_bytes());
-    }
-    fields.push(proxy.as_bytes());
-    let mut payload = HOST_CACHE_KEY_DOMAIN.as_bytes().to_vec();
-    payload.extend_from_slice(&encode_length_prefixed(&fields));
-    Some(sha256_hex(&payload))
+    let mut builder = CacheKeyBuilder::new(HOST_CACHE_KEY_DOMAIN);
+    builder.push(parsed.scheme());
+    builder.push(host);
+    builder.push(parsed.port_or_known_default().unwrap_or(0).to_be_bytes());
+    cache::push_probe_mode(&mut builder, prepared.mode);
+    cache::push_max_resolution_px(&mut builder, candidate.rules.max_resolution_px);
+    cache::push_probe_limits(&mut builder, &prepared.limits);
+    cache::push_normalized_headers(&mut builder, &prepared.headers);
+    builder.push(proxy_identity(prepared.proxy.as_ref()).into_bytes());
+    Some(builder.finish())
 }
 
 /// 从运行内 Host 表取可复用条目。`host_cache=false` 不读取 Host 条目。
@@ -1491,6 +1435,19 @@ mod tests {
         let mut base = candidate("c1", false);
         base.url = url.into();
         prepared_for(&base)
+    }
+
+    #[test]
+    fn host_cache_key_preserves_canonical_bytes() {
+        let base = candidate("c1", true);
+        let prepared = prepared_for(&base);
+        assert_eq!(
+            host_cache_key(&base, &prepared).expect("Host key").as_str(),
+            concat!(
+                "2c4c52c8", "c4917575", "5eca7180", "84d9fa88", "fd4512bd", "2fe76de4", "8d0dc778",
+                "1b3aa388"
+            )
+        );
     }
 
     #[test]

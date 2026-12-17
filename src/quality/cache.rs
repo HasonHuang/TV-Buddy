@@ -45,83 +45,113 @@ pub struct ProbeKeyInputs<'a> {
     pub proxy_identity: &'a str,
 }
 
-/// 计算探测缓存 key。规则见 Spec §11.2。
-///
-/// 使用带长度前缀的规范编码，再做 SHA-256。`ffprobe_path` 不进入 key。
-pub fn probe_cache_key(inputs: &ProbeKeyInputs<'_>) -> ProbeCacheKey {
-    let mode = match inputs.mode {
+/// 缓存 key 的字段收集器：域前缀 + 长度前缀 + SHA-256 十六进制。
+pub(crate) struct CacheKeyBuilder {
+    domain: &'static str,
+    fields: Vec<Vec<u8>>,
+}
+
+impl CacheKeyBuilder {
+    pub(crate) fn new(domain: &'static str) -> Self {
+        Self {
+            domain,
+            fields: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, field: impl AsRef<[u8]>) {
+        self.fields.push(field.as_ref().to_vec());
+    }
+
+    pub(crate) fn finish(self) -> String {
+        let fields: Vec<&[u8]> = self.fields.iter().map(Vec::as_slice).collect();
+        let mut payload = self.domain.as_bytes().to_vec();
+        payload.extend_from_slice(&encode_length_prefixed(&fields));
+        sha256_hex(&payload)
+    }
+}
+
+/// 探测档位编码。各缓存 key 共用。
+pub(crate) fn push_probe_mode(builder: &mut CacheKeyBuilder, mode: ProbeMode) {
+    let mode = match mode {
         ProbeMode::Reachability => 0u8,
         ProbeMode::Playlist => 1,
         ProbeMode::Speed => 2,
         ProbeMode::Full => 3,
     };
-    let max_resolution_px = match inputs.max_resolution_px {
+    builder.push([mode]);
+}
+
+/// 分辨率上限编码。`None` 与 `Some` 显式区分。
+pub(crate) fn push_max_resolution_px(
+    builder: &mut CacheKeyBuilder,
+    max_resolution_px: Option<u32>,
+) {
+    match max_resolution_px {
         Some(px) => {
             let mut encoded = Vec::with_capacity(5);
             encoded.push(1);
             encoded.extend_from_slice(&px.to_be_bytes());
-            encoded
+            builder.push(encoded);
         }
-        None => vec![0],
-    };
-
-    let limits = inputs.limits;
-    let timeout = duration_millis(limits.timeout);
-    let speed_timeout = duration_millis(limits.speed_timeout);
-    let max_playlist_bytes = (limits.max_playlist_bytes as u64).to_be_bytes();
-    let max_sample_bytes = limits.max_sample_bytes.to_be_bytes();
-    let max_sample_secs = limits.max_sample_secs.to_bits().to_be_bytes();
-    let sample_segments = (limits.sample_segments as u64).to_be_bytes();
-    let ffprobe_timeout = duration_millis(limits.ffprobe_timeout);
-    let ffprobe_sample_bytes = (limits.ffprobe_sample_bytes as u64).to_be_bytes();
-    let ffprobe_min_speed_mib = limits.ffprobe_min_speed_mib.to_bits().to_be_bytes();
-
-    let mut headers: Vec<(String, &str)> = inputs
-        .headers
-        .iter()
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.as_str()))
-        .collect();
-    headers.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
-    let header_count = (headers.len() as u64).to_be_bytes();
-
-    let mode = [mode];
-    let ffprobe_executed = [u8::from(inputs.ffprobe_executed)];
-    let ffprobe_ready = [u8::from(inputs.ffprobe_ready)];
-    let limits_ffprobe = [u8::from(limits.ffprobe)];
-    let limits_ffprobe_ready = [u8::from(limits.ffprobe_ready)];
-
-    let mut fields: Vec<&[u8]> = Vec::with_capacity(18 + headers.len() * 2);
-    fields.push(inputs.actual_url.as_bytes());
-    fields.push(inputs.resolver_fingerprint.as_bytes());
-    fields.push(&mode);
-    fields.push(&ffprobe_executed);
-    fields.push(&ffprobe_ready);
-    fields.push(&max_resolution_px);
-    fields.push(&timeout);
-    fields.push(&speed_timeout);
-    fields.push(&max_playlist_bytes);
-    fields.push(&max_sample_bytes);
-    fields.push(&max_sample_secs);
-    fields.push(&sample_segments);
-    fields.push(&limits_ffprobe);
-    fields.push(&limits_ffprobe_ready);
-    fields.push(&ffprobe_timeout);
-    fields.push(&ffprobe_sample_bytes);
-    fields.push(&ffprobe_min_speed_mib);
-    fields.push(&header_count);
-    for (name, value) in &headers {
-        fields.push(name.as_bytes());
-        fields.push(value.as_bytes());
+        None => builder.push([0u8]),
     }
-    fields.push(inputs.proxy_identity.as_bytes());
-
-    let mut payload = PROBE_CACHE_KEY_DOMAIN.as_bytes().to_vec();
-    payload.extend_from_slice(&encode_length_prefixed(&fields));
-    ProbeCacheKey(sha256_hex(&payload))
 }
 
 fn duration_millis(duration: Duration) -> [u8; 16] {
     duration.as_millis().to_be_bytes()
+}
+
+/// 全部 ProbeLimits 参数的规范编码。`ffprobe_path` 不进入 key。
+pub(crate) fn push_probe_limits(builder: &mut CacheKeyBuilder, limits: &ProbeLimits) {
+    builder.push(duration_millis(limits.timeout));
+    builder.push(duration_millis(limits.speed_timeout));
+    builder.push((limits.max_playlist_bytes as u64).to_be_bytes());
+    builder.push(limits.max_sample_bytes.to_be_bytes());
+    builder.push(limits.max_sample_secs.to_bits().to_be_bytes());
+    builder.push((limits.sample_segments as u64).to_be_bytes());
+    builder.push([u8::from(limits.ffprobe)]);
+    builder.push([u8::from(limits.ffprobe_ready)]);
+    builder.push(duration_millis(limits.ffprobe_timeout));
+    builder.push((limits.ffprobe_sample_bytes as u64).to_be_bytes());
+    builder.push(limits.ffprobe_min_speed_mib.to_bits().to_be_bytes());
+}
+
+/// 请求头规范化：名称 trim + ASCII 小写，按名称与值排序，值保持原样。
+fn normalized_headers(headers: &[(String, String)]) -> Vec<(String, &str)> {
+    let mut headers: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.as_str()))
+        .collect();
+    headers.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    headers
+}
+
+/// 写入请求头数量与规范化后的名称/值字段。
+pub(crate) fn push_normalized_headers(builder: &mut CacheKeyBuilder, headers: &[(String, String)]) {
+    let headers = normalized_headers(headers);
+    builder.push((headers.len() as u64).to_be_bytes());
+    for (name, value) in &headers {
+        builder.push(name.as_bytes());
+        builder.push(value.as_bytes());
+    }
+}
+
+/// 计算探测缓存 key。规则见 Spec §11.2。
+///
+/// 使用带长度前缀的规范编码，再做 SHA-256。`ffprobe_path` 不进入 key。
+pub fn probe_cache_key(inputs: &ProbeKeyInputs<'_>) -> ProbeCacheKey {
+    let mut builder = CacheKeyBuilder::new(PROBE_CACHE_KEY_DOMAIN);
+    builder.push(inputs.actual_url);
+    builder.push(inputs.resolver_fingerprint);
+    push_probe_mode(&mut builder, inputs.mode);
+    builder.push([u8::from(inputs.ffprobe_executed)]);
+    builder.push([u8::from(inputs.ffprobe_ready)]);
+    push_max_resolution_px(&mut builder, inputs.max_resolution_px);
+    push_probe_limits(&mut builder, inputs.limits);
+    push_normalized_headers(&mut builder, inputs.headers);
+    builder.push(inputs.proxy_identity);
+    ProbeCacheKey(builder.finish())
 }
 
 /// 一次测量的能力位。用于判断缓存条目能否满足本次档位。
@@ -885,6 +915,20 @@ mod tests {
     fn key_for(n: usize, limits: &ProbeLimits) -> ProbeCacheKey {
         let url = format!("http://a/{n}");
         probe_cache_key(&inputs(&url, limits, &[]))
+    }
+
+    #[test]
+    fn probe_cache_key_preserves_canonical_bytes() {
+        let base_limits = limits();
+        let headers = vec![("Authorization".to_string(), "Bearer A".to_string())];
+        let key = probe_cache_key(&inputs("http://a/live.m3u8", &base_limits, &headers));
+        assert_eq!(
+            key.as_hex(),
+            concat!(
+                "8b9ecb23", "cef7f5ec", "a18646c5", "db8090fc", "42ff5462", "046f17ac", "f1fffaa2",
+                "8c3dab8a"
+            )
+        );
     }
 
     #[test]

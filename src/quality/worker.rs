@@ -1851,9 +1851,8 @@ fn host_reuse_entry(
     candidate: &Candidate,
     config: &Config,
     prepared: &PreparedProbe,
-    bypass: bool,
 ) -> Option<(String, Measurement, i64)> {
-    if bypass || prepared.resolve_error.is_some() {
+    if prepared.resolve_error.is_some() {
         return None;
     }
     let dash_fallback = gate::dash_url_change(candidate, config);
@@ -1867,7 +1866,7 @@ fn host_reuse_entry(
     )
 }
 
-/// 直接探测结果按 Host 规则写入任务级 Host 表；不写入 Host 合并值。
+/// 直接探测结果按 Host 规则写入任务级 Host 表；不完整结果不写入，不写入 Host 合并值。
 fn record_host_entry(
     memo: &Arc<Mutex<RunMemo>>,
     candidate: &Candidate,
@@ -1875,8 +1874,9 @@ fn record_host_entry(
     prepared: &PreparedProbe,
     measurement: &Measurement,
     measured_at: i64,
+    complete: bool,
 ) {
-    if prepared.resolve_error.is_some() {
+    if !complete || prepared.resolve_error.is_some() {
         return;
     }
     let dash_fallback = gate::dash_url_change(candidate, config);
@@ -1948,7 +1948,9 @@ async fn host_reuse_probe(
         duration_ms,
         ffprobe_skipped: false,
     };
-    let stored = stored_measurement(&outcome, false);
+    let budget_cut =
+        budget.byte_budget_exceeded() || budget.time_exceeded() || budget.soft_exceeded();
+    let stored = stored_measurement(&outcome, budget_cut);
     let result = WorkerProbeResult {
         outcome,
         class: SampleClass::HostReuse,
@@ -2049,13 +2051,9 @@ async fn probe_batch_item(
     let prepared =
         gate::prepare_probe(&state, config.as_ref(), &item.candidate, resolve_upstream).await;
     if !config.quality.probe_cache_enabled {
-        if let Some((host_key, host_measurement, host_measured_at)) = host_reuse_entry(
-            &memo,
-            &item.candidate,
-            config.as_ref(),
-            &prepared,
-            ctx.bypass_cache,
-        ) {
+        if let Some((host_key, host_measurement, host_measured_at)) =
+            host_reuse_entry(&memo, &item.candidate, config.as_ref(), &prepared)
+        {
             if let Some((result, stored)) = host_reuse_probe(
                 &state,
                 &config,
@@ -2104,6 +2102,7 @@ async fn probe_batch_item(
             &prepared,
             &result.outcome.measurement,
             result.measured_at,
+            stored.complete,
         );
         return BatchItemResult::Probed {
             result: Box::new(result),
@@ -2123,6 +2122,38 @@ async fn probe_batch_item(
                 FlightTicket::Leader(leader) => leader,
                 _ => unreachable!("bypass 合并必须返回未注册 Leader"),
             };
+        // bypass 只跳过 ProbeCache/账本复用与 single-flight 等待；Host 合并仍按规则应用。
+        if let Some((host_key, host_measurement, host_measured_at)) =
+            host_reuse_entry(&memo, &item.candidate, config.as_ref(), &prepared)
+        {
+            if let Some((result, stored)) = host_reuse_probe(
+                &state,
+                &config,
+                &item,
+                &prepared,
+                &prober,
+                &runtime,
+                &budget,
+                &memo,
+                &ctx,
+                host_key,
+                host_measurement,
+                host_measured_at,
+            )
+            .await
+            {
+                drop(leader);
+                return BatchItemResult::Probed {
+                    result: Box::new(result),
+                    stored,
+                    write_ledger: false,
+                };
+            }
+            if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
+                drop(leader);
+                return BatchItemResult::CancelledWaiter;
+            }
+        }
         let probe_group = leader.probe_group().to_string();
         let (result, stored) = run_real_probe(
             &state,
@@ -2145,6 +2176,7 @@ async fn probe_batch_item(
             &prepared,
             &result.outcome.measurement,
             result.measured_at,
+            stored.complete,
         );
         if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
             state.probe_cache.abort_flight(leader);
@@ -2174,7 +2206,7 @@ async fn probe_batch_item(
     loop {
         if !skip_cache {
             if let Some((host_key, host_measurement, host_measured_at)) =
-                host_reuse_entry(&memo, &item.candidate, config.as_ref(), &prepared, false)
+                host_reuse_entry(&memo, &item.candidate, config.as_ref(), &prepared)
             {
                 // URL 缓存/现有 single-flight 结果优先于 Host 合并。
                 match state
@@ -2210,6 +2242,7 @@ async fn probe_batch_item(
                                     &prepared,
                                     &result.outcome.measurement,
                                     result.measured_at,
+                                    stored.complete,
                                 );
                                 return BatchItemResult::Probed {
                                     result: Box::new(result),
@@ -2307,6 +2340,7 @@ async fn probe_batch_item(
                     &prepared,
                     &result.outcome.measurement,
                     result.measured_at,
+                    stored.complete,
                 );
                 if ctx.cancel.is_cancelled() || budget.cancel.is_cancelled() {
                     state.probe_cache.abort_flight(leader);
@@ -2349,6 +2383,7 @@ async fn probe_batch_item(
                             &prepared,
                             &result.outcome.measurement,
                             result.measured_at,
+                            stored.complete,
                         );
                         return BatchItemResult::Probed {
                             result: Box::new(result),
@@ -6373,5 +6408,300 @@ http://up/new.m3u8\n";
                     .all(|channel| channel.id != "c3"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bypass_cache_still_applies_host_merge() {
+        let fixture = host_fixture(1, 0.0);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[
+            fixture_pending(&fixture, "k1", "http://up/one.m3u8"),
+            fixture_pending(&fixture, "k2", "http://up/two.m3u8"),
+        ]);
+        let items = fixture.work_items(&rows);
+        let (key_k2, _, _) = prepared_flight(&fixture, &items[1]).await;
+        let fingerprint_k2 = items[1].candidate_fingerprint.clone().expect("指纹");
+        let mut fake = FakeProber::new();
+        fake.speed_by_call = Some(vec![4.0, 9.0]);
+        fake.delay_by_call = Some(vec![30, 90]);
+        let fake = Arc::new(fake);
+        let mut task = fixture.task();
+        task.bypass_cache = true;
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            2,
+            "bypass 下首候选直接探测，次候选只做 Host 轻探测"
+        );
+        assert_eq!(outcome.samples.len(), 2);
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+        assert_eq!(outcome.samples[1].class, SampleClass::HostReuse);
+        assert_eq!(
+            outcome.samples[1].measured_at, outcome.samples[0].measured_at,
+            "bypass 下 Host 复用仍取 Host 原测量时间"
+        );
+        let stored = outcome.samples[1].measurement.as_ref().expect("Host 测量");
+        assert_eq!(stored.speed_mib, Some(4.0));
+        assert_eq!(stored.delay_ms, Some(30));
+
+        let stats = fixture.state.probe_cache.stats();
+        assert_eq!(stats.bypassed, 2, "bypass 候选都统计绕过");
+        assert_eq!(stats.hits, 0, "bypass 不读取 ProbeCache");
+        assert_eq!(stats.misses, 0, "bypass 不做缓存未命中查询");
+        assert_eq!(
+            stats.single_flight_merged, 0,
+            "bypass 不加入 single-flight 等待"
+        );
+        assert_eq!(stats.entries, 1, "只有直接探测结果刷新缓存");
+        assert!(
+            matches!(
+                fixture.state.probe_cache.get(
+                    &key_k2,
+                    Instant::now(),
+                    fixture.state.probe_cache.epoch()
+                ),
+                cache::CacheLookup::Miss
+            ),
+            "Host 合并结果不得写入 ProbeCache"
+        );
+
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(report.stats.host_reused, 1);
+        assert_eq!(report.stats.real_probes, 1);
+        assert_eq!(report.stats.cache_reused, 0);
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k2")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert!(result.cached);
+        assert_eq!(result.measured_at, outcome.samples[0].measured_at);
+        assert_eq!(
+            result.next_check_at,
+            outcome.samples[0].measured_at + 6 * 3_600
+        );
+        assert!(
+            fixture
+                .state
+                .task_store
+                .ledger_get("s1", "inc", &fingerprint_k2)
+                .expect("查询账本")
+                .is_none(),
+            "Host 复用不写账本"
+        );
+
+        // 关闭 ProbeCache 时 bypass 同样不关闭 Host 合并。
+        let fixture = ProbeFixture::new_with(1, |config| {
+            config.quality.probe_cache_enabled = false;
+            config.quality.probe_mode = "speed".into();
+            config.quality.rules.host_cache = true;
+        });
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[
+            fixture_pending(&fixture, "k1", "http://up/one.m3u8"),
+            fixture_pending(&fixture, "k2", "http://up/two.m3u8"),
+        ]);
+        let items = fixture.work_items(&rows);
+        let mut fake = FakeProber::new();
+        fake.speed_by_call = Some(vec![4.0, 9.0]);
+        fake.delay_by_call = Some(vec![30, 90]);
+        let fake = Arc::new(fake);
+        let mut task = fixture.task();
+        task.bypass_cache = true;
+        let (outcome, report) = run_probe_and_commit(&fixture, items, &task, fake.clone()).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            2,
+            "关闭缓存时 bypass 候选仍执行 Host 复用轻探测"
+        );
+        assert_eq!(outcome.samples.len(), 2);
+        assert_eq!(outcome.samples[0].class, SampleClass::RealProbe);
+        assert_eq!(outcome.samples[1].class, SampleClass::HostReuse);
+        assert_eq!(
+            outcome.samples[1].measured_at,
+            outcome.samples[0].measured_at
+        );
+        let stored = outcome.samples[1].measurement.as_ref().expect("Host 测量");
+        assert_eq!(stored.speed_mib, Some(4.0));
+        assert_eq!(stored.delay_ms, Some(30));
+        assert_eq!(report.stats.host_reused, 1);
+        assert_eq!(report.stats.real_probes, 1);
+        let result = fixture
+            .state
+            .quality_store
+            .get("sync:s1:k2")
+            .expect("查询结果")
+            .expect("结果已写入");
+        assert_eq!(result.action, "admitted");
+        assert!(result.cached);
+    }
+
+    #[tokio::test]
+    async fn budget_cut_measurement_not_inserted_into_host_table() {
+        // 预算截断的直接探测结果不得进入任务级 Host 表，后续候选必须真实探测。
+        let fixture = host_fixture(1, 0.0);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[
+            fixture_pending(&fixture, "k1", "http://up/one.m3u8"),
+            fixture_pending(&fixture, "k2", "http://up/two.m3u8"),
+        ]);
+        let items = fixture.work_items(&rows);
+        let task = fixture.task();
+        let ctx = ProbeContext::from_task(&task);
+        let runtime = fixture.state.probe_runtime.clone();
+        let budget = Arc::new(TaskGroupBudget {
+            max_bytes: 1_024,
+            ..TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            )
+        });
+        let memo = Arc::new(Mutex::new(RunMemo::default()));
+        let mut fake = FakeProber::new();
+        fake.bytes = 2_048;
+        fake.speed_by_call = Some(vec![4.0, 9.0]);
+        fake.delay_by_call = Some(vec![30, 90]);
+        let fake = Arc::new(fake);
+        let prober: Arc<dyn Prober> = fake.clone();
+        let first = probe_batch_item(
+            fixture.state.clone(),
+            fixture.config.clone(),
+            items[0].clone(),
+            prober.clone(),
+            runtime.clone(),
+            budget.clone(),
+            memo.clone(),
+            ctx.clone(),
+            0,
+            fixture.now,
+            0,
+            0,
+        )
+        .await;
+        let (first_result, first_stored) = match first {
+            BatchItemResult::Probed { result, stored, .. } => (result, stored),
+            _ => panic!("首候选应完成探测"),
+        };
+        assert_eq!(first_result.class, SampleClass::RealProbe);
+        assert_eq!(first_result.outcome.measurement.speed_mib, Some(4.0));
+        assert!(!first_stored.complete, "预算截断必须标记不完整");
+        assert!(!first_result.cacheable);
+        let host_key = gate::prepare_probe(
+            &fixture.state,
+            fixture.config.as_ref(),
+            &items[0].candidate,
+            resolve_upstream_for(&items[0]),
+        )
+        .await
+        .host_key
+        .expect("Host key");
+        assert!(
+            memo.lock().unwrap().host_entry(&host_key).is_none(),
+            "预算截断的直接探测结果不得写入任务级 Host 表"
+        );
+
+        let second = probe_batch_item(
+            fixture.state.clone(),
+            fixture.config.clone(),
+            items[1].clone(),
+            prober,
+            runtime,
+            budget,
+            memo.clone(),
+            ctx,
+            0,
+            fixture.now,
+            0,
+            1,
+        )
+        .await;
+        let second_result = match second {
+            BatchItemResult::Probed { result, .. } => result,
+            _ => panic!("次候选应完成探测"),
+        };
+        assert_eq!(
+            second_result.class,
+            SampleClass::RealProbe,
+            "Host 表无条目时后续候选必须真实探测"
+        );
+        assert_eq!(
+            second_result.outcome.measurement.speed_mib,
+            Some(9.0),
+            "使用第二次直接探测结果而非截断测量"
+        );
+        assert_eq!(second_result.outcome.measurement.delay_ms, Some(90));
+
+        // 已有 Host 条目时轻探测触发预算截断：复用样本的 stored.complete 也必须为 false。
+        let fixture = host_fixture(1, 0.0);
+        fixture.seed_source_state();
+        let rows = fixture.seed_pending(&[fixture_pending(&fixture, "k1", "http://up/one.m3u8")]);
+        let items = fixture.work_items(&rows);
+        let task = fixture.task();
+        let ctx = ProbeContext::from_task(&task);
+        let runtime = fixture.state.probe_runtime.clone();
+        let budget = Arc::new(TaskGroupBudget {
+            max_bytes: 1_024,
+            ..TaskGroupBudget::from_config(
+                &fixture.config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            )
+        });
+        let memo = Arc::new(Mutex::new(RunMemo::default()));
+        let prepared = gate::prepare_probe(
+            &fixture.state,
+            fixture.config.as_ref(),
+            &items[0].candidate,
+            resolve_upstream_for(&items[0]),
+        )
+        .await;
+        let host_key = prepared.host_key.clone().expect("Host key");
+        memo.lock().unwrap().insert_host(
+            host_key,
+            Measurement {
+                reachable: true,
+                speed_mib: Some(4.0),
+                delay_ms: Some(30),
+                ..Measurement::default()
+            },
+            fixture.now,
+        );
+        let mut fake = FakeProber::new();
+        fake.bytes = 2_048;
+        fake.speed_by_call = Some(vec![9.0]);
+        fake.delay_by_call = Some(vec![90]);
+        let fake = Arc::new(fake);
+        let prober: Arc<dyn Prober> = fake.clone();
+        let reused = probe_batch_item(
+            fixture.state.clone(),
+            fixture.config.clone(),
+            items[0].clone(),
+            prober,
+            runtime,
+            budget,
+            memo,
+            ctx,
+            0,
+            fixture.now,
+            0,
+            0,
+        )
+        .await;
+        let (reused_result, reused_stored) = match reused {
+            BatchItemResult::Probed { result, stored, .. } => (result, stored),
+            _ => panic!("Host 复用应完成"),
+        };
+        assert_eq!(reused_result.class, SampleClass::HostReuse);
+        assert!(reused_result.cached);
+        assert_eq!(reused_result.outcome.measurement.speed_mib, Some(4.0));
+        assert_eq!(reused_result.outcome.measurement.delay_ms, Some(30));
+        assert!(
+            !reused_stored.complete,
+            "Host 复用轻探测触发预算截断时 stored.complete 必须为 false"
+        );
     }
 }
