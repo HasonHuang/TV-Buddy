@@ -2324,7 +2324,7 @@ Expected: FAIL。
   - 周期父运行终态在 `worker::after_finish` 中处理：先 `commit_parent`，再 `queue.finish_parent`；若 `kind == Periodic`，写 `last_run_at = now` 与 `next_run_at = schedule::next_run_at(config, now, now)`；若 `kind == Manual`，写 `last_run_id` 与摘要，不改周期字段；`SyntheticRetryAll` 不改周期字段。
 - `worker::execute_task` 的 `Detect` 分支：根据任务所属父运行与 scope 调 `build_detect_work` 取本槽的工作项；单槽父运行或所有子任务一样只探测并返回 `TaskReport { disposition, samples, stats }`；提交由 `after_finish` 在 `parent_ready` 时触发 `commit_parent`。`measure_only` 任务从父运行继承。
 - `schedule::spawn`：每轮循环读取当前配置判断路径。
-  - 当 `queue_enabled && quality.enabled`：启动 `worker::spawn_quality_workers`（若尚未启动）；每 30 秒执行 `check_periodic_due`；不调用旧 engine。Task 16 在该循环中加入 `scan_due_pending` 与每日维护调用。
+  - 当 `queue_enabled`（不论 `quality.enabled`）：启动 `worker::spawn_quality_workers`（若尚未启动）。当 `quality.enabled` 为真时，每 30 秒执行 `check_periodic_due`；不调用旧 engine。Task 16 在该循环中加入 `scan_due_pending` 与每日维护调用（仅在 `quality.enabled` 时）。
   - 回滚路径（`queue_enabled=false`）或质量关闭：保留旧 `engine` 调度与 `run_now` 行为；不创建队列任务。
 - 保留旧 `run_now` 供 `queue_enabled=false` 的请求路径与旧测试使用；新路由在 `QueueDisabled` 时回退它。周期元数据写入位置与路径见上。
 
