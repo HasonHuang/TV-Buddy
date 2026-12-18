@@ -135,6 +135,7 @@ pub struct TaskGroupBudget {
     pub spent_bytes: Arc<AtomicU64>,
     pub max_bytes: u64,
     pub max_channels: usize,
+    pub reserved_channels: Arc<AtomicUsize>,
 }
 
 impl TaskGroupBudget {
@@ -158,6 +159,7 @@ impl TaskGroupBudget {
             spent_bytes: Arc::new(AtomicU64::new(0)),
             max_bytes,
             max_channels,
+            reserved_channels: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -180,6 +182,41 @@ impl TaskGroupBudget {
     /// 累计已用字节数。
     pub fn add_bytes(&self, bytes: u64) {
         self.spent_bytes.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// 原子预留最多 `want` 个频道处理名额。返回实际预留数。
+    ///
+    /// 上限为 0 表示不限，只计数不设上限。
+    pub fn reserve_channels(&self, want: usize) -> usize {
+        if want == 0 {
+            return 0;
+        }
+        if self.max_channels == 0 {
+            self.reserved_channels.fetch_add(want, Ordering::SeqCst);
+            return want;
+        }
+        let mut current = self.reserved_channels.load(Ordering::SeqCst);
+        loop {
+            let remaining = self.max_channels.saturating_sub(current);
+            if remaining == 0 {
+                return 0;
+            }
+            let granted = want.min(remaining);
+            match self.reserved_channels.compare_exchange_weak(
+                current,
+                current.saturating_add(granted),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return granted,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 共享频道上限是否已耗尽。上限为 0 表示不限。
+    pub fn channels_exhausted(&self) -> bool {
+        self.max_channels > 0 && self.reserved_channels.load(Ordering::SeqCst) >= self.max_channels
     }
 }
 
@@ -980,10 +1017,7 @@ async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> Task
     let mut report =
         crate::quality::commit::commit_single(state, task, &outcome.samples, outcome.stop, now)
             .await;
-    report.stats.bytes = report
-        .stats
-        .bytes
-        .saturating_add(budget.spent_bytes.load(Ordering::SeqCst));
+    report.stats.bytes = report.stats.bytes.saturating_add(outcome.bytes);
     if report.disposition != TaskDisposition::Failed {
         match outcome.stop {
             StopReason::Cancelled => report.disposition = TaskDisposition::Superseded,
@@ -1106,11 +1140,16 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
             }
         }
     }
-    let budget = Arc::new(TaskGroupBudget::from_config(
-        &config,
-        task.cancel.clone(),
-        task.yield_requested.clone(),
-    ));
+    let budget = run_id
+        .as_deref()
+        .and_then(|id| state.quality_queue.parent_budget(id, &config))
+        .unwrap_or_else(|| {
+            Arc::new(TaskGroupBudget::from_config(
+                &config,
+                task.cancel.clone(),
+                task.yield_requested.clone(),
+            ))
+        });
     let prober_slot = state.prober.load_full();
     let prober: Arc<dyn Prober> = (*prober_slot).clone();
     let outcome = probe_task(
@@ -1133,7 +1172,7 @@ async fn execute_detect(state: &Arc<AppState>, task: &Task, now: i64) -> TaskRep
     let mut stats = TaskStats::default();
     crate::quality::commit::fill_probe_counts(&mut stats, &outcome.samples);
     stats.tested = outcome.samples.len();
-    stats.bytes = budget.spent_bytes.load(Ordering::SeqCst);
+    stats.bytes = outcome.bytes;
     let disposition = match outcome.stop {
         StopReason::Cancelled => TaskDisposition::Superseded,
         StopReason::Yielded => TaskDisposition::Yielded,
@@ -1198,6 +1237,7 @@ pub struct ProbeOutcome {
     pub samples: Vec<SampleSummary>,
     pub remaining_pending_ids: Vec<i64>,
     pub stop: StopReason,
+    pub bytes: u64,
 }
 
 /// 指纹用规范 URL：去首尾空白，保留 `$` 后缀原样。
@@ -1559,6 +1599,7 @@ struct ProbeContext {
     bypass_cache: bool,
     cancel: CancelFlag,
     yield_requested: CancelFlag,
+    probed_bytes: Arc<AtomicU64>,
 }
 
 impl ProbeContext {
@@ -1572,7 +1613,18 @@ impl ProbeContext {
             bypass_cache: task.bypass_cache,
             cancel: task.cancel.clone(),
             yield_requested: task.yield_requested.clone(),
+            probed_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 记录本任务实际探测字节。
+    fn record_probed_bytes(&self, bytes: u64) {
+        self.probed_bytes.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// 本任务累计实际探测字节。
+    fn probed_bytes(&self) -> u64 {
+        self.probed_bytes.load(Ordering::SeqCst)
     }
 }
 
@@ -1723,7 +1775,6 @@ fn ledger_reuse_sample(
 fn evaluate_stop_reason(
     ctx: &ProbeContext,
     budget: &TaskGroupBudget,
-    max_channels: usize,
     processed: usize,
     total: usize,
 ) -> StopReason {
@@ -1742,7 +1793,7 @@ fn evaluate_stop_reason(
     if budget.soft_exceeded() {
         return StopReason::SoftBudget;
     }
-    if budget.byte_budget_exceeded() || (max_channels > 0 && processed >= max_channels) {
+    if budget.byte_budget_exceeded() || budget.channels_exhausted() {
         return StopReason::Truncated;
     }
     StopReason::Done
@@ -1818,6 +1869,7 @@ async fn run_probe_outcome(
     let outcome = prober.probe(state, request).await;
     drop(permit);
     budget.add_bytes(outcome.bytes);
+    ctx.record_probed_bytes(outcome.bytes);
     outcome
 }
 
@@ -2434,6 +2486,7 @@ pub async fn probe_task(
             samples: Vec::new(),
             remaining_pending_ids: all_pending_ids,
             stop: StopReason::Cancelled,
+            bytes: 0,
         };
     }
     if !all_pending_ids.is_empty() {
@@ -2466,27 +2519,29 @@ pub async fn probe_task(
     let concurrency = usize::try_from(config.quality.concurrency)
         .unwrap_or(1)
         .clamp(1, 32);
-    let max_channels = budget.max_channels;
     let memo = Arc::new(Mutex::new(RunMemo::default()));
     let mut samples = Vec::new();
     let mut processed = 0usize;
     let mut batch_index = 0usize;
     let mut stop = StopReason::Done;
     while processed < items.len() {
-        let pre = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
+        let pre = evaluate_stop_reason(&ctx, &budget, processed, items.len());
         if pre != StopReason::Done {
             stop = pre;
             break;
         }
-        let remaining_limit = if max_channels == 0 {
-            usize::MAX
-        } else {
-            max_channels.saturating_sub(processed)
-        };
-        let batch_len = concurrency
-            .min(remaining_limit)
-            .min(items.len() - processed)
-            .max(1);
+        let want = concurrency.min(items.len() - processed).max(1);
+        let granted = budget.reserve_channels(want);
+        if granted == 0 {
+            let reason = evaluate_stop_reason(&ctx, &budget, processed, items.len());
+            stop = if reason == StopReason::Done {
+                StopReason::Truncated
+            } else {
+                reason
+            };
+            break;
+        }
+        let batch_len = granted.min(items.len() - processed).max(1);
         let batch: Vec<WorkItem> = items[processed..processed + batch_len].to_vec();
         let futures = batch.iter().cloned().enumerate().map(|(index, item)| {
             let state = state.clone();
@@ -2627,7 +2682,7 @@ pub async fn probe_task(
                     .set_gate_progress(source_id, processed, items.len(), batch_now);
             }
         }
-        let post = evaluate_stop_reason(&ctx, &budget, max_channels, processed, items.len());
+        let post = evaluate_stop_reason(&ctx, &budget, processed, items.len());
         if post != StopReason::Done {
             stop = post;
             break;
@@ -2652,6 +2707,7 @@ pub async fn probe_task(
         samples,
         remaining_pending_ids,
         stop,
+        bytes: ctx.probed_bytes(),
     }
 }
 
@@ -2805,6 +2861,36 @@ mod tests {
         assert!(budget.time_exceeded());
         budget.soft_deadline = Some(Instant::now() - Duration::from_secs(1));
         assert!(budget.soft_exceeded());
+    }
+
+    #[test]
+    fn task_group_budget_reserve_channels_is_atomic_under_concurrency() {
+        let mut config = Config::default();
+        config.quality.max_channels_per_run = 5;
+        let budget = Arc::new(TaskGroupBudget::from_config(
+            &config,
+            CancelFlag::new(),
+            CancelFlag::new(),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(12));
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let budget = budget.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    budget.reserve_channels(2)
+                })
+            })
+            .collect();
+        let total: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("并发预留线程"))
+            .sum();
+        assert_eq!(total, 5, "并发预留总成功数必须恰为共享上限");
+        assert_eq!(budget.reserved_channels.load(Ordering::SeqCst), 5);
+        assert!(budget.channels_exhausted());
+        assert_eq!(budget.reserve_channels(1), 0, "耗尽后不得超发");
     }
 
     enum Behavior {
@@ -4114,6 +4200,131 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn shared_budget_child_cancel_and_yield_stay_isolated_from_siblings() {
+        let fixture = ProbeFixture::new_with(1, |config| {
+            config.quality.probe_cache_enabled = false;
+        });
+        let rows = fixture.seed_pending(&[
+            new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source),
+            new_pending("k2", "http://up/2.m3u8", 0, GuardScope::Source),
+            new_pending("k3", "http://up/3.m3u8", 0, GuardScope::Source),
+            new_pending("k4", "http://up/4.m3u8", 0, GuardScope::Source),
+        ]);
+        let items = fixture.work_items(&rows);
+        let budget = Arc::new(TaskGroupBudget::from_config(
+            &fixture.config,
+            CancelFlag::new(),
+            CancelFlag::new(),
+        ));
+        let fake = Arc::new(FakeProber::new());
+
+        let cancelled_task = fixture.task();
+        cancelled_task.cancel.cancel();
+        let cancelled = run_probe(
+            &fixture,
+            vec![items[0].clone()],
+            &cancelled_task,
+            budget.clone(),
+            fake.clone(),
+        )
+        .await;
+        assert_eq!(cancelled.stop, StopReason::Cancelled);
+        assert_eq!(cancelled.bytes, 0);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !budget.cancel.is_cancelled(),
+            "子任务取消不得置位共享预算取消"
+        );
+        let sibling_after_cancel = fixture.task();
+        let sibling = run_probe(
+            &fixture,
+            vec![items[1].clone()],
+            &sibling_after_cancel,
+            budget.clone(),
+            fake.clone(),
+        )
+        .await;
+        assert_eq!(sibling.stop, StopReason::Done);
+        assert_eq!(sibling.samples.len(), 1);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "兄弟任务不受其他子任务取消影响"
+        );
+
+        let yielded_task = fixture.task();
+        yielded_task.yield_requested.cancel();
+        let yielded = run_probe(
+            &fixture,
+            vec![items[2].clone()],
+            &yielded_task,
+            budget.clone(),
+            fake.clone(),
+        )
+        .await;
+        assert_eq!(yielded.stop, StopReason::Yielded);
+        assert!(!budget.cancel.is_cancelled());
+        assert!(
+            !budget.yield_requested.is_cancelled(),
+            "子任务让出不得置位共享预算让出"
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let sibling_after_yield = fixture.task();
+        let sibling = run_probe(
+            &fixture,
+            vec![items[3].clone()],
+            &sibling_after_yield,
+            budget.clone(),
+            fake.clone(),
+        )
+        .await;
+        assert_eq!(sibling.stop, StopReason::Done);
+        assert_eq!(sibling.samples.len(), 1);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            2,
+            "兄弟任务不受其他子任务让出影响"
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_cancel_stops_shared_budget_child() {
+        let fixture = ProbeFixture::new_with(1, |config| {
+            config.quality.probe_cache_enabled = false;
+        });
+        let rows =
+            fixture.seed_pending(&[new_pending("k1", "http://up/1.m3u8", 0, GuardScope::Source)]);
+        let items = fixture.work_items(&rows);
+        let queue = fixture.state.quality_queue.clone();
+        let run_id = "run-parent-cancel";
+        queue.register_parent(
+            periodic_parent(run_id, crate::quality::state::RunScope::All, fixture.now),
+            Vec::new(),
+            fixture.now,
+        );
+        let budget = queue
+            .parent_budget(run_id, &fixture.config)
+            .expect("父运行共享预算");
+        assert!(!budget.cancel.is_cancelled());
+        assert_eq!(
+            queue.cancel_parent(Some(run_id), fixture.now),
+            Some(vec![run_id.to_string()])
+        );
+        assert!(budget.cancel.is_cancelled(), "父运行取消必须作用于共享预算");
+        let task = fixture.task();
+        assert!(!task.cancel.is_cancelled(), "子任务自身未取消");
+        let fake = Arc::new(FakeProber::new());
+        let outcome = run_probe(&fixture, items, &task, budget, fake.clone()).await;
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert_eq!(outcome.bytes, 0);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            0,
+            "父取消后子任务不得探测"
+        );
+    }
+
     fn pass_stored() -> StoredMeasurement {
         StoredMeasurement {
             reachable: true,
@@ -4800,6 +5011,17 @@ http://up/new.m3u8\n";
             row
         }
 
+        fn seed_pending(&self, source_id: &str, rows: &[NewPending]) {
+            let mut conn = self
+                .state
+                .conn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let tx = conn.transaction().expect("事务");
+            TaskStore::replace_source_pending_tx(&tx, source_id, rows).expect("写入 pending");
+            tx.commit().expect("提交");
+        }
+
         fn put_result(&self, result: &crate::quality::store::QualityResult) {
             let result = result.clone();
             self.tx(|tx| self.state.quality_store.upsert_many_tx(tx, &[result]))
@@ -4878,6 +5100,102 @@ http://up/new.m3u8\n";
             include_not_due: false,
             measure_only: false,
         }
+    }
+
+    fn detect_pending(source_id: &str, key: &str, url: &str, plan_hash: String) -> NewPending {
+        let payload = PendingPayload {
+            channel: PlannedChannel {
+                key: key.into(),
+                id_base: key.into(),
+                name: format!("频道{key}"),
+                source_name: format!("频道{key}"),
+                rule_key: key.into(),
+                output_hidden: false,
+                url: url.into(),
+                source_group: "体育".into(),
+                target: "group:体育".into(),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo: None,
+                headers: Vec::new(),
+                dash: false,
+            },
+            group: PlannedGroup {
+                original: "体育".into(),
+                target: "group:体育".into(),
+                name: "体育".into(),
+                merge_id: String::new(),
+                count: 1,
+                quality: None,
+            },
+        };
+        NewPending {
+            source_id: source_id.into(),
+            incarnation: "inc".into(),
+            generation: 1,
+            kind: PendingKind::New,
+            existing_gid: String::new(),
+            existing_cid: String::new(),
+            existing_key: String::new(),
+            existing_url_hash: String::new(),
+            planned_key: key.into(),
+            candidate_fingerprint: format!("pending-{key}"),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: serde_json::to_string(&payload).expect("序列化载荷"),
+            plan_hash,
+            state: PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: GuardScope::Source,
+            next_due: 0,
+        }
+    }
+
+    fn two_source_detect_config() -> Config {
+        let mut config = detect_config();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s2".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config
+    }
+
+    fn seed_two_source_detect(fixture: &DetectFixture) {
+        fixture.seed_source_state("s1", "inc", 1);
+        fixture.seed_source_state("s2", "inc", 1);
+        let config = fixture.state.snapshot();
+        let plan_hash = |source_id: &str| {
+            let source = config
+                .playlist
+                .sources
+                .iter()
+                .find(|source| source.id == source_id)
+                .expect("测试源");
+            identity::plan_hash(&config, source)
+        };
+        fixture.seed_pending(
+            "s1",
+            &[detect_pending(
+                "s1",
+                "k1",
+                "http://up/k1.m3u8",
+                plan_hash("s1"),
+            )],
+        );
+        fixture.seed_pending(
+            "s2",
+            &[detect_pending(
+                "s2",
+                "k2",
+                "http://up/k2.m3u8",
+                plan_hash("s2"),
+            )],
+        );
+    }
+
+    fn two_source_slots() -> Vec<SlotKey> {
+        vec![SlotKey::Source("s1".into()), SlotKey::Source("s2".into())]
     }
 
     async fn run_parent_children(
@@ -5010,6 +5328,115 @@ http://up/new.m3u8\n";
             Some("done"),
             "源任务结束后无 pending 且无排队任务时写 done"
         );
+    }
+
+    #[tokio::test]
+    async fn detect_parent_shares_max_channels_across_children() {
+        let mut config = two_source_detect_config();
+        config.quality.max_channels_per_run = 1;
+        let fixture = DetectFixture::new(config);
+        seed_two_source_detect(&fixture);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(&run_id, crate::quality::state::RunScope::All, fixture.now),
+            two_source_slots(),
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "共享频道上限 1 时父运行全部子任务合计只探测一次"
+        );
+        let pending_s2 = fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询 s2 pending");
+        assert_eq!(pending_s2.len(), 1, "第二槽 pending 保留");
+        assert_eq!(
+            pending_s2[0].state,
+            PendingState::AwaitingRetry,
+            "第二槽剩余 pending 必须回填 AwaitingRetry"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_parent_shares_byte_budget_across_children() {
+        let mut config = two_source_detect_config();
+        config.quality.budget_mb_per_run = 1;
+        let fixture = DetectFixture::new(config);
+        seed_two_source_detect(&fixture);
+        let mut fake = FakeProber::new();
+        fake.bytes = 2 * 1024 * 1024;
+        let fake = Arc::new(fake);
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(&run_id, crate::quality::state::RunScope::All, fixture.now),
+            two_source_slots(),
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "第一子任务耗尽共享字节预算后第二子任务不得再探测"
+        );
+        let pending_s2 = fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询 s2 pending");
+        assert_eq!(pending_s2.len(), 1);
+        assert_eq!(
+            pending_s2[0].state,
+            PendingState::AwaitingRetry,
+            "共享字节预算截断后第二槽 pending 必须回填重试"
+        );
+        assert_eq!(
+            snapshot.stats.bytes,
+            2 * 1024 * 1024,
+            "父统计只包含实际探测字节"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_parent_stats_bytes_sum_children_without_double_counting() {
+        let mut config = two_source_detect_config();
+        config.quality.budget_mb_per_run = 0;
+        let fixture = DetectFixture::new(config);
+        seed_two_source_detect(&fixture);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(&run_id, crate::quality::state::RunScope::All, fixture.now),
+            two_source_slots(),
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            2,
+            "两个源槽各真实探测一次"
+        );
+        assert_eq!(
+            snapshot.stats.bytes, 2048,
+            "父统计应为两个子任务各 1024 字节之和，不得读取共享累计值翻倍"
+        );
+        let summary: serde_json::Value = serde_json::from_str(
+            &fixture
+                .meta("last_run_summary")
+                .expect("周期父运行写入 last_run_summary"),
+        )
+        .expect("解析运行摘要");
+        assert_eq!(summary["bytes"], 2048, "运行摘要字节与父统计一致");
     }
 
     #[tokio::test]

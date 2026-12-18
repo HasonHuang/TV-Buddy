@@ -391,240 +391,265 @@ pub fn decide(
     decision
 }
 
-pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
-    let config = (*state.snapshot()).clone();
-    let measure_only = spec.measure_only || !config.quality.enabled;
-    let now = crate::schedule::now_epoch();
-    let limit = if config.quality.max_channels_per_run == 0 {
-        usize::MAX
-    } else {
-        usize::try_from(config.quality.max_channels_per_run).unwrap_or(usize::MAX)
-    };
-    // 整轮只检测一次 ffprobe 可用性。
-    let probe = ProbeSignature::from_config(&config, state.ffprobe_ready().await);
-    let concurrency = usize::try_from(config.quality.concurrency.clamp(1, 32)).unwrap_or(1);
-    let capture_permits = crate::quality::probe::capture_permits(
-        concurrency,
-        (config.quality.ffprobe_sample_kb as usize).saturating_mul(1024),
-    );
-    let gates = ProbeGates {
-        capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(capture_permits)),
-        ffprobe_semaphore: state.ffprobe_pool.load_full(),
-        ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
-    };
-    let due = due_targets(
-        &config,
-        &state.quality_store,
-        &state.task_store,
-        &spec.scope,
-        now,
-        limit,
-        measure_only,
-        spec.trigger == RunTrigger::Manual,
-        &probe,
-    )?;
-    let due_total = due.total;
-    let targets = due.items;
-    state.quality.update_run(|run| {
-        run.phase = "probing".into();
-        run.total = due_total;
-        run.measure_only = measure_only;
-        run.trigger = spec.trigger.as_str().into();
-    });
+/// 探测期间配置被并发修改时，按最新配置重排的最大尝试次数。
+const MAX_CONFIG_ATTEMPTS: usize = 3;
 
-    let guard = Guard {
-        enabled: config.quality.guard_enabled,
-        max_remove_ratio: config.quality.max_remove_ratio,
-        min_remove_count: usize::try_from(config.quality.min_remove_count).unwrap_or(usize::MAX),
-        base_channels: guard_base_channels(&config, &spec.scope),
-    };
-    let budget_bytes = config.quality.budget_mb_per_run.saturating_mul(1024 * 1024);
-    let time_budget = config.quality.gate_time_budget_secs;
-    let started = Instant::now();
-    let memo = std::sync::Mutex::new(RunMemo::default());
-    let mut outcomes = Vec::new();
-    let mut bytes = 0u64;
-    let mut stop_reason: Option<&'static str> = None;
-    for chunk in targets.chunks(concurrency) {
-        if state.quality.is_cancelled() {
-            stop_reason = Some("cancelled");
-            break;
-        }
-        if budget_reached(bytes, budget_bytes) {
-            stop_reason = Some("budget");
-            break;
-        }
-        if time_budget_reached(started, time_budget) {
-            stop_reason = Some("time");
-            break;
-        }
-        let memo_ref = &memo;
-        let config_ref = &config;
-        let state_ref = state;
-        let gates_ref = &gates;
-        let jobs = chunk.iter().cloned().map(|candidate| {
-            let state = state_ref;
-            let config = config_ref;
-            let memo = memo_ref;
-            let gates = gates_ref;
-            async move { probe_candidate(state, config, &candidate, memo, true, gates).await }
+pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
+    // 探测阶段不持准入锁，配置可能在探测期间被并发修改。
+    // 记录探测前的配置版本，持锁提交前复核；版本不一致则丢弃本轮判定并按最新配置重排。
+    for attempt in 0..MAX_CONFIG_ATTEMPTS {
+        let config = (*state.snapshot()).clone();
+        let revision = config.revision;
+        // 每次尝试从零累计本轮进度，避免上轮探测残留。
+        state.quality.update_run(|run| {
+            run.tested = 0;
+            run.bytes = 0;
         });
-        for outcome in futures_util::future::join_all(jobs).await {
-            bytes = bytes.saturating_add(outcome.bytes);
-            outcomes.push(outcome);
+        let measure_only = spec.measure_only || !config.quality.enabled;
+        let now = crate::schedule::now_epoch();
+        let limit = if config.quality.max_channels_per_run == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(config.quality.max_channels_per_run).unwrap_or(usize::MAX)
+        };
+        // 每次尝试只检测一次 ffprobe 可用性。
+        let probe = ProbeSignature::from_config(&config, state.ffprobe_ready().await);
+        let concurrency = usize::try_from(config.quality.concurrency.clamp(1, 32)).unwrap_or(1);
+        let capture_permits = crate::quality::probe::capture_permits(
+            concurrency,
+            (config.quality.ffprobe_sample_kb as usize).saturating_mul(1024),
+        );
+        let gates = ProbeGates {
+            capture_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(capture_permits)),
+            ffprobe_semaphore: state.ffprobe_pool.load_full(),
+            ffprobe_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            max_ffprobe_per_run: config.quality.max_ffprobe_per_run,
+        };
+        let due = due_targets(
+            &config,
+            &state.quality_store,
+            &state.task_store,
+            &spec.scope,
+            now,
+            limit,
+            measure_only,
+            spec.trigger == RunTrigger::Manual,
+            &probe,
+        )?;
+        let due_total = due.total;
+        let targets = due.items;
+        // 每次尝试按最新配置刷新任务参数。
+        state.quality.update_run(|run| {
+            run.phase = "probing".into();
+            run.total = due_total;
+            run.measure_only = measure_only;
+            run.trigger = spec.trigger.as_str().into();
+        });
+
+        let guard = Guard {
+            enabled: config.quality.guard_enabled,
+            max_remove_ratio: config.quality.max_remove_ratio,
+            min_remove_count: usize::try_from(config.quality.min_remove_count)
+                .unwrap_or(usize::MAX),
+            base_channels: guard_base_channels(&config, &spec.scope),
+        };
+        let budget_bytes = config.quality.budget_mb_per_run.saturating_mul(1024 * 1024);
+        let time_budget = config.quality.gate_time_budget_secs;
+        let started = Instant::now();
+        let memo = std::sync::Mutex::new(RunMemo::default());
+        let mut outcomes = Vec::new();
+        let mut bytes = 0u64;
+        let mut stop_reason: Option<&'static str> = None;
+        for chunk in targets.chunks(concurrency) {
+            if state.quality.is_cancelled() {
+                stop_reason = Some("cancelled");
+                break;
+            }
+            if budget_reached(bytes, budget_bytes) {
+                stop_reason = Some("budget");
+                break;
+            }
+            if time_budget_reached(started, time_budget) {
+                stop_reason = Some("time");
+                break;
+            }
+            let memo_ref = &memo;
+            let config_ref = &config;
+            let state_ref = state;
+            let gates_ref = &gates;
+            let jobs = chunk.iter().cloned().map(|candidate| {
+                let state = state_ref;
+                let config = config_ref;
+                let memo = memo_ref;
+                let gates = gates_ref;
+                async move { probe_candidate(state, config, &candidate, memo, true, gates).await }
+            });
+            for outcome in futures_util::future::join_all(jobs).await {
+                bytes = bytes.saturating_add(outcome.bytes);
+                outcomes.push(outcome);
+            }
+            state.quality.update_run(|run| {
+                run.tested = outcomes.len();
+                run.bytes = bytes;
+            });
+        }
+
+        // 预算、时限、取消或单轮频道上限导致未测完时，未测频道保持原结果。
+        let remaining = due_total.saturating_sub(outcomes.len());
+        let truncated = remaining > 0;
+        let truncate_reason = stop_reason.map(str::to_string).unwrap_or_else(|| {
+            if due_total > targets.len() {
+                "limit".into()
+            } else {
+                String::new()
+            }
+        });
+
+        let mut decision = decide(&outcomes, measure_only, &guard, &probe);
+        // 探测阶段不持准入锁。只在最终提交阶段持有，避免阻塞同步门控。
+        let admission = state.admission_lock.lock().await;
+        // 探测期间配置已变化：丢弃旧判定，不写结果、meta 或成员变更。
+        if state.snapshot().revision != revision {
+            drop(admission);
+            if attempt + 1 >= MAX_CONFIG_ATTEMPTS {
+                anyhow::bail!("配置在探测期间持续变化，已放弃本轮质量校验");
+            }
+            continue;
+        }
+        for result in &mut decision.results {
+            if result.scope == "sync" {
+                result.source_generation =
+                    state.task_store.source_generation_for(&result.source_id);
+            }
+        }
+        let EngineDecision {
+            removals,
+            manual_entries,
+            mut results,
+            tested,
+            admitted,
+            removed,
+            rejected,
+            skipped,
+            hidden,
+            paused,
+            kept,
+        } = decision;
+        for result in &mut results {
+            result.run_id = spec.run_id.clone();
+        }
+        let summary = RunSummary {
+            run_id: spec.run_id.clone(),
+            tested,
+            admitted,
+            removed,
+            rejected,
+            skipped,
+            hidden,
+            paused_by_guard: paused,
+            truncated,
+            remaining,
+            truncate_reason: truncate_reason.clone(),
+        };
+        let mut meta = vec![
+            ("last_run_at".to_string(), now.to_string()),
+            ("last_run_id".to_string(), spec.run_id.clone()),
+            (
+                "last_run_summary".to_string(),
+                serde_json::json!({
+                    "tested": tested,
+                    "admitted": admitted,
+                    "removed": removed,
+                    "rejected": rejected,
+                    "skipped": skipped,
+                    "hidden": hidden,
+                    "kept": kept,
+                    "paused": paused,
+                    "truncated": truncated,
+                    "remaining": remaining,
+                    "truncate_reason": truncate_reason,
+                })
+                .to_string(),
+            ),
+        ];
+        // 只有触发安全阀或全量校验才更新全局记录。
+        // 小范围校验不触发安全阀时，不能清除其他范围留下的告警。
+        if paused || matches!(spec.scope, RunScope::All) {
+            meta.push((
+                "guard_tripped_at".to_string(),
+                if paused {
+                    now.to_string()
+                } else {
+                    String::new()
+                },
+            ));
+            meta.push((
+                crate::quality::GUARD_TRIPPED_KIND.to_string(),
+                if paused {
+                    crate::quality::GUARD_TRIPPED_QUALITY.to_string()
+                } else {
+                    String::new()
+                },
+            ));
+        }
+
+        let manual_entries = if removals.is_empty() || measure_only {
+            state.commit_quality_results(&meta, results, |config, results| {
+                revalidate_results(config, results);
+                keep_existing_manual(config, manual_entries.clone())
+            })?
+        } else {
+            let mut accepted = Vec::new();
+            state.mutate_admission_locked(&meta, |config| {
+                for removal in &removals {
+                    if removal_allowed(config, removal) {
+                        if let Some(group) = config.group_mut(&removal.gid) {
+                            group.channels.retain(|channel| channel.id != removal.cid);
+                        }
+                    } else if let Some(result) = results
+                        .iter_mut()
+                        .find(|result| result.gid == removal.gid && result.cid == removal.cid)
+                    {
+                        result.action = "skipped".into();
+                        result.reason = "source_changed".into();
+                    }
+                }
+                revalidate_results(config, &mut results);
+                accepted = keep_existing_manual(config, manual_entries);
+                Ok(results)
+            })?;
+            accepted
+        };
+        for (gid, cid, entry) in manual_entries {
+            state.quality.put(&gid, &cid, entry);
         }
         state.quality.update_run(|run| {
-            run.tested = outcomes.len();
+            run.phase = if paused {
+                "paused_by_guard".into()
+            } else if stop_reason == Some("cancelled") || (run.cancelled && !truncated) {
+                "cancelled".into()
+            } else if truncated {
+                "truncated".into()
+            } else {
+                "done".into()
+            };
+            run.admitted = admitted;
+            run.removed = removed;
+            run.rejected = rejected;
+            run.skipped = skipped;
+            run.hidden = hidden;
+            run.paused_by_guard = paused;
+            run.truncated = truncated;
+            run.remaining = remaining;
+            run.truncate_reason = truncate_reason;
+            run.measure_only = measure_only;
+            run.tested = tested;
             run.bytes = bytes;
         });
+        state.quality.finish_run_id(&spec.run_id);
+        return Ok(summary);
     }
-
-    // 预算、时限、取消或单轮频道上限导致未测完时，未测频道保持原结果。
-    let remaining = due_total.saturating_sub(outcomes.len());
-    let truncated = remaining > 0;
-    let truncate_reason = stop_reason.map(str::to_string).unwrap_or_else(|| {
-        if due_total > targets.len() {
-            "limit".into()
-        } else {
-            String::new()
-        }
-    });
-
-    let mut decision = decide(&outcomes, measure_only, &guard, &probe);
-    // 探测阶段不持准入锁。只在最终提交阶段持有，避免阻塞同步门控。
-    let _admission = state.admission_lock.lock().await;
-    for result in &mut decision.results {
-        if result.scope == "sync" {
-            result.source_generation = state.task_store.source_generation_for(&result.source_id);
-        }
-    }
-    let EngineDecision {
-        removals,
-        manual_entries,
-        mut results,
-        tested,
-        admitted,
-        removed,
-        rejected,
-        skipped,
-        hidden,
-        paused,
-        kept,
-    } = decision;
-    for result in &mut results {
-        result.run_id = spec.run_id.clone();
-    }
-    let summary = RunSummary {
-        run_id: spec.run_id.clone(),
-        tested,
-        admitted,
-        removed,
-        rejected,
-        skipped,
-        hidden,
-        paused_by_guard: paused,
-        truncated,
-        remaining,
-        truncate_reason: truncate_reason.clone(),
-    };
-    let mut meta = vec![
-        ("last_run_at".to_string(), now.to_string()),
-        ("last_run_id".to_string(), spec.run_id.clone()),
-        (
-            "last_run_summary".to_string(),
-            serde_json::json!({
-                "tested": tested,
-                "admitted": admitted,
-                "removed": removed,
-                "rejected": rejected,
-                "skipped": skipped,
-                "hidden": hidden,
-                "kept": kept,
-                "paused": paused,
-                "truncated": truncated,
-                "remaining": remaining,
-                "truncate_reason": truncate_reason,
-            })
-            .to_string(),
-        ),
-    ];
-    // 只有触发安全阀或全量校验才更新全局记录。
-    // 小范围校验不触发安全阀时，不能清除其他范围留下的告警。
-    if paused || matches!(spec.scope, RunScope::All) {
-        meta.push((
-            "guard_tripped_at".to_string(),
-            if paused {
-                now.to_string()
-            } else {
-                String::new()
-            },
-        ));
-        meta.push((
-            crate::quality::GUARD_TRIPPED_KIND.to_string(),
-            if paused {
-                crate::quality::GUARD_TRIPPED_QUALITY.to_string()
-            } else {
-                String::new()
-            },
-        ));
-    }
-
-    let manual_entries = if removals.is_empty() || measure_only {
-        state.commit_quality_results(&meta, results, |config, results| {
-            revalidate_results(config, results);
-            keep_existing_manual(config, manual_entries.clone())
-        })?
-    } else {
-        let mut accepted = Vec::new();
-        state.mutate_admission_locked(&meta, |config| {
-            for removal in &removals {
-                if removal_allowed(config, removal) {
-                    if let Some(group) = config.group_mut(&removal.gid) {
-                        group.channels.retain(|channel| channel.id != removal.cid);
-                    }
-                } else if let Some(result) = results
-                    .iter_mut()
-                    .find(|result| result.gid == removal.gid && result.cid == removal.cid)
-                {
-                    result.action = "skipped".into();
-                    result.reason = "source_changed".into();
-                }
-            }
-            revalidate_results(config, &mut results);
-            accepted = keep_existing_manual(config, manual_entries);
-            Ok(results)
-        })?;
-        accepted
-    };
-    for (gid, cid, entry) in manual_entries {
-        state.quality.put(&gid, &cid, entry);
-    }
-    state.quality.update_run(|run| {
-        run.phase = if paused {
-            "paused_by_guard".into()
-        } else if stop_reason == Some("cancelled") || (run.cancelled && !truncated) {
-            "cancelled".into()
-        } else if truncated {
-            "truncated".into()
-        } else {
-            "done".into()
-        };
-        run.admitted = admitted;
-        run.removed = removed;
-        run.rejected = rejected;
-        run.skipped = skipped;
-        run.hidden = hidden;
-        run.paused_by_guard = paused;
-        run.truncated = truncated;
-        run.remaining = remaining;
-        run.truncate_reason = truncate_reason;
-        run.measure_only = measure_only;
-        run.tested = tested;
-        run.bytes = bytes;
-    });
-    state.quality.finish_run_id(&spec.run_id);
-    Ok(summary)
+    unreachable!("最后一次配置尝试必定返回或报错")
 }
 
 fn budget_reached(bytes: u64, budget_bytes: u64) -> bool {
@@ -937,8 +962,8 @@ mod tests {
         config
     }
 
-    /// 延迟 200ms 才返回 200 的本地源。
-    async fn delayed_source() -> String {
+    /// 延迟指定毫秒才返回 200 的本地源。
+    async fn delayed_source_ms(delay_ms: u64) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -950,12 +975,22 @@ mod tests {
             };
             let mut buf = [0u8; 1024];
             let _ = socket.read(&mut buf).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
         });
         format!("http://{addr}/live.m3u8")
+    }
+
+    /// 延迟 200ms 才返回 200 的本地源。
+    async fn delayed_source() -> String {
+        delayed_source_ms(200).await
+    }
+
+    /// 立即返回 200 的本地源。
+    async fn instant_source() -> String {
+        delayed_source_ms(0).await
     }
 
     #[tokio::test]
@@ -1031,6 +1066,108 @@ mod tests {
         assert!(saw_probing, "探测期间不得持有 admission_lock");
         let summary = result.expect("运行");
         assert_eq!(summary.tested, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn engine_retries_when_config_revision_changes_during_probe() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let url_a = delayed_source_ms(300).await;
+        let url_b = instant_source().await;
+        let mut config = Config::default();
+        config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+        config.quality.enabled = true;
+        config.quality.probe_mode = "reachability".into();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            channels: vec![Channel {
+                id: "c".into(),
+                name: "c".into(),
+                url: url_a,
+                source_id: "s1".into(),
+                source_key: "c".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        *state.ffprobe_ready.write().await = Some(false);
+        assert!(state.quality.try_start_run("q-retry", "manual", 0, false));
+        let revision_before = state.snapshot().revision;
+
+        let run_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                &run_state,
+                RunSpec {
+                    run_id: "q-retry".into(),
+                    trigger: RunTrigger::Manual,
+                    scope: RunScope::All,
+                    measure_only: false,
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_probing = false;
+        while Instant::now() < deadline {
+            if state
+                .quality
+                .run_status()
+                .is_some_and(|run| run.phase == "probing")
+            {
+                saw_probing = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_probing, "应进入探测阶段");
+
+        let url_b_for_mutate = url_b.clone();
+        state
+            .mutate(move |config| {
+                config.groups[0].channels[0].url = url_b_for_mutate;
+                Ok(())
+            })
+            .await
+            .expect("修改频道地址");
+        assert!(
+            state.snapshot().revision > revision_before,
+            "配置修改应递增 revision"
+        );
+
+        let summary = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("run 应完成")
+            .expect("任务结束")
+            .expect("运行成功");
+        assert_eq!(summary.tested, 1);
+        assert_eq!(summary.admitted, 1);
+        let result = state
+            .quality_store
+            .get("sync:s1:c")
+            .expect("查询结果")
+            .expect("应有质量结果");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.url_hash, url_hash_hex(&url_b));
+        assert_eq!(result.url, url_b);
         let _ = std::fs::remove_dir_all(dir);
     }
 

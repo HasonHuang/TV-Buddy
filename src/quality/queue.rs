@@ -15,6 +15,8 @@ use tokio::sync::Notify;
 use super::engine::RunTrigger;
 use super::state::RunScope;
 use super::task_store::{GuardScope, StoredMeasurement};
+use super::worker::TaskGroupBudget;
+use crate::config::model::Config;
 
 /// 所有排队任务正文的总字节上限。
 pub const MAX_QUEUED_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -502,6 +504,7 @@ struct QueueInner {
     next_seq: u64,
     queued_seq: HashMap<String, u64>,
     parents: HashMap<String, ParentRun>,
+    parent_budgets: HashMap<String, Arc<TaskGroupBudget>>,
     manual_queue: Vec<String>,
     periodic_queue: Vec<String>,
     active_parent: Option<String>,
@@ -1002,6 +1005,7 @@ fn cancel_parent_locked(inner: &mut QueueInner, run_id: &str, now: i64) -> bool 
             }
         }
     }
+    inner.parent_budgets.remove(run_id);
     let was_active = inner.active_parent.as_deref() == Some(run_id);
     let was_paused = inner.paused_parent.as_deref() == Some(run_id);
     inner.manual_queue.retain(|id| id != run_id);
@@ -1311,6 +1315,7 @@ impl QualityQueue {
         }
         inner.manual_queue.clear();
         inner.periodic_queue.clear();
+        inner.parent_budgets.clear();
         inner.active_parent = None;
         inner.paused_parent = None;
         inner.parent_ready_sent.clear();
@@ -1382,6 +1387,7 @@ impl QualityQueue {
                 .or_insert_with(new_pending_child);
         }
         let run_id = parent.run_id.clone();
+        inner.parent_budgets.remove(&run_id);
         parent.started_at = None;
         parent.finished_at = None;
         parent.state = ParentState::Queued;
@@ -1436,6 +1442,7 @@ impl QualityQueue {
                     }
                 }
             }
+            inner.parent_budgets.remove(old_id);
         }
 
         if should_activate {
@@ -1495,6 +1502,7 @@ impl QualityQueue {
         if state == ParentState::Cancelled {
             parent.cancel.cancel();
         }
+        inner.parent_budgets.remove(run_id);
         let was_active = inner.active_parent.as_deref() == Some(run_id);
         let was_paused = inner.paused_parent.as_deref() == Some(run_id);
         inner.manual_queue.retain(|id| id != run_id);
@@ -1584,6 +1592,7 @@ impl QualityQueue {
                 continue;
             }
             inner.parents.remove(&run_id);
+            inner.parent_budgets.remove(&run_id);
             inner.parent_ready_sent.remove(&run_id);
             removed += 1;
         }
@@ -1645,6 +1654,32 @@ impl QualityQueue {
             .parents
             .get(run_id)
             .map(|parent| build_parent_snapshot(&inner, parent, now))
+    }
+
+    /// 取得或懒创建父运行共享预算。父运行不存在或已终态时返回 `None`。
+    ///
+    /// 预算绑定父运行取消标志，并持有独立未触发的让出标志。
+    pub fn parent_budget(&self, run_id: &str, config: &Config) -> Option<Arc<TaskGroupBudget>> {
+        let mut inner = lock_queue(&self.inner);
+        let (cancel, terminal) = {
+            let parent = inner.parents.get(run_id)?;
+            (parent.cancel.clone(), parent.state.is_terminal())
+        };
+        if terminal {
+            return None;
+        }
+        if let Some(budget) = inner.parent_budgets.get(run_id) {
+            return Some(budget.clone());
+        }
+        let budget = Arc::new(TaskGroupBudget::from_config(
+            config,
+            cancel,
+            CancelFlag::new(),
+        ));
+        inner
+            .parent_budgets
+            .insert(run_id.to_string(), budget.clone());
+        Some(budget)
     }
 
     /// 取得全部父运行快照。
@@ -3135,5 +3170,296 @@ mod tests {
             "刚批量取消的长运行父运行不得按 created_at 立即裁剪"
         );
         assert!(queue.parent_snapshot("long-running", now + 1).is_some());
+    }
+
+    #[test]
+    fn parent_budget_is_shared_within_parent_and_isolated_across_parents() {
+        let queue = QualityQueue::new();
+        let mut config = Config::default();
+        config.quality.max_channels_per_run = 4;
+        config.quality.max_ffprobe_per_run = 3;
+        config.quality.budget_mb_per_run = 1;
+        config.quality.gate_time_budget_secs = 30;
+        let s1 = source("s1");
+        let s2 = source("s2");
+        queue.register_parent(
+            detect_parent(
+                "run-1",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                std::slice::from_ref(&s1),
+                1000,
+            ),
+            vec![s1],
+            1000,
+        );
+        queue.register_parent(
+            detect_parent(
+                "run-2",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                std::slice::from_ref(&s2),
+                1001,
+            ),
+            vec![s2],
+            1001,
+        );
+        let first = queue.parent_budget("run-1", &config).expect("run-1 预算");
+        let same = queue
+            .parent_budget("run-1", &config)
+            .expect("run-1 复用预算");
+        assert!(Arc::ptr_eq(&first, &same), "同一父运行共享同一预算实例");
+        assert_eq!(first.max_bytes, 1024 * 1024);
+        assert_eq!(first.max_ffprobe, 3);
+        assert_eq!(first.max_channels, 4);
+        assert_eq!(first.started, same.started, "起始时间共享");
+        assert_eq!(first.soft_deadline, same.soft_deadline, "软截止时间共享");
+        assert_eq!(first.hard_deadline, same.hard_deadline, "硬截止时间共享");
+        first.add_bytes(512);
+        assert_eq!(same.spent_bytes.load(Ordering::SeqCst), 512, "字节计数共享");
+        first.ffprobe_count.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            same.ffprobe_count.load(Ordering::SeqCst),
+            1,
+            "ffprobe 计数共享"
+        );
+        assert_eq!(first.reserve_channels(3), 3);
+        assert_eq!(same.reserve_channels(3), 1, "频道预留跨子任务共享");
+        assert_eq!(first.reserve_channels(1), 0);
+        assert!(same.channels_exhausted());
+
+        let other = queue.parent_budget("run-2", &config).expect("run-2 预算");
+        assert!(!Arc::ptr_eq(&first, &other), "不同父运行不共享预算");
+        assert_eq!(other.spent_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(other.reserved_channels.load(Ordering::SeqCst), 0);
+        assert!(
+            queue.parent_budget("missing", &config).is_none(),
+            "未注册父运行没有共享预算"
+        );
+    }
+
+    #[test]
+    fn parent_budget_cleans_up_on_terminal_replace_prune_and_clear() {
+        let config = Config::default();
+        let s1 = source("s1");
+
+        let queue = QualityQueue::new();
+        queue.register_parent(
+            detect_parent(
+                "finish",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                std::slice::from_ref(&s1),
+                1000,
+            ),
+            vec![s1.clone()],
+            1000,
+        );
+        let budget = queue.parent_budget("finish", &config).expect("预算");
+        assert!(!budget.cancel.is_cancelled());
+        assert!(queue.finish_parent("finish", ParentState::Done, TaskStats::default(), 1001));
+        assert!(
+            !lock_queue(&queue.inner)
+                .parent_budgets
+                .contains_key("finish"),
+            "终态后必须清理父运行预算映射"
+        );
+        assert!(
+            queue.parent_budget("finish", &config).is_none(),
+            "终态后预算不可再取"
+        );
+
+        let queue = QualityQueue::new();
+        queue.register_parent(
+            detect_parent(
+                "cancel",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                std::slice::from_ref(&s1),
+                1000,
+            ),
+            vec![s1.clone()],
+            1000,
+        );
+        let budget = queue.parent_budget("cancel", &config).expect("预算");
+        assert_eq!(
+            queue.cancel_parent(Some("cancel"), 1001),
+            Some(vec!["cancel".to_string()])
+        );
+        assert!(budget.cancel.is_cancelled(), "父运行取消标志共享到预算");
+        assert!(
+            !lock_queue(&queue.inner)
+                .parent_budgets
+                .contains_key("cancel"),
+            "取消后必须清理父运行预算映射"
+        );
+        assert!(
+            queue.parent_budget("cancel", &config).is_none(),
+            "取消后预算不可再取"
+        );
+
+        let queue = QualityQueue::new();
+        let s2 = source("s2");
+        queue.register_parent(
+            detect_parent(
+                "m1",
+                ParentKind::Manual,
+                RunScope::Source("s1".into()),
+                RunTrigger::Manual,
+                std::slice::from_ref(&s1),
+                1000,
+            ),
+            vec![s1.clone()],
+            1000,
+        );
+        queue.register_parent(
+            detect_parent(
+                "m-old",
+                ParentKind::Manual,
+                RunScope::Source("s2".into()),
+                RunTrigger::Manual,
+                std::slice::from_ref(&s2),
+                1001,
+            ),
+            vec![s2.clone()],
+            1001,
+        );
+        let old_budget = queue.parent_budget("m-old", &config).expect("排队预算");
+        assert_eq!(
+            queue.register_parent(
+                detect_parent(
+                    "m-new",
+                    ParentKind::Manual,
+                    RunScope::Source("s2".into()),
+                    RunTrigger::Manual,
+                    std::slice::from_ref(&s2),
+                    1002,
+                ),
+                vec![s2.clone()],
+                1002,
+            ),
+            ParentEnqueueOutcome::ReplacedQueued {
+                old_run_id: "m-old".to_string(),
+                run_id: "m-new".to_string(),
+            }
+        );
+        assert!(old_budget.cancel.is_cancelled(), "被替换父运行预算取消");
+        assert!(
+            !lock_queue(&queue.inner)
+                .parent_budgets
+                .contains_key("m-old"),
+            "被替换父运行必须清理预算映射"
+        );
+        assert!(queue.parent_budget("m-old", &config).is_none());
+        assert!(queue.parent_budget("m-new", &config).is_some());
+        assert!(
+            lock_queue(&queue.inner)
+                .parent_budgets
+                .contains_key("m-new"),
+            "新父运行可重新创建预算映射"
+        );
+
+        let queue = QualityQueue::new();
+        let now = 100_000;
+        for index in 0..65 {
+            let run_id = format!("old-{index}");
+            queue.register_parent(
+                detect_parent(
+                    &run_id,
+                    ParentKind::Periodic,
+                    RunScope::All,
+                    RunTrigger::Schedule,
+                    &[],
+                    now - 10_000,
+                ),
+                Vec::new(),
+                now - 10_000,
+            );
+            assert!(queue.finish_parent(
+                &run_id,
+                ParentState::Done,
+                TaskStats::default(),
+                now - 10_000 + index,
+            ));
+            let budget = Arc::new(TaskGroupBudget::from_config(
+                &config,
+                CancelFlag::new(),
+                CancelFlag::new(),
+            ));
+            lock_queue(&queue.inner)
+                .parent_budgets
+                .insert(run_id, budget);
+        }
+        assert_eq!(queue.prune_terminal_runs(now), 1);
+        let inner = lock_queue(&queue.inner);
+        assert!(
+            !inner.parent_budgets.contains_key("old-0"),
+            "prune_terminal_runs 清理终态预算"
+        );
+        assert!(inner.parent_budgets.contains_key("old-64"));
+        drop(inner);
+
+        let queue = QualityQueue::new();
+        queue.register_parent(
+            detect_parent(
+                "clear",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                std::slice::from_ref(&s1),
+                now,
+            ),
+            vec![s1.clone()],
+            now,
+        );
+        let budget = queue.parent_budget("clear", &config).expect("预算");
+        assert!(queue.clear_all() >= 1);
+        assert!(budget.cancel.is_cancelled());
+        assert!(queue.parent_budget("clear", &config).is_none());
+        assert!(lock_queue(&queue.inner).parent_budgets.is_empty());
+
+        let queue = QualityQueue::new();
+        queue.register_parent(
+            detect_parent(
+                "same",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                &[],
+                2000,
+            ),
+            Vec::new(),
+            2000,
+        );
+        let old_budget = queue.parent_budget("same", &config).expect("旧预算");
+        assert!(lock_queue(&queue.inner).parent_budgets.contains_key("same"));
+        queue.register_parent(
+            detect_parent(
+                "same",
+                ParentKind::Periodic,
+                RunScope::All,
+                RunTrigger::Schedule,
+                &[],
+                2001,
+            ),
+            Vec::new(),
+            2001,
+        );
+        assert!(
+            !lock_queue(&queue.inner).parent_budgets.contains_key("same"),
+            "同 run_id 重注册必须先清理旧预算映射"
+        );
+        let new_budget = queue
+            .parent_budget("same", &config)
+            .expect("重注册后新预算");
+        assert!(
+            !Arc::ptr_eq(&old_budget, &new_budget),
+            "同 run_id 重注册后必须重新创建预算"
+        );
+        assert!(lock_queue(&queue.inner).parent_budgets.contains_key("same"));
     }
 }
