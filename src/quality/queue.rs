@@ -346,6 +346,8 @@ pub struct FinishOutcome {
     pub slot: SlotKey,
     /// Task 8 填值。父运行的全部子任务进入终态时给出父运行 id。
     pub parent_ready: Option<String>,
+    /// 任务报告的结束方式。`applied=false` 时不代表已写入。
+    pub disposition: TaskDisposition,
 }
 
 /// 队列整体快照。
@@ -527,6 +529,32 @@ fn task_body_len(task: &Task) -> usize {
     task.body.as_ref().map_or(0, String::len)
 }
 
+/// 运行中的准入任务若被同槽更高有效优先级的排队任务压过，置位让出请求。
+///
+/// 只检查 `AdmissionSync` / `AdmissionRetry`。检测任务让出走父运行暂停逻辑。
+fn request_yield_for_higher_priority_locked(inner: &QueueInner, slot_key: &SlotKey, now: i64) {
+    let Some(slot) = inner.slots.get(slot_key) else {
+        return;
+    };
+    let Some(running) = slot.running.as_ref() else {
+        return;
+    };
+    if !matches!(
+        running.kind,
+        TaskKind::AdmissionSync | TaskKind::AdmissionRetry
+    ) {
+        return;
+    }
+    let running_priority = running.priority;
+    if slot
+        .queued
+        .iter()
+        .any(|task| effective_priority(task, now) > running_priority)
+    {
+        running.yield_requested.cancel();
+    }
+}
+
 /// 计算老化后的有效优先级。手动不提升，准入同步不越过手动。
 fn effective_priority(task: &Task, now: i64) -> TaskPriority {
     if task.priority >= TaskPriority::AdmissionSync {
@@ -684,7 +712,7 @@ fn enqueue_locked(inner: &mut QueueInner, mut task: Task, now: i64) -> EnqueueOu
     let mut superseded_running: Option<String> = None;
 
     {
-        let slot = inner.slots.entry(slot_key).or_default();
+        let slot = inner.slots.entry(slot_key.clone()).or_default();
         if let Some(index) = slot.queued.iter().position(|queued| queued.key == key) {
             let old = std::mem::replace(&mut slot.queued[index], task);
             dropped_queued = Some(old.task_id);
@@ -700,6 +728,7 @@ fn enqueue_locked(inner: &mut QueueInner, mut task: Task, now: i64) -> EnqueueOu
         inner.queued_seq.remove(dropped);
     }
     inner.queued_seq.insert(task_id, seq);
+    request_yield_for_higher_priority_locked(inner, &slot_key, now);
     enforce_body_budget(inner);
 
     if let Some(cancelled_task_id) = superseded_running {
@@ -804,13 +833,7 @@ fn ensure_active_parent_locked(inner: &mut QueueInner, now: i64) {
 
     if manual {
         for slot_key in child_slots {
-            if let Some(slot) = inner.slots.get(&slot_key) {
-                if let Some(running) = slot.running.as_ref() {
-                    if running.kind == TaskKind::AdmissionSync {
-                        running.yield_requested.cancel();
-                    }
-                }
-            }
+            request_yield_for_higher_priority_locked(inner, &slot_key, now);
         }
     }
 }
@@ -1185,6 +1208,7 @@ impl QualityQueue {
         report: TaskReport,
         now: i64,
     ) -> FinishOutcome {
+        let disposition = report.disposition;
         let mut inner = lock_queue(&self.inner);
         let found = inner.slots.iter().find_map(|(slot_key, slot)| {
             slot.running.as_ref().and_then(|running| {
@@ -1196,6 +1220,7 @@ impl QualityQueue {
                 applied: false,
                 slot: SlotKey::Source(String::new()),
                 parent_ready: None,
+                disposition,
             };
         };
         if running_generation != generation {
@@ -1203,6 +1228,7 @@ impl QualityQueue {
                 applied: false,
                 slot: slot_key,
                 parent_ready: None,
+                disposition,
             };
         }
         let (running_task, remove_slot) = {
@@ -1236,6 +1262,7 @@ impl QualityQueue {
             applied: true,
             slot: slot_key,
             parent_ready,
+            disposition,
         }
     }
 
@@ -1333,6 +1360,21 @@ impl QualityQueue {
             .slots
             .get(slot)
             .is_some_and(|slot| slot.running.is_some() || !slot.queued.is_empty())
+    }
+
+    /// 槽空闲时在队列锁内执行门控收尾回调。
+    ///
+    /// 槽已有运行任务时返回 `None` 且不执行回调，避免旧任务覆盖新任务阶段。
+    /// 回调参数表示该槽当前是否有排队任务。
+    pub fn with_idle_slot<R>(&self, slot: &SlotKey, action: impl FnOnce(bool) -> R) -> Option<R> {
+        let inner = lock_queue(&self.inner);
+        let Some(current) = inner.slots.get(slot) else {
+            return Some(action(false));
+        };
+        if current.running.is_some() {
+            return None;
+        }
+        Some(action(!current.queued.is_empty()))
     }
 
     /// 取得队列快照。只包含非空槽。
@@ -2859,6 +2901,159 @@ mod tests {
         );
         let retry_task = queue.try_dispatch(1012).expect("重试任务随后派发");
         assert_eq!(retry_task.task.task_id, retry.task_id);
+    }
+
+    #[tokio::test]
+    async fn enqueue_higher_priority_yields_running_admission_retry() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1000);
+        queue.enqueue(retry.clone(), 1000);
+        let running = queue.try_dispatch(1000).expect("重试任务运行");
+        assert_eq!(running.task.task_id, retry.task_id);
+        assert!(!running.task.yield_requested.is_cancelled());
+
+        let sync = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1001);
+        queue.enqueue(sync, 1001);
+        assert!(
+            running.task.yield_requested.is_cancelled(),
+            "排队准入同步优先级高于运行准入重试"
+        );
+        assert!(!running.task.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn admission_sync_ignores_lower_priority_enqueues() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let sync = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1000);
+        queue.enqueue(sync.clone(), 1000);
+        let running = queue.try_dispatch(1000).expect("同步任务运行");
+
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1001);
+        queue.enqueue(retry, 1001);
+        assert!(
+            !running.task.yield_requested.is_cancelled(),
+            "准入重试不得让运行中准入同步让出"
+        );
+
+        let detect = Task::detect(
+            s1.clone(),
+            RunScope::Source("s1".into()),
+            "run-periodic",
+            "parent-periodic",
+            "inc",
+            1,
+            TaskTrigger::Periodic,
+        );
+        queue.enqueue(detect, 1001);
+        assert!(
+            !running.task.yield_requested.is_cancelled(),
+            "周期检测不得让运行中准入同步让出"
+        );
+    }
+
+    #[tokio::test]
+    async fn aged_admission_retry_still_yields_to_fresh_periodic_detect() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 100);
+        queue.enqueue(retry.clone(), 100);
+        let running = queue.try_dispatch(100).expect("重试任务运行");
+        let now = 100 + AGING_AFTER_SECS + 10;
+        let detect = Task::detect(
+            s1.clone(),
+            RunScope::Source("s1".into()),
+            "run-fresh",
+            "parent-fresh",
+            "inc",
+            1,
+            TaskTrigger::Periodic,
+        );
+        queue.enqueue(detect, now);
+        assert!(
+            running.task.yield_requested.is_cancelled(),
+            "老化只提升排队任务，运行重试仍低于新周期检测"
+        );
+    }
+
+    #[tokio::test]
+    async fn periodic_parent_yields_running_admission_retry_but_not_sync() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1000);
+        queue.enqueue(retry.clone(), 1000);
+        let running_retry = queue.try_dispatch(1000).expect("重试任务运行");
+        let periodic = detect_parent(
+            "periodic-retry",
+            ParentKind::Periodic,
+            RunScope::Source("s1".into()),
+            RunTrigger::Schedule,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        assert_eq!(
+            queue.register_parent(periodic, vec![s1.clone()], 1010),
+            ParentEnqueueOutcome::Queued {
+                run_id: "periodic-retry".to_string()
+            }
+        );
+        assert!(
+            running_retry.task.yield_requested.is_cancelled(),
+            "周期父运行检测子任务优先级高于运行准入重试"
+        );
+
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let sync = Task::admission_sync(s1.clone(), "s1", "inc", 1, None, false, 1000);
+        queue.enqueue(sync.clone(), 1000);
+        let running_sync = queue.try_dispatch(1000).expect("同步任务运行");
+        let periodic = detect_parent(
+            "periodic-sync",
+            ParentKind::Periodic,
+            RunScope::Source("s1".into()),
+            RunTrigger::Schedule,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        assert_eq!(
+            queue.register_parent(periodic, vec![s1.clone()], 1010),
+            ParentEnqueueOutcome::Queued {
+                run_id: "periodic-sync".to_string()
+            }
+        );
+        assert!(
+            !running_sync.task.yield_requested.is_cancelled(),
+            "周期检测不得让运行中准入同步让出"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_parent_yields_running_admission_retry() {
+        let queue = QualityQueue::new();
+        let s1 = source("s1");
+        let retry = Task::admission_retry(s1.clone(), "s1", "inc", 1, 1000);
+        queue.enqueue(retry.clone(), 1000);
+        let running = queue.try_dispatch(1000).expect("重试任务运行");
+        let manual = detect_parent(
+            "manual-retry",
+            ParentKind::Manual,
+            RunScope::Source("s1".into()),
+            RunTrigger::Manual,
+            std::slice::from_ref(&s1),
+            1010,
+        );
+        assert_eq!(
+            queue.register_parent(manual, vec![s1.clone()], 1010),
+            ParentEnqueueOutcome::Queued {
+                run_id: "manual-retry".to_string()
+            }
+        );
+        assert!(
+            running.task.yield_requested.is_cancelled(),
+            "手动父运行让运行准入重试让出"
+        );
+        assert!(!running.task.cancel.is_cancelled());
     }
 
     #[test]

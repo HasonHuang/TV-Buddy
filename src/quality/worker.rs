@@ -55,15 +55,24 @@ const HARD_TIMEOUT_SECS: u64 = 600;
 /// 配置变更的轮询间隔。用于后台调整 worker 数。
 const WORKER_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// 三个信号量的容量三元组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SemaphoreCapacities {
+    probes: usize,
+    captures: usize,
+    ffprobes: usize,
+}
+
 /// 三个信号量组成的一套运行时快照。
 struct SemaphoreSet {
     probes: Arc<Semaphore>,
     captures: Arc<Semaphore>,
     ffprobes: Arc<Semaphore>,
+    capacities: SemaphoreCapacities,
 }
 
-/// 按配置生成三个信号量。
-fn build_semaphores(config: &Config) -> SemaphoreSet {
+/// 按配置计算三个信号量的容量。
+fn semaphore_capacities(config: &Config) -> SemaphoreCapacities {
     let concurrency = usize::try_from(config.quality.concurrency)
         .unwrap_or(1)
         .clamp(1, 32);
@@ -72,16 +81,28 @@ fn build_semaphores(config: &Config) -> SemaphoreSet {
     let ffprobe_permits = usize::try_from(config.quality.probe_concurrency)
         .unwrap_or(1)
         .clamp(1, 4);
+    SemaphoreCapacities {
+        probes: concurrency,
+        captures: capture_permits,
+        ffprobes: ffprobe_permits,
+    }
+}
+
+/// 按配置生成三个信号量。
+fn build_semaphores(config: &Config) -> SemaphoreSet {
+    let capacities = semaphore_capacities(config);
     SemaphoreSet {
-        probes: Arc::new(Semaphore::new(concurrency)),
-        captures: Arc::new(Semaphore::new(capture_permits)),
-        ffprobes: Arc::new(Semaphore::new(ffprobe_permits)),
+        probes: Arc::new(Semaphore::new(capacities.probes)),
+        captures: Arc::new(Semaphore::new(capacities.captures)),
+        ffprobes: Arc::new(Semaphore::new(capacities.ffprobes)),
+        capacities,
     }
 }
 
 /// 进程级探测运行时。整套信号量可按新配置原子重建。
 pub struct ProbeRuntime {
     semaphores: ArcSwap<SemaphoreSet>,
+    reconfigure_lock: Mutex<()>,
 }
 
 impl ProbeRuntime {
@@ -89,11 +110,22 @@ impl ProbeRuntime {
     pub fn new(config: &Config) -> Self {
         Self {
             semaphores: ArcSwap::from_pointee(build_semaphores(config)),
+            reconfigure_lock: Mutex::new(()),
         }
     }
 
-    /// 按新配置重建全部信号量。在途许可仍属于旧信号量。
+    /// 容量变化时按新配置重建全部信号量；容量相同则为无操作。
+    ///
+    /// 在途许可仍属于旧信号量，释放后不归还新信号量。
     pub fn reconfigure(&self, config: &Config) {
+        let _guard = self
+            .reconfigure_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let desired = semaphore_capacities(config);
+        if self.semaphores.load().capacities == desired {
+            return;
+        }
         self.semaphores.store(Arc::new(build_semaphores(config)));
     }
 
@@ -717,15 +749,31 @@ impl TaskRunner for RealTaskRunner {
         if !outcome.applied {
             return;
         }
-        let Some(run_id) = outcome.parent_ready.as_deref() else {
-            return;
-        };
         let Some(state) = self.state.upgrade() else {
             return;
         };
         let now = crate::schedule::now_epoch();
+        let Some(run_id) = outcome.parent_ready.as_deref() else {
+            update_source_gate_after_finish(&state, &outcome.slot, outcome.disposition, queue, now);
+            return;
+        };
         let parent_before = queue.parent_snapshot(run_id, now);
         let parent_kind = parent_before.as_ref().map(|snapshot| snapshot.kind);
+        let source_slots: Vec<String> = parent_before
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .children
+                    .iter()
+                    .filter_map(|child| match &child.slot {
+                        SlotKey::Source(source_id) if !source_id.is_empty() => {
+                            Some(source_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut report = crate::quality::commit::commit_parent(&state, run_id, now).await;
         if let Some(before) = parent_before {
             report.stats.bytes = report.stats.bytes.saturating_add(before.stats.bytes);
@@ -739,10 +787,20 @@ impl TaskRunner for RealTaskRunner {
             }
             _ => false,
         };
-        if !finished {
+        if finished {
+            write_parent_meta(&state, run_id, parent_kind, &report.stats, now);
+        } else {
             return;
         }
-        write_parent_meta(&state, run_id, parent_kind, &report.stats, now);
+        for source_id in source_slots {
+            update_source_gate_after_finish(
+                &state,
+                &SlotKey::Source(source_id),
+                report.disposition,
+                queue,
+                now,
+            );
+        }
     }
 }
 
@@ -874,52 +932,59 @@ pub async fn execute_task(state: &Arc<AppState>, dispatched: DispatchedTask) -> 
         duration_ms = report.stats.duration_ms,
         "质量任务结束"
     );
-    update_source_gate_after_task(state, &task, &report, crate::schedule::now_epoch());
     report
 }
 
 /// 源任务结束后按待决与队列状态写门控终态。
-fn update_source_gate_after_task(state: &AppState, task: &Task, report: &TaskReport, now: i64) {
-    let SlotKey::Source(source_id) = &task.slot else {
+fn update_source_gate_after_finish(
+    state: &AppState,
+    task_slot: &SlotKey,
+    disposition: TaskDisposition,
+    queue: &QualityQueue,
+    now: i64,
+) {
+    let SlotKey::Source(source_id) = task_slot else {
         return;
     };
-    if source_id.is_empty() || report.disposition == TaskDisposition::Yielded {
+    if source_id.is_empty() || disposition == TaskDisposition::Yielded {
         return;
     }
-    if report.disposition == TaskDisposition::Superseded {
-        state.sources.set_gate_phase(source_id, "cancelled", now);
-        return;
-    }
-    if report.disposition == TaskDisposition::Failed {
-        state.sources.set_gate_phase(source_id, "paused", now);
-        return;
-    }
-    let pending = state
-        .task_store
-        .pending_for_source(source_id)
-        .unwrap_or_default();
-    if pending
-        .iter()
-        .any(|row| row.state == PendingState::Held || row.attempts > 0)
-    {
-        state.sources.set_gate_phase(source_id, "paused", now);
-        return;
-    }
-    if !pending.is_empty() {
-        state.sources.set_gate_phase(source_id, "queued", now);
-        return;
-    }
-    let has_queued = state
-        .quality_queue
+    let slot_running = queue
         .snapshot(now)
         .slots
         .iter()
-        .any(|slot| slot.slot == task.slot && slot.queued > 0);
-    if has_queued {
-        state.sources.set_gate_phase(source_id, "queued", now);
-    } else {
-        state.sources.set_gate_phase(source_id, "done", now);
+        .any(|slot| slot.slot == *task_slot && slot.running_task.is_some());
+    if slot_running {
+        return;
     }
+    let fixed_phase = match disposition {
+        TaskDisposition::Superseded => Some("cancelled"),
+        TaskDisposition::Failed => Some("paused"),
+        _ => {
+            let pending = state
+                .task_store
+                .pending_for_source(source_id)
+                .unwrap_or_default();
+            if pending
+                .iter()
+                .any(|row| row.state == PendingState::Held || row.attempts > 0)
+            {
+                Some("paused")
+            } else if !pending.is_empty() {
+                Some("queued")
+            } else {
+                None
+            }
+        }
+    };
+    let _ = queue.with_idle_slot(task_slot, |has_queued| {
+        let phase = match fixed_phase {
+            Some(phase) => phase,
+            None if has_queued => "queued",
+            None => "done",
+        };
+        state.sources.set_gate_phase(source_id, phase, now);
+    });
 }
 
 async fn execute_admission(state: &Arc<AppState>, task: &Task, now: i64) -> TaskReport {
@@ -2797,6 +2862,70 @@ mod tests {
             4,
             "8 MiB 采样预算按 2 MiB 的 ffprobe 样本容量折算为 4 个许可"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_runtime_reconfigure_keeps_semaphores_when_capacity_unchanged() {
+        let mut config = Config::default();
+        config.quality.concurrency = 8;
+        config.quality.ffprobe_sample_kb = 2048;
+        config.quality.probe_concurrency = 2;
+        let runtime = ProbeRuntime::new(&config);
+        let probes_before = runtime.probes_arc();
+        let captures_before = runtime.captures_arc();
+        let ffprobes_before = runtime.ffprobes_arc();
+        assert_eq!(captures_before.available_permits(), 4);
+        let held = runtime.acquire_probe().await;
+
+        config.quality.probe_mode = "full".into();
+        config.quality.timeout_secs = 30;
+        config.quality.schedule = "cron".into();
+        config.quality.cron = "0 0 * * *".into();
+        runtime.reconfigure(&config);
+        assert!(Arc::ptr_eq(&probes_before, &runtime.probes_arc()));
+        assert!(Arc::ptr_eq(&captures_before, &runtime.captures_arc()));
+        assert!(Arc::ptr_eq(&ffprobes_before, &runtime.ffprobes_arc()));
+        assert_eq!(
+            runtime.probes_arc().available_permits(),
+            7,
+            "已占用许可仍阻挡新申请"
+        );
+        let second = runtime
+            .probes_arc()
+            .try_acquire_owned()
+            .expect("剩余许可可申请");
+        let third = runtime
+            .probes_arc()
+            .try_acquire_owned()
+            .expect("剩余许可可申请");
+        assert_eq!(runtime.probes_arc().available_permits(), 5);
+        drop(second);
+        drop(third);
+        drop(held);
+        assert_eq!(runtime.probes_arc().available_permits(), 8);
+
+        config.quality.ffprobe_sample_kb = 4096;
+        runtime.reconfigure(&config);
+        assert!(!Arc::ptr_eq(&captures_before, &runtime.captures_arc()));
+        assert_eq!(
+            runtime.captures_arc().available_permits(),
+            2,
+            "样本容量变化减少采集许可"
+        );
+
+        let ffprobes_after_capture = runtime.ffprobes_arc();
+        config.quality.probe_concurrency = 3;
+        runtime.reconfigure(&config);
+        assert!(!Arc::ptr_eq(
+            &ffprobes_after_capture,
+            &runtime.ffprobes_arc()
+        ));
+        assert_eq!(runtime.ffprobes_arc().available_permits(), 3);
+
+        config.quality.concurrency = 2;
+        runtime.reconfigure(&config);
+        assert_eq!(runtime.probes_arc().available_permits(), 2);
+        assert_eq!(runtime.captures_arc().available_permits(), 2);
     }
 
     fn approx_secs(duration: Duration, expected: u64) -> bool {
@@ -5215,12 +5344,12 @@ http://up/new.m3u8\n";
             let task_id = report.task_id.clone();
             let generation = report.generation;
             let outcome = queue.finish(&task_id, generation, report, fixture.now);
+            let runner = RealTaskRunner {
+                state: Arc::downgrade(&fixture.state),
+            };
+            runner.after_finish(&outcome, &queue).await;
             if let Some(parent_id) = outcome.parent_ready.as_deref() {
                 assert_eq!(parent_id, run_id);
-                let runner = RealTaskRunner {
-                    state: Arc::downgrade(&fixture.state),
-                };
-                runner.after_finish(&outcome, &queue).await;
                 ready = true;
                 break;
             }
@@ -5327,6 +5456,245 @@ http://up/new.m3u8\n";
                 .map(|status| status.gate_phase.as_str()),
             Some("done"),
             "源任务结束后无 pending 且无排队任务时写 done"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_pending_detect_parent_marks_done_gate_phase_after_commit() {
+        let config = detect_config();
+        let fixture = DetectFixture::new(config);
+        let state_row = fixture.seed_source_state("s1", "inc", 1);
+        fixture.seed_pending(
+            "s1",
+            &[detect_pending(
+                "s1",
+                "k1",
+                "http://up/k1.m3u8",
+                state_row.plan_hash.clone(),
+            )],
+        );
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(
+                &run_id,
+                crate::quality::state::RunScope::Source("s1".into()),
+                fixture.now,
+            ),
+            vec![SlotKey::Source("s1".into())],
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 pending")
+                .is_empty(),
+            "父提交删除已处理 pending"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|status| status.gate_phase.as_str()),
+            Some("done"),
+            "父提交删除 pending 后门控应写 done 而非残留 queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_parent_commit_refreshes_all_source_gate_phases() {
+        let mut config = two_source_detect_config();
+        config.quality.max_channels_per_run = 1;
+        let fixture = DetectFixture::new(config);
+        seed_two_source_detect(&fixture);
+        let fake = Arc::new(FakeProber::new());
+        install_prober(&fixture, fake.clone());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let (_, snapshot) = run_parent_children(
+            &fixture,
+            periodic_parent(&run_id, crate::quality::state::RunScope::All, fixture.now),
+            two_source_slots(),
+        )
+        .await;
+        assert_eq!(snapshot.state, ParentState::Done);
+        let statuses = fixture.state.sources.statuses();
+        assert_eq!(
+            statuses.get("s1").map(|status| status.gate_phase.as_str()),
+            Some("done"),
+            "已提交且无 pending 的源写 done"
+        );
+        assert_eq!(
+            statuses.get("s2").map(|status| status.gate_phase.as_str()),
+            Some("queued"),
+            "仍有 pending 的源写 queued 而非残留 gating"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_after_finish_skips_gate_when_slot_has_new_running_task() {
+        let fixture = DetectFixture::new(detect_config());
+        let queue = fixture.state.quality_queue.clone();
+        let runner = RealTaskRunner {
+            state: Arc::downgrade(&fixture.state),
+        };
+        let slot = SlotKey::Source("s1".into());
+        let old_task = Task::admission_sync(slot.clone(), "s1", "inc", 1, None, false, fixture.now);
+        let new_task = Task::admission_sync(slot.clone(), "s1", "inc", 1, None, false, fixture.now);
+        queue.enqueue(old_task.clone(), fixture.now);
+        let old_dispatched = queue.try_dispatch(fixture.now).expect("旧任务派发");
+        queue.enqueue(new_task.clone(), fixture.now);
+        let old_outcome = queue.finish(
+            &old_dispatched.task.task_id,
+            old_dispatched.task.generation,
+            done_report(&old_dispatched.task),
+            fixture.now,
+        );
+        assert!(old_outcome.applied);
+        assert!(old_outcome.parent_ready.is_none());
+        let new_dispatched = queue.try_dispatch(fixture.now).expect("新任务派发");
+        assert_eq!(new_dispatched.task.task_id, new_task.task_id);
+        fixture
+            .state
+            .sources
+            .set_gate_phase("s1", "gating", fixture.now);
+
+        for disposition in [
+            TaskDisposition::Done,
+            TaskDisposition::Failed,
+            TaskDisposition::Superseded,
+        ] {
+            let outcome = FinishOutcome {
+                applied: true,
+                slot: slot.clone(),
+                parent_ready: None,
+                disposition,
+            };
+            runner.after_finish(&outcome, &queue).await;
+            assert_eq!(
+                fixture
+                    .state
+                    .sources
+                    .statuses()
+                    .get("s1")
+                    .map(|status| status.gate_phase.as_str()),
+                Some("gating"),
+                "旧任务 {disposition:?} 的 after_finish 不得覆盖新任务阶段"
+            );
+        }
+        assert_eq!(queue.snapshot(fixture.now).running, 1);
+        assert!(
+            queue
+                .finish(
+                    &new_dispatched.task.task_id,
+                    new_dispatched.task.generation,
+                    done_report(&new_dispatched.task),
+                    fixture.now,
+                )
+                .applied
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_race_during_parent_commit_skips_gate_refresh() {
+        let fixture = DetectFixture::new(detect_config());
+        let queue = fixture.state.quality_queue.clone();
+        let slot = SlotKey::Source("s1".into());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        queue.register_parent(
+            periodic_parent(
+                &run_id,
+                crate::quality::state::RunScope::Source("s1".into()),
+                fixture.now,
+            ),
+            vec![slot.clone()],
+            fixture.now,
+        );
+        let dispatched = queue.try_dispatch(fixture.now).expect("检测子任务派发");
+        fixture
+            .state
+            .sources
+            .set_gate_phase("s1", "gating", fixture.now);
+        let outcome = queue.finish(
+            &dispatched.task.task_id,
+            dispatched.task.generation,
+            done_report(&dispatched.task),
+            fixture.now,
+        );
+        assert!(outcome.applied);
+        assert_eq!(outcome.parent_ready.as_deref(), Some(run_id.as_str()));
+
+        let guard = fixture.state.admission_lock.clone().lock_owned().await;
+        let runner = RealTaskRunner {
+            state: Arc::downgrade(&fixture.state),
+        };
+        let queue_clone = queue.clone();
+        let handle = tokio::spawn(async move {
+            runner.after_finish(&outcome, &queue_clone).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(queue.cancel_parent(Some(&run_id), fixture.now).is_some());
+        drop(guard);
+        handle.await.expect("after_finish 任务完成");
+        assert_eq!(
+            fixture
+                .state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|status| status.gate_phase.as_str()),
+            Some("gating"),
+            "finish_parent 拒绝后不得用提交 Failed 覆盖门控"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_finish_does_not_overwrite_source_gate_phase() {
+        let fixture = DetectFixture::new(detect_config());
+        fixture
+            .state
+            .sources
+            .set_gate_phase("s1", "paused", fixture.now);
+        let queue = fixture.state.quality_queue.clone();
+        let slot = SlotKey::Source("s1".into());
+        let task = Task::admission_sync(slot.clone(), "s1", "inc", 1, None, false, fixture.now);
+        queue.enqueue(task, fixture.now);
+        let dispatched = queue.try_dispatch(fixture.now).expect("派发准入同步");
+        let report = TaskReport {
+            task_id: dispatched.task.task_id.clone(),
+            generation: dispatched.task.generation,
+            disposition: TaskDisposition::Done,
+            stats: TaskStats::default(),
+            samples: Vec::new(),
+            note: None,
+        };
+        let outcome = queue.finish(
+            &dispatched.task.task_id,
+            dispatched.task.generation + 1,
+            report,
+            fixture.now,
+        );
+        assert!(!outcome.applied);
+        let runner = RealTaskRunner {
+            state: Arc::downgrade(&fixture.state),
+        };
+        runner.after_finish(&outcome, &queue).await;
+        assert_eq!(
+            fixture
+                .state
+                .sources
+                .statuses()
+                .get("s1")
+                .map(|status| status.gate_phase.as_str()),
+            Some("paused"),
+            "applied=false 不得覆盖已有门控阶段"
         );
     }
 

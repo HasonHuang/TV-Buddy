@@ -1436,10 +1436,6 @@ fn process_manual(
         sample.class,
         SampleClass::CacheReuse | SampleClass::HostReuse | SampleClass::LedgerVerdictReuse
     );
-    let reuse_pass = matches!(
-        sample.class,
-        SampleClass::CacheReuse | SampleClass::HostReuse
-    );
     let prev_attempts = resolved
         .previous_result
         .as_ref()
@@ -1447,7 +1443,7 @@ fn process_manual(
     let (action, attempts, next_check_at, update_entry) = if measure_only {
         (
             Action::Kept,
-            if reuse_pass { prev_attempts } else { 0 },
+            0,
             measured_at.saturating_add(interval_secs),
             true,
         )
@@ -1462,7 +1458,7 @@ fn process_manual(
     } else if sample.outcome == SampleOutcome::Pass {
         (
             Action::Kept,
-            if reuse_pass { prev_attempts } else { 0 },
+            0,
             measured_at.saturating_add(interval_secs),
             true,
         )
@@ -1547,10 +1543,6 @@ fn process_sync(
     let cached = matches!(
         sample.class,
         SampleClass::LedgerVerdictReuse | SampleClass::CacheReuse | SampleClass::HostReuse
-    );
-    let cached_reuse = matches!(
-        sample.class,
-        SampleClass::CacheReuse | SampleClass::HostReuse
     );
     let mut candidate = resolved.candidate.clone();
     let mut applied_gid_cid: Option<(String, String)> = None;
@@ -1717,12 +1709,23 @@ fn process_sync(
                     applied_gid_cid = Some((applied.gid, applied.cid));
                     delete_pending_row = true;
                     action = Action::Admitted;
-                    attempts = if cached_reuse { prev_attempts } else { 0 };
+                    attempts = 0;
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     action = Action::Rejected;
                     attempts = new_attempts;
                     next_check_at = now_after_backoff(now, attempts);
+                    if let Some(payload) = &resolved.payload {
+                        let before_groups = config.groups.len();
+                        subscription::cleanup_empty_groups(
+                            config,
+                            &resolved.source.id,
+                            &payload.group.target,
+                        );
+                        if config.groups.len() != before_groups {
+                            *dirty = true;
+                        }
+                    }
                     if let Some(row) = &resolved.pending {
                         pending_update = Some((
                             PendingState::AwaitingRetry,
@@ -1765,7 +1768,7 @@ fn process_sync(
                     applied_gid_cid = Some((applied.gid, applied.cid));
                     delete_pending_row = true;
                     action = Action::Admitted;
-                    attempts = if cached_reuse { prev_attempts } else { 0 };
+                    attempts = 0;
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     let (gid, cid) = resolved
@@ -1786,7 +1789,7 @@ fn process_sync(
             SyncKind::Materialized => {
                 if is_pass {
                     action = Action::Admitted;
-                    attempts = if cached_reuse { prev_attempts } else { 0 };
+                    attempts = 0;
                     next_check_at = measured_at.saturating_add(interval_secs);
                 } else if !resolved.sync_follow {
                     action = Action::Kept;
@@ -5391,5 +5394,324 @@ mod tests {
         let state_after = fixture.state_row("s1");
         assert_eq!(state_after.resync_due, fixture.now);
         assert!(fixture.result("sync:s1:k1").is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_new_cache_reuse_pass_zeros_attempts() {
+        let fixture = Fixture::new(base_config());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let mut row = pending_new(&state, "k1", "http://up/k1.m3u8", "组一");
+        row.attempts = 3;
+        let rows = fixture.seed_pending("s1", &[row]);
+        fixture.put_result(&QualityResult {
+            key: "sync:s1:k1".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            action: "rejected".into(),
+            ok: false,
+            attempts: 4,
+            checked_at: fixture.now - 10,
+            measured_at: fixture.now - 10,
+            ..QualityResult::default()
+        });
+        let measured_at = fixture.now - 5;
+        let mut samples =
+            fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
+        samples[0].class = SampleClass::CacheReuse;
+        samples[0].measurement = Some(measurement_for(SampleOutcome::Pass));
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &samples,
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert_eq!(report.stats.admitted, 1);
+        let result = fixture.result("sync:s1:k1").expect("通过结果行");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.attempts, 0, "缓存复用通过必须归零 attempts");
+        assert!(result.cached);
+        assert_eq!(result.measured_at, measured_at);
+        assert_eq!(result.next_check_at, measured_at + 6 * 3_600);
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn commit_materialized_host_reuse_pass_zeros_attempts() {
+        let mut config = base_config();
+        config.groups.push(sync_group(
+            "g1",
+            "s1",
+            "体育",
+            vec![sync_channel("s1", "c1", "k1", "http://up/1.m3u8", "频道1")],
+        ));
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        fixture.put_result(&QualityResult {
+            key: "sync:s1:k1".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            gid: "g1".into(),
+            cid: "c1".into(),
+            action: "kept".into(),
+            ok: false,
+            attempts: 5,
+            checked_at: fixture.now - 10,
+            measured_at: fixture.now - 10,
+            ..QualityResult::default()
+        });
+        let measured_at = fixture.now - 4;
+        let (mut sample, _fingerprint) = materialized_sample(
+            &fixture,
+            &state,
+            "g1",
+            "c1",
+            SampleOutcome::Pass,
+            measured_at,
+            false,
+        );
+        sample.class = SampleClass::HostReuse;
+        sample.measurement = Some(measurement_for(SampleOutcome::Pass));
+        let mut samples_by_slot = HashMap::new();
+        samples_by_slot.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) = feed_parent(
+            &fixture,
+            RunScope::Source("s1".into()),
+            false,
+            samples_by_slot,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("sync:s1:k1").expect("通过结果行");
+        assert_eq!(result.action, "admitted");
+        assert_eq!(result.attempts, 0, "主机复用通过必须归零 attempts");
+        assert!(result.cached);
+        assert_eq!(result.measured_at, measured_at);
+        assert_eq!(result.next_check_at, measured_at + 6 * 3_600);
+    }
+
+    #[tokio::test]
+    async fn manual_reuse_pass_zeros_previous_attempts() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.interval_hours = 6;
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道1".into(),
+                url: "http://up/manual1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        fixture.put_result(&QualityResult {
+            key: "channel:g1/c1".into(),
+            scope: "manual".into(),
+            gid: "g1".into(),
+            cid: "c1".into(),
+            action: "kept".into(),
+            ok: false,
+            attempts: 4,
+            checked_at: fixture.now - 10,
+            measured_at: fixture.now - 10,
+            ..QualityResult::default()
+        });
+        let task = Task::admission_sync(
+            SlotKey::ManualChannel {
+                gid: "g1".into(),
+                cid: "c1".into(),
+            },
+            "",
+            "",
+            0,
+            None,
+            false,
+            fixture.now,
+        );
+        let measured_at = fixture.now - 3;
+        let mut sample = manual_sample("g1", "c1", SampleOutcome::Pass, measured_at);
+        sample.class = SampleClass::CacheReuse;
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[sample],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("channel:g1/c1").expect("通过结果行");
+        assert_eq!(result.action, "kept");
+        assert_eq!(result.attempts, 0, "复用通过必须归零 attempts");
+        assert!(result.cached);
+        assert_eq!(result.next_check_at, measured_at + 6 * 3_600);
+        assert!(fixture
+            .state
+            .quality
+            .get("g1", "c1")
+            .expect("质量状态")
+            .ok());
+    }
+
+    #[tokio::test]
+    async fn manual_measure_only_reuse_pass_zeros_previous_attempts() {
+        let mut config = Config::default();
+        config.quality.enabled = false;
+        config.quality.interval_hours = 6;
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道1".into(),
+                url: "http://up/manual1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        fixture.put_result(&QualityResult {
+            key: "channel:g1/c1".into(),
+            scope: "manual".into(),
+            gid: "g1".into(),
+            cid: "c1".into(),
+            action: "kept".into(),
+            ok: false,
+            attempts: 4,
+            checked_at: fixture.now - 10,
+            measured_at: fixture.now - 10,
+            ..QualityResult::default()
+        });
+        let task = Task::admission_sync(
+            SlotKey::ManualChannel {
+                gid: "g1".into(),
+                cid: "c1".into(),
+            },
+            "",
+            "",
+            0,
+            None,
+            false,
+            fixture.now,
+        );
+        let measured_at = fixture.now - 2;
+        let mut sample = manual_sample("g1", "c1", SampleOutcome::Pass, measured_at);
+        sample.class = SampleClass::HostReuse;
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[sample],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("channel:g1/c1").expect("通过结果行");
+        assert_eq!(result.action, "kept");
+        assert_eq!(result.attempts, 0, "仅测量复用通过必须归零 attempts");
+        assert!(result.cached);
+        assert_eq!(result.next_check_at, measured_at + 6 * 3_600);
+    }
+
+    #[tokio::test]
+    async fn commit_parent_rejected_new_candidate_cleans_empty_target_group_and_persists() {
+        let mut config = base_config();
+        config.playlist.sources.push(PlaylistSource {
+            id: "s2".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        let mut empty = sync_group("g-empty", "s1", "组一", Vec::new());
+        empty
+            .extra
+            .insert("sync_target".into(), json!("group:组一"));
+        let mut full = sync_group(
+            "g-full",
+            "s1",
+            "组一",
+            vec![sync_channel(
+                "s1",
+                "c1",
+                "kept",
+                "http://up/kept.m3u8",
+                "保留",
+            )],
+        );
+        full.extra.insert("sync_target".into(), json!("group:组一"));
+        let manual = Group {
+            id: "g-manual".into(),
+            name: "手工".into(),
+            origin: "manual".into(),
+            ..Group::default()
+        };
+        let mut other = sync_group("g-other", "s2", "组一", Vec::new());
+        other
+            .extra
+            .insert("sync_target".into(), json!("group:组一"));
+        config.groups.extend([empty, full, manual, other]);
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let measured_at = fixture.now - 5;
+        let samples = fixture.prepare_samples(&state, &rows, &[SampleOutcome::Fail], measured_at);
+        let mut samples_by_slot = HashMap::new();
+        samples_by_slot.insert(SlotKey::Source("s1".into()), samples);
+        let (_run_id, report) = feed_parent(
+            &fixture,
+            RunScope::Source("s1".into()),
+            false,
+            samples_by_slot,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("sync:s1:k1").expect("结果行");
+        assert_eq!(result.action, "rejected");
+        assert_eq!(result.attempts, 1);
+        let pending = fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, PendingState::AwaitingRetry);
+        assert_eq!(pending[0].attempts, 1);
+        let snapshot = fixture.state.snapshot();
+        let ids: HashSet<&str> = snapshot
+            .groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect();
+        assert!(!ids.contains("g-empty"), "被拒候选的空目标组应移除");
+        assert!(ids.contains("g-full"), "非空组保留");
+        assert!(ids.contains("g-manual"), "手工组保留");
+        assert!(ids.contains("g-other"), "其他源的组保留");
+        let saved = fixture
+            .state
+            .config_store
+            .load()
+            .expect("读取库内配置")
+            .expect("配置已持久化");
+        let saved_ids: HashSet<&str> = saved.groups.iter().map(|group| group.id.as_str()).collect();
+        assert_eq!(saved_ids, ids, "持久化配置应与内存一致");
+        assert!(!saved_ids.contains("g-empty"));
     }
 }

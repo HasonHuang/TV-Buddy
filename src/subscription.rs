@@ -2111,22 +2111,21 @@ fn sync_commit(
             let mut split = split_plan(&ctx, &paired)?;
             let old_pending = TaskStore::all_pending_tx(tx, Some(id))?;
             split.pending_changed = pending_set_changed(&old_pending, &split.pending);
+
+            let before = source_channel_snapshot(config, id);
+            let stats = apply(config, &current_source, &split.plan, &split.hold);
+            // 立即应用会改变相关分组与频道，源级规划指纹按提交后的配置重算。
+            // 代次同样按提交后的指纹判断，覆盖 pending 集合未变但立即应用改写规划的场景。
+            let final_plan_hash = identity::plan_hash(config, &current_source);
             let final_generation = if is_new_state {
                 1
-            } else if split.pending_changed || state_row.plan_hash != current_plan_hash {
+            } else if split.pending_changed || state_row.plan_hash != final_plan_hash {
                 state_row.generation.saturating_add(1)
             } else {
                 state_row.generation
             };
             for row in &mut split.pending {
                 row.generation = final_generation;
-            }
-
-            let before = source_channel_snapshot(config, id);
-            let stats = apply(config, &current_source, &split.plan, &split.hold);
-            // 立即应用会改变相关分组与频道，源级规划指纹按提交后的配置重算。
-            let final_plan_hash = identity::plan_hash(config, &current_source);
-            for row in &mut split.pending {
                 row.plan_hash = final_plan_hash.clone();
             }
             let after = source_channel_keys(config, id);
@@ -2652,7 +2651,7 @@ pub async fn sync_locked(
 
     let expected = source.clone();
     let mut applied: Option<ApplyStats> = None;
-    let written = match state.mutate_admission_locked(&[], |config| {
+    let written = match state.mutate_admission_locked_without_hooks(&[], |config| {
         if config.revision != revision {
             bail!("配置已变更，下一轮重试");
         }
@@ -6452,6 +6451,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_commit_bumps_generation_when_immediate_apply_changes_plan_hash() {
+        let mut config = queue_config();
+        let source = config.playlist.sources[0].clone();
+        let old_entries = vec![
+            entry("A", "组", "a", "http://up/a.m3u8"),
+            entry("R", "组", "r", "http://up/r.m3u8"),
+        ];
+        run(&mut config, &source, &old_entries);
+        let old_r_key = config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.name == "R")
+            .map(|channel| channel.source_key.clone())
+            .expect("旧 R 应存在");
+        let before_plan_hash = identity::plan_hash(&config, &source);
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let snapshot = state.snapshot();
+        let mut row = source_state_for(&snapshot, &snapshot.playlist.sources[0], 4, now);
+        row.incarnation = "inc".into();
+        put_source_state(&state, &row);
+
+        let new_entries = vec![entry("A", "组", "a", "http://up/a.m3u8")];
+        let outcome = commit_snapshot(&state, "s1", &new_entries, Some("body".into()))
+            .await
+            .expect("同步");
+        assert_eq!(outcome.pending_count, 0, "pending 集合未变化");
+        assert!(!outcome.pending_changed);
+        assert_eq!(outcome.source_removed, 1);
+        assert_eq!(outcome.generation, 5, "立即应用改变 plan_hash 必须自增代次");
+
+        let saved = state.snapshot();
+        let final_plan_hash = identity::plan_hash(&saved, &saved.playlist.sources[0]);
+        assert_ne!(
+            before_plan_hash, final_plan_hash,
+            "立即移除频道应改变规划指纹"
+        );
+        let saved_state = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("源状态");
+        assert_eq!(saved_state.generation, 5);
+        assert_eq!(saved_state.plan_hash, final_plan_hash);
+        let removed = state
+            .quality_store
+            .get(&format!("sync:s1:{old_r_key}"))
+            .unwrap()
+            .expect("source_removed 应写入结果行");
+        assert_eq!(removed.action, "source_removed");
+        assert_eq!(removed.source_generation, 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn sync_commit_repeated_after_immediate_apply_keeps_generation() {
         let mut config = queue_config();
         config
@@ -7058,6 +7113,51 @@ mod tests {
             2,
             "没有移除结果的旧路径同步不得提升源代次"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_sync_channel_change_does_not_trigger_config_hooks() {
+        let base = serve_queue_playlist().await;
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = false;
+        config.quality.probe_mode = "reachability".into();
+        let mut source = source();
+        source.url = format!("{base}/list.m3u8");
+        config.playlist.sources = vec![source];
+        let (state, dir) = queue_state_with(config).await;
+        let now = crate::schedule::now_epoch();
+        let snapshot = state.snapshot();
+        let mut row = source_state_for(&snapshot, &snapshot.playlist.sources[0], 2, now);
+        row.incarnation = "inc".into();
+        let seeded_plan_hash = row.plan_hash.clone();
+        put_source_state(&state, &row);
+
+        let report = sync_source(&state, "s1", false).await.expect("旧路径同步");
+        assert!(!report.blocked);
+        assert_eq!(report.gate_admitted, 1, "{report:?}");
+        let snapshot = state.snapshot();
+        let channel = snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .find(|channel| channel.name == "A")
+            .expect("新增频道必须应用");
+        assert_eq!(channel.source_id, "s1");
+        assert_ne!(
+            crate::quality::identity::plan_hash(&snapshot, &snapshot.playlist.sources[0]),
+            seeded_plan_hash,
+            "本用例必须改变配置 plan_hash"
+        );
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_eq!(after.generation, 2, "内部写入不得触发钩子自增代次");
+        assert_eq!(after.resync_due, 0, "内部写入不得触发钩子设置 resync_due");
+        assert_eq!(after.plan_hash, seeded_plan_hash);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -111,6 +111,8 @@ pub struct AppState {
     pub ffprobe_ready: tokio::sync::RwLock<Option<bool>>,
     /// ffprobe 子进程许可。引擎与同步门控共享，限制同时运行的进程数。
     pub ffprobe_pool: ArcSwap<tokio::sync::Semaphore>,
+    /// `ffprobe_pool` 的信号量容量。由私有锁保护比较与替换。
+    ffprobe_pool_capacity: Mutex<usize>,
     /// 运行指标。
     pub stats: Stats,
     /// 出网字节、在线观众与资源占用。
@@ -254,6 +256,7 @@ impl AppState {
             ffmpeg_install: Arc::new(crate::tools::install::Installer::new()),
             ffprobe_ready: tokio::sync::RwLock::new(None),
             ffprobe_pool: ArcSwap::from_pointee(tokio::sync::Semaphore::new(ffprobe_permits)),
+            ffprobe_pool_capacity: Mutex::new(ffprobe_permits),
             stats: Stats::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             watchdog: Watchdog::new(),
@@ -574,12 +577,20 @@ impl AppState {
         self.stats.retain_groups(|id| group_ids.contains(id));
         self.stats.retain_channels(|key| channel_keys.contains(key));
         self.channel_keys.store(Arc::new(channel_keys));
-        // 进程许可按新配置重建。进行中的运行继续使用旧许可，结束后不再复用。
-        self.ffprobe_pool
-            .store(Arc::new(tokio::sync::Semaphore::new(
-                config.quality.probe_concurrency.max(1) as usize,
-            )));
-        // 队列 worker 的全局探测运行时同步重建。在途许可随旧信号量释放。
+        // 进程许可仅在有效容量变化时重建。进行中的运行继续使用旧许可，结束后不再复用。
+        let ffprobe_permits = config.quality.probe_concurrency.max(1) as usize;
+        {
+            let mut capacity = self
+                .ffprobe_pool_capacity
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *capacity != ffprobe_permits {
+                self.ffprobe_pool
+                    .store(Arc::new(tokio::sync::Semaphore::new(ffprobe_permits)));
+                *capacity = ffprobe_permits;
+            }
+        }
+        // 队列 worker 的全局探测运行时仅在容量变化时按新配置重建。在途许可随旧信号量释放。
         self.probe_runtime.reconfigure(&config);
         self.config.store(Arc::new(config));
     }
@@ -654,6 +665,7 @@ impl AppState {
         self.write_config_inner_with_post_commit(
             mode,
             ffprobe_ready,
+            true,
             revision_check,
             change,
             |_| {},
@@ -672,6 +684,7 @@ impl AppState {
         &self,
         mode: ConfigWriteMode,
         ffprobe_ready: bool,
+        apply_hooks: bool,
         revision_check: RevisionCheck,
         change: F,
         post_commit: H,
@@ -705,19 +718,24 @@ impl AppState {
         let mut next = old.clone();
         let mut out = change(&mut next)?;
         // 钩子在事务内对比 `old` 与 `next`，更新 pending/账本/源状态并返回结果。
-        let now = crate::schedule::now_epoch();
-        let mut effects = crate::quality::hooks::apply_config_effects(
-            &tx,
-            crate::quality::hooks::HookContext {
-                old: &old,
-                new: &mut next,
-                mode,
-                now,
-                ffprobe_ready,
-            },
-        )?;
-        out.results.append(&mut effects.results);
-        out.delete_keys.append(&mut effects.delete_keys);
+        let effects = if apply_hooks {
+            let now = crate::schedule::now_epoch();
+            let mut effects = crate::quality::hooks::apply_config_effects(
+                &tx,
+                crate::quality::hooks::HookContext {
+                    old: &old,
+                    new: &mut next,
+                    mode,
+                    now,
+                    ffprobe_ready,
+                },
+            )?;
+            out.results.append(&mut effects.results);
+            out.delete_keys.append(&mut effects.delete_keys);
+            Some(effects)
+        } else {
+            None
+        };
         // 落库只归一化一次。用实际保存的配置替换快照，避免内存与数据库不一致。
         let (new_revision, saved) = self.config_store.save_tx(&tx, &next)?;
         for key in &out.delete_keys {
@@ -734,7 +752,9 @@ impl AppState {
         // 先替换快照，再执行提交后守卫回调。
         self.replace(saved.clone());
         // 事务已提交、连接锁与写锁已释放、快照已替换且仍持有 admission_lock。
-        crate::quality::hooks::apply_post_commit(self, &effects, &saved);
+        if let Some(effects) = &effects {
+            crate::quality::hooks::apply_post_commit(self, effects, &saved);
+        }
         // `saved` 保留到回调之后，供注入回调观察已保存配置。
         post_commit(&saved);
         Ok((new_revision, out.results))
@@ -879,6 +899,37 @@ impl AppState {
                 ..MutationOutput::default()
             })
         })
+    }
+
+    /// 调用方已持有 admission_lock。不取 admission_lock。
+    ///
+    /// 内部自提交路径使用：与 [`Self::mutate_admission_locked`] 共享事务与锁语义，
+    /// 但不运行外部配置联动钩子（`apply_config_effects` / `apply_post_commit`）。
+    pub(crate) fn mutate_admission_locked_without_hooks<F>(
+        &self,
+        meta: &[(String, String)],
+        change: F,
+    ) -> anyhow::Result<Vec<QualityResult>>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<Vec<QualityResult>>,
+    {
+        let meta = meta.to_vec();
+        let (_, results) = self.write_config_inner_with_post_commit(
+            ConfigWriteMode::Edit,
+            false,
+            false,
+            RevisionCheck::Skip,
+            move |config| {
+                let results = change(config)?;
+                Ok(MutationOutput {
+                    results,
+                    meta,
+                    ..MutationOutput::default()
+                })
+            },
+            |_| {},
+        )?;
+        Ok(results)
     }
 
     /// 同 [`Self::mutate_admission_full`]，调用方已持有 admission_lock。
@@ -1079,6 +1130,55 @@ mod tests {
         let snapshot = state.snapshot();
         let group = snapshot.group("g").expect("分组");
         assert_eq!(group.channels[0].mode.as_deref(), Some("redirect"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn replace_keeps_probe_semaphores_when_capacities_unchanged() {
+        let (state, dir) = test_state();
+        let pool_before = state.ffprobe_pool.load_full();
+        let ffprobes_before = state.probe_runtime.ffprobes_arc();
+        let captures_before = state.probe_runtime.captures_arc();
+
+        state
+            .mutate(|config| {
+                config.quality.probe_mode = "full".into();
+                config.quality.timeout_secs = config.quality.timeout_secs.saturating_add(5);
+                config.quality.interval_hours = 12;
+                Ok(())
+            })
+            .await
+            .expect("保存无关配置");
+        assert!(std::sync::Arc::ptr_eq(
+            &pool_before,
+            &state.ffprobe_pool.load_full()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &ffprobes_before,
+            &state.probe_runtime.ffprobes_arc()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &captures_before,
+            &state.probe_runtime.captures_arc()
+        ));
+
+        state
+            .mutate(|config| {
+                config.quality.probe_concurrency = 2;
+                Ok(())
+            })
+            .await
+            .expect("修改探测并发");
+        assert!(!std::sync::Arc::ptr_eq(
+            &pool_before,
+            &state.ffprobe_pool.load_full()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &ffprobes_before,
+            &state.probe_runtime.ffprobes_arc()
+        ));
+        assert_eq!(state.ffprobe_pool.load().available_permits(), 2);
+        assert_eq!(state.probe_runtime.ffprobes_arc().available_permits(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1307,6 +1407,7 @@ mod tests {
             .write_config_inner_with_post_commit(
                 ConfigWriteMode::Edit,
                 false,
+                true,
                 RevisionCheck::Skip,
                 |config| {
                     config.server.bind = expected_bind.clone();
@@ -1664,6 +1765,152 @@ mod tests {
         assert_eq!(
             snapshot.slots[0].slot,
             crate::quality::queue::SlotKey::Source("s2".into())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn add_planned_sync_channel(config: &mut Config) {
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "组".into(),
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "A".into(),
+                url: "http://up/a.m3u8".into(),
+                source_id: "s1".into(),
+                source_key: "k1".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+    }
+
+    #[tokio::test]
+    async fn mutate_admission_locked_without_hooks_skips_config_effects() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        enqueue_source_task(&state, "s1");
+        let before_snapshot = state.snapshot();
+        let before_revision = before_snapshot.revision;
+        let before_plan_hash = crate::quality::identity::plan_hash(
+            &before_snapshot,
+            &before_snapshot.playlist.sources[0],
+        );
+        let guard = state.admission_lock.lock().await;
+        let written = state
+            .mutate_admission_locked_without_hooks(
+                &[("last_run_at".into(), "7".into())],
+                |config| {
+                    add_planned_sync_channel(config);
+                    Ok(vec![QualityResult {
+                        key: "sync:s1:k2".into(),
+                        action: "admitted".into(),
+                        ..QualityResult::default()
+                    }])
+                },
+            )
+            .expect("内部无钩子写入");
+        drop(guard);
+        assert_eq!(written.len(), 1);
+        let snapshot = state.snapshot();
+        assert!(snapshot.group("g").is_some(), "配置写入必须替换内存快照");
+        let saved = state.config_store.load().unwrap().expect("库内配置");
+        assert!(saved.group("g").is_some());
+        assert_eq!(snapshot.revision, saved.revision);
+        assert_eq!(saved.revision, before_revision + 1);
+        let after_plan_hash =
+            crate::quality::identity::plan_hash(&saved, &saved.playlist.sources[0]);
+        assert_ne!(after_plan_hash, before_plan_hash, "测试必须改变 plan_hash");
+        assert!(state.quality_store.get("sync:s1:k2").unwrap().is_some());
+        assert_eq!(
+            state
+                .quality_store
+                .meta_get("last_run_at")
+                .unwrap()
+                .as_deref(),
+            Some("7")
+        );
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_eq!(after.incarnation, "inc");
+        assert_eq!(after.generation, 1, "无钩子入口不得自增源代次");
+        assert_eq!(after.resync_due, 0, "无钩子入口不得设置 resync_due");
+        assert_eq!(
+            after.plan_hash, before_plan_hash,
+            "无钩子入口不得改写源规划指纹"
+        );
+        assert_eq!(state.task_store.pending_for_source("s1").unwrap().len(), 1);
+        assert!(state
+            .task_store
+            .ledger_get("s1", "inc", "fp")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state
+                .quality_queue
+                .snapshot(crate::schedule::now_epoch())
+                .queued,
+            1,
+            "无钩子入口不得取消排队任务"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_admission_locked_still_runs_config_effects() {
+        let dir = std::env::temp_dir().join(format!("tvb-hook-state-{}", uuid::Uuid::new_v4()));
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                hook_test_config(),
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        seed_hook_state(&state, "inc", 1);
+        enqueue_source_task(&state, "s1");
+        let guard = state.admission_lock.lock().await;
+        state
+            .mutate_admission_locked(&[], |config| {
+                add_planned_sync_channel(config);
+                Ok(Vec::new())
+            })
+            .expect("内部有钩子写入");
+        drop(guard);
+        let after = state
+            .task_store
+            .source_state("s1")
+            .unwrap()
+            .expect("s1 状态");
+        assert_eq!(after.generation, 2, "规划变更仍应触发钩子自增代次");
+        assert!(after.resync_due > 0, "规划变更仍应触发钩子设置 resync_due");
+        assert!(state
+            .task_store
+            .pending_for_source("s1")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state
+                .quality_queue
+                .snapshot(crate::schedule::now_epoch())
+                .queued,
+            0,
+            "规划变更仍应触发提交后取消源任务"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

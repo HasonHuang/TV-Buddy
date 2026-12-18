@@ -600,7 +600,7 @@ pub async fn run(state: &Arc<AppState>, spec: RunSpec) -> Result<RunSummary> {
             })?
         } else {
             let mut accepted = Vec::new();
-            state.mutate_admission_locked(&meta, |config| {
+            state.mutate_admission_locked_without_hooks(&meta, |config| {
                 for removal in &removals {
                     if removal_allowed(config, removal) {
                         if let Some(group) = config.group_mut(&removal.gid) {
@@ -1168,6 +1168,125 @@ mod tests {
         assert_eq!(result.action, "admitted");
         assert_eq!(result.url_hash, url_hash_hex(&url_b));
         assert_eq!(result.url, url_b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_engine_removal_does_not_trigger_config_hooks() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        // 本地确定性失败端点：对任何请求立即返回 404。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://{addr}/missing.m3u8");
+        let mut config = Config::default();
+        config.cache.disk_path = dir.join("cache").to_string_lossy().into_owned();
+        config.quality.enabled = true;
+        config.quality.queue_enabled = false;
+        config.quality.probe_mode = "reachability".into();
+        config.quality.guard_enabled = false;
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            enabled: true,
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        config.groups.push(Group {
+            id: "g".into(),
+            name: "组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            channels: vec![Channel {
+                id: "c".into(),
+                name: "c".into(),
+                url,
+                source_id: "s1".into(),
+                source_key: "c".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        *state.ffprobe_ready.write().await = Some(false);
+        let now = crate::schedule::now_epoch();
+        let plan_hash = {
+            let config = state.snapshot();
+            crate::quality::identity::plan_hash(&config, &config.playlist.sources[0])
+        };
+        {
+            let mut conn = state.conn.lock().unwrap_or_else(|error| error.into_inner());
+            let tx = conn.transaction().expect("事务");
+            TaskStore::put_source_state_tx(
+                &tx,
+                &crate::quality::task_store::SourceState {
+                    source_id: "s1".into(),
+                    incarnation: "inc".into(),
+                    generation: 1,
+                    plan_hash: plan_hash.clone(),
+                    resync_due: 0,
+                    recovery_attempts: 0,
+                    recovery_next_due: 0,
+                    updated_at: now,
+                },
+            )
+            .expect("写源状态");
+            tx.commit().expect("提交");
+        }
+        assert!(state.quality.try_start_run("q-removal", "manual", 0, false));
+        let summary = run(
+            &state,
+            RunSpec {
+                run_id: "q-removal".into(),
+                trigger: RunTrigger::Manual,
+                scope: RunScope::All,
+                measure_only: false,
+            },
+        )
+        .await
+        .expect("运行");
+        assert_eq!(summary.removed, 1, "{summary:?}");
+        assert!(state
+            .snapshot()
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .all(|channel| channel.id != "c"));
+        let result = state
+            .quality_store
+            .get("sync:s1:c")
+            .expect("读取结果")
+            .expect("移出结果必须写入");
+        assert_eq!(result.action, "removed");
+        let after = state
+            .task_store
+            .source_state("s1")
+            .expect("查询源状态")
+            .expect("s1 状态");
+        assert_eq!(after.generation, 1, "内部移出不得触发钩子自增代次");
+        assert_eq!(after.resync_due, 0, "内部移出不得触发钩子设置 resync_due");
+        assert_eq!(
+            after.plan_hash, plan_hash,
+            "内部移出不得触发钩子改写 plan_hash"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
