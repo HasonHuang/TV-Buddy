@@ -920,22 +920,6 @@ export function GroupsPage() {
       : `当前：组内 ${layers.length} / ${channels.length} 个频道免检${source}。`;
   })();
 
-  /** 分组弹窗显示值：组内一致时显示实际结果，不一致时显示本层设置。 */
-  const groupDisplayMode = (() => {
-    const local = groupForm?.form.qualityMode ?? '';
-    if (!groupForm || groupForm.isNew || !exemptionsReady) return local;
-    const group = groups.find((item) => item.id === groupForm.form.id);
-    if (!group || group.access === 'archived') return local;
-    const channels = group.channels ?? [];
-    if (channels.length === 0) return local;
-    const exempt = channels.filter(
-      (channel) => exemptions[`${group.id}/${channel.id}`],
-    ).length;
-    if (exempt === channels.length) return 'off';
-    if (exempt === 0) return 'on';
-    return local;
-  })();
-
   /** 频道弹窗标题旁的生效状态。与列表徽章一致。 */
   const channelMode = channelForm
     ? channelEffectiveMode(
@@ -2445,7 +2429,7 @@ export function GroupsPage() {
           <hr className="divider" />
           <div className="section-title">质量检测</div>
           <QualityChoice
-            value={groupDisplayMode}
+            value={groupForm.form.qualityMode}
             descriptions={{
               '': '清除本分组设置，跟随源分组、源级与全局。',
               on: '本组频道必检，覆盖源级免检。',
@@ -2456,7 +2440,7 @@ export function GroupsPage() {
             }
           />
           {!groupForm.isNew ? (
-            <p className="hint">显示实际生效值；修改会写入本分组设置。</p>
+            <p className="hint">三态为本分组设置；实际生效值见下方摘要。</p>
           ) : null}
           {groupEffectiveHint ? <p className="hint">{groupEffectiveHint}</p> : null}
 
@@ -2801,9 +2785,16 @@ export function GroupsPage() {
           </details>
 
           <hr className="divider" />
-          <div className="section-title">质量检测</div>
+          <div className="section-title">
+            质量检测
+            {channelMode ? (
+              <Badge tone={channelMode === 'off' ? 'muted' : 'info'}>
+                {channelMode === 'off' ? '免检' : '必检'}
+              </Badge>
+            ) : null}
+          </div>
           <QualityChoice
-            value={channelMode ?? channelForm.form.qualityMode}
+            value={channelForm.form.qualityMode}
             descriptions={{
               '': '清除本频道设置，跟随分组、源与全局。',
               on: channelForm.form.sourceId
@@ -2821,7 +2812,7 @@ export function GroupsPage() {
           <p className="hint">
             {channelForm.isNew
               ? '新建频道：保存后按本层设置计算。'
-              : '显示实际生效值；修改会写入本频道设置。'}
+              : '三态为本频道设置；实际生效值见标题徽章与下方说明。'}
           </p>
           <p className="hint">
             {channelQualitySummary(
