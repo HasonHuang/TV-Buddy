@@ -809,6 +809,7 @@ OpenRC 单元已补 `directory="/opt/tv-buddy"`，`scripts/build-release.sh` 加
 - 导入语义：JSON 导入保留视图；JSON `force` 导入按请求体重置；M3U `merge` 保留目标组视图；M3U `replace` 重建分组并清空视图；新组没有视图。
 - 审查修复：自身拖放不再移到区尾；弹窗与选择器键盘监听挂到 window 并按最上层遮罩判断；缺组请求不写配置、不升版本；显示名判空与匹配键规则一致；补选择器关闭按钮 `title`；移除无关质量刷新事件；修正文档章节顺序。
 - 复查修复：取消视图项名称 200 字符上限以匹配频道名称；保存期间禁用编辑、添加与拖动；刷新失败不再提示保存成功；缺组优先返回 404；选择器区分空分组与全部已添加；校验错误按区编号；行内操作按钮悬停/聚焦显示、触屏常显。
+- 拖动优化：排序视图拖动影像改为整行内容（索引、名称、匹配数），光标保留抓取点，移除行内操作按钮。
 - 验证：`cargo fmt --check` 通过；`cargo clippy --all-targets` 0 问题；`cargo test --lib` 1109 项通过；`cargo test --test http_contract` 180 项通过（含排序视图契约用例）；`pnpm build`（`tsc --noEmit` + Vite）通过；前端 `node --test` 6 项通过；`scripts/smoke-groups.sh` 全部通过（含视图保存、订阅顺序、基础顺序不变、非法视图 `400`、删除恢复）。
 
 ---

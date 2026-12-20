@@ -1,6 +1,6 @@
 /** 分组排序视图编辑弹窗与频道名称选择器。 */
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type DragEvent, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { api } from './api';
@@ -25,6 +25,31 @@ const PREVIEW_PAGE_SIZE = 200;
 const PICKER_RENDER_LIMIT = 200;
 let uidSeq = 0;
 const nextUid = () => `sv-${++uidSeq}`;
+
+/**
+ * 拖动影像显示整行内容，避免只显示拖动把手的小图标。
+ *
+ * 克隆当前行并移除操作按钮，按原行宽度和高度渲染；光标保留在抓取点。
+ * 影像由浏览器截取，追加后下一轮事件循环即可移除。
+ */
+function setRowDragImage(event: DragEvent<HTMLElement>) {
+  const row = event.currentTarget.closest<HTMLElement>('.sort-view-item');
+  if (!row) return;
+  const rect = row.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const ghost = row.cloneNode(true) as HTMLElement;
+  ghost.classList.add('sort-view-drag-ghost');
+  ghost.classList.remove('dragging');
+  ghost.querySelectorAll('.sort-view-item-actions').forEach((node) => node.remove());
+  ghost.setAttribute('aria-hidden', 'true');
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.height = `${rect.height}px`;
+  document.body.append(ghost);
+  const offsetX = Math.min(rect.width, Math.max(0, event.clientX - rect.left));
+  const offsetY = Math.min(rect.height, Math.max(0, event.clientY - rect.top));
+  event.dataTransfer.setDragImage(ghost, Math.round(offsetX), Math.round(offsetY));
+  window.setTimeout(() => ghost.remove(), 0);
+}
 
 function cleanItems(items: DraftItem[]): CleanItem[] {
   return items.map(({ key, name, zone }) => ({ key, name, zone }));
@@ -605,6 +630,7 @@ export function SortViewDialog({
                       setDraggingUid(item.uid);
                       event.dataTransfer.effectAllowed = 'move';
                       event.dataTransfer.setData('text/plain', item.uid);
+                      setRowDragImage(event);
                     }}
                     onDragEnd={() => setDraggingUid('')}
                   >

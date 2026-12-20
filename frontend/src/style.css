@@ -7761,6 +7761,22 @@ input[type='checkbox']:indeterminate {
   opacity: 0.5;
 }
 
+.sort-view-item.sort-view-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  box-sizing: border-box;
+  margin: 0;
+  list-style: none;
+  border-color: var(--accent-line);
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+  opacity: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .sort-view-item .grip {
   color: var(--text3);
   cursor: grab;
