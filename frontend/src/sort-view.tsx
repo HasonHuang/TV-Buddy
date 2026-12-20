@@ -102,9 +102,10 @@ function PickerModal({
   useTopmostEscape(overlayRef, onClose);
   useDialogFocus(overlayRef, dialogRef);
 
+  const allGroups = useMemo(() => uniqueNameGroups(channels), [channels]);
   const groups = useMemo(
-    () => uniqueNameGroups(channels).filter((group) => !existingKeys.has(group.key)),
-    [channels, existingKeys],
+    () => allGroups.filter((group) => !existingKeys.has(group.key)),
+    [allGroups, existingKeys],
   );
   const needle = query.trim().toLowerCase();
   const filtered = useMemo(() => {
@@ -222,7 +223,9 @@ function PickerModal({
             </span>
           </div>
           <div className="sort-view-picker-list" role="group" aria-label="可添加的频道名称">
-            {groups.length === 0 ? (
+            {allGroups.length === 0 ? (
+              <div className="ch-empty">分组没有可添加的频道名称。</div>
+            ) : groups.length === 0 ? (
               <div className="ch-empty">所有频道名称都已在视图中。</div>
             ) : filtered.length === 0 ? (
               <div className="ch-empty">
@@ -386,6 +389,7 @@ export function SortViewDialog({
   };
 
   const moveWithinZone = (uid: string, delta: number) => {
+    if (busy) return;
     setDraft((current) => {
       const item = current.find((entry) => entry.uid === uid);
       if (!item) return current;
@@ -402,6 +406,7 @@ export function SortViewDialog({
   };
 
   const moveToZone = (uid: string, zone: Zone) => {
+    if (busy) return;
     setDraft((current) => {
       const item = current.find((entry) => entry.uid === uid);
       if (!item || item.zone === zone) return current;
@@ -416,7 +421,7 @@ export function SortViewDialog({
   };
 
   const dropOnItem = (draggedUid: string, targetUid: string, after: boolean) => {
-    if (draggedUid === targetUid) return;
+    if (busy || draggedUid === targetUid) return;
     setDraft((current) => {
       const dragged = current.find((entry) => entry.uid === draggedUid);
       const target = current.find((entry) => entry.uid === targetUid);
@@ -431,6 +436,7 @@ export function SortViewDialog({
   };
 
   const dropOnZone = (draggedUid: string, zone: Zone) => {
+    if (busy) return;
     setDraft((current) => {
       const dragged = current.find((entry) => entry.uid === draggedUid);
       if (!dragged) return current;
@@ -448,10 +454,12 @@ export function SortViewDialog({
   };
 
   const removeItem = (uid: string) => {
+    if (busy) return;
     setDraft((current) => current.filter((entry) => entry.uid !== uid));
   };
 
   const addPicked = (items: CleanItem[], zone: Zone) => {
+    if (busy) return;
     setDraft((current) => {
       const additions = items.map((item) => ({ ...item, uid: nextUid() }));
       const zoneItems = current.filter((entry) => entry.zone === zone);
@@ -465,6 +473,7 @@ export function SortViewDialog({
   };
 
   const removeUnmatched = () => {
+    if (busy) return;
     const kept = draft.filter((item) => (countByKey.get(item.key) ?? 0) > 0);
     setDraft(kept);
     setNotice('已移除未匹配项');
@@ -513,10 +522,10 @@ export function SortViewDialog({
         className="sort-view-zone"
         aria-label={label}
         onDragOver={(event) => {
-          if (draggingUid !== '') event.preventDefault();
+          if (!busy && draggingUid !== '') event.preventDefault();
         }}
         onDrop={(event) => {
-          if (draggingUid === '') return;
+          if (busy || draggingUid === '') return;
           event.preventDefault();
           event.stopPropagation();
           dropOnZone(draggingUid, zone);
@@ -533,6 +542,7 @@ export function SortViewDialog({
             <button
               type="button"
               className="ghost"
+              disabled={busy}
               title={`添加频道到${label}`}
               aria-label={`添加频道到${label}`}
               onClick={() => setPicker({ zone })}
@@ -568,12 +578,12 @@ export function SortViewDialog({
                   key={item.uid}
                   className={`sort-view-item${draggingUid === item.uid ? ' dragging' : ''}`}
                   onDragOver={(event) => {
-                    if (draggingUid === '') return;
+                    if (busy || draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
                   }}
                   onDrop={(event) => {
-                    if (draggingUid === '') return;
+                    if (busy || draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
                     if (draggingUid !== item.uid) {
@@ -585,9 +595,13 @@ export function SortViewDialog({
                 >
                   <span
                     className="grip"
-                    draggable
+                    draggable={!busy}
                     title="拖动排序"
                     onDragStart={(event) => {
+                      if (busy) {
+                        event.preventDefault();
+                        return;
+                      }
                       setDraggingUid(item.uid);
                       event.dataTransfer.effectAllowed = 'move';
                       event.dataTransfer.setData('text/plain', item.uid);
@@ -614,7 +628,7 @@ export function SortViewDialog({
                       <button
                         type="button"
                         className="icon-btn"
-                        disabled={index === 0}
+                        disabled={busy || index === 0}
                         title="上移"
                         aria-label={`上移 ${item.name}`}
                         onClick={() => moveWithinZone(item.uid, -1)}
@@ -624,7 +638,7 @@ export function SortViewDialog({
                       <button
                         type="button"
                         className="icon-btn"
-                        disabled={index === items.length - 1}
+                        disabled={busy || index === items.length - 1}
                         title="下移"
                         aria-label={`下移 ${item.name}`}
                         onClick={() => moveWithinZone(item.uid, 1)}
@@ -635,7 +649,7 @@ export function SortViewDialog({
                     <button
                       type="button"
                       className="chip"
-                      disabled={zone === 'top'}
+                      disabled={busy || zone === 'top'}
                       title="移到置顶区"
                       aria-label={`${item.name} 移到置顶区`}
                       onClick={() => moveToZone(item.uid, 'top')}
@@ -645,7 +659,7 @@ export function SortViewDialog({
                     <button
                       type="button"
                       className="chip"
-                      disabled={zone === 'bottom'}
+                      disabled={busy || zone === 'bottom'}
                       title="移到置底区"
                       aria-label={`${item.name} 移到置底区`}
                       onClick={() => moveToZone(item.uid, 'bottom')}
@@ -655,6 +669,7 @@ export function SortViewDialog({
                     <button
                       type="button"
                       className="chip icon-only danger-text"
+                      disabled={busy}
                       title={`移除 ${item.name}`}
                       aria-label={`移除 ${item.name}`}
                       onClick={() => removeItem(item.uid)}
@@ -706,7 +721,12 @@ export function SortViewDialog({
           {summary.unmatchedItems > 0 ? (
             <span className="sort-view-warning">
               <Badge tone="warn">未匹配 {summary.unmatchedItems} 项</Badge>
-              <button type="button" className="ghost" onClick={removeUnmatched}>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={removeUnmatched}
+              >
                 移除未匹配项
               </button>
             </span>
@@ -727,7 +747,12 @@ export function SortViewDialog({
             </div>
             {renderZone('bottom', bottomItems)}
             <div className="sort-view-add-row">
-              <button type="button" className="ghost" onClick={() => setPicker({ zone: 'top' })}>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() => setPicker({ zone: 'top' })}
+              >
                 <Icon name="plus" size={13} />
                 添加频道
               </button>

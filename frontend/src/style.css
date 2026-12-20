@@ -7804,11 +7804,33 @@ input[type='checkbox']:indeterminate {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ease);
+}
+
+.sort-view-item:hover .sort-view-item-actions,
+.sort-view-item:focus-within .sort-view-item-actions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .sort-view-item-actions .chip {
   padding: 2px 8px;
   font-size: 12px;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .sort-view-item-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sort-view-item-actions {
+    transition: none;
+  }
 }
 
 .sort-view-auto {

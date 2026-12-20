@@ -221,16 +221,22 @@ export function validateView(view) {
   const items = view?.items ?? [];
   if (items.length > 5000) return '最多 5000 项';
   const seen = new Set();
+  /** @type {{ top: number, bottom: number }} */
+  const counts = { top: 0, bottom: 0 };
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
-    const label = `第 ${index + 1} 项`;
-    if (!item || typeof item.name !== 'string') return `${label} 的显示名不能为空`;
+    const zone = item?.zone;
+    let label = `第 ${index + 1} 项`;
+    if (zone === 'top' || zone === 'bottom') {
+      counts[zone] += 1;
+      label = `${zone === 'top' ? '置顶区' : '置底区'}第 ${counts[zone]} 项`;
+    }
+    if (!item || typeof item.name !== 'string') return `${label}的显示名不能为空`;
     const expected = sortKey(item.name);
-    if (expected === '') return `${label} 的显示名不能为空`;
-    if ([...item.name].length > 200) return `${label} 的名称不能超过 200 字符`;
-    if (item.zone !== 'top' && item.zone !== 'bottom') return `${label} 的区必须是 top 或 bottom`;
-    if (item.key !== expected) return `${label} 的匹配键与显示名不一致`;
-    if (seen.has(item.key)) return `${label} 的匹配键重复: ${item.key}`;
+    if (expected === '') return `${label}的显示名不能为空`;
+    if (item.zone !== 'top' && item.zone !== 'bottom') return `${label}的区必须是 top 或 bottom`;
+    if (item.key !== expected) return `${label}的匹配键与显示名不一致`;
+    if (seen.has(item.key)) return `${label}的匹配键重复: ${item.key}`;
     seen.add(item.key);
   }
   return '';

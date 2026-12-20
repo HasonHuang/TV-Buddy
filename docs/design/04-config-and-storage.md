@@ -160,7 +160,7 @@
 | --- | --- | --- |
 | `items` | 空 | 最多 5000 项。空数组等价于没有视图 |
 | `items[].key` | — | 必填。必须等于显示名按匹配键规则生成的键。同组唯一 |
-| `items[].name` | — | 必填。按匹配键规则非空，最多 200 字符。匹配频道当前显示名 |
+| `items[].name` | — | 必填。按匹配键规则非空。匹配频道当前显示名 |
 | `items[].zone` | `top` | `top` 或 `bottom`。`top` 时省略序列化 |
 
 匹配键规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写。其他码位逐字符比较。不做 Unicode NFC、全角折叠或 locale 转换。Rust 与前端使用同一规则，并共用 `tests/fixtures/sort-view-vectors.json`。

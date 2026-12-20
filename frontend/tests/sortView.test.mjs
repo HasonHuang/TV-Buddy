@@ -91,4 +91,16 @@ test('前端校验与后端规则一致', () => {
   assert.match(validateView({ items: [makeViewItem(' \t\n')] }), /显示名/);
   assert.equal(validateView({ items: [makeViewItem('　')] }), '', '全角空格按键规则保留');
   assert.equal(validateView({ items: [makeViewItem('\u0085')] }), '', 'U+0085 按键规则保留');
+  const longName = 'A'.repeat(201);
+  assert.equal(validateView({ items: [makeViewItem(longName)] }), '', '与频道名称一样不设长度上限');
+  assert.equal(
+    validateView({
+      items: [
+        makeViewItem('A'),
+        makeViewItem('B'),
+        { key: 'wrong', name: 'C', zone: 'bottom' },
+      ],
+    }),
+    '置底区第 1 项的匹配键与显示名不一致',
+  );
 });

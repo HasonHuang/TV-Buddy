@@ -237,6 +237,9 @@ pub async fn set_sort_view(
     Path(gid): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if state.snapshot().group(&gid).is_none() {
+        return Err(ApiError::not_found("Group not found"));
+    }
     let view: SortView = serde_json::from_value(body)
         .map_err(|err| ApiError::bad_request(format!("排序视图字段不合法: {err}")))?;
     if !view.items.is_empty() {

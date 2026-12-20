@@ -11,8 +11,6 @@ use crate::config::model::{Channel, Group, SortView, SortViewItem};
 
 /// 每个分组最多保留的视图项数，与现有覆盖/预览上限一致。
 pub const MAX_ITEMS: usize = 5000;
-/// 视图项显示名上限，与频道最终显示名上限一致。
-pub const MAX_NAME_CHARS: usize = 200;
 
 /// 排序键使用 ASCII 空白规则：空格、制表、回车、换行。
 ///
@@ -61,23 +59,32 @@ pub fn validate(view: &SortView) -> anyhow::Result<()> {
         bail!("最多 {MAX_ITEMS} 项，当前 {} 项", view.items.len());
     }
     let mut seen = HashSet::new();
+    let mut top_index = 0usize;
+    let mut bottom_index = 0usize;
     for (index, view_item) in view.items.iter().enumerate() {
-        let label = format!("第 {} 项", index + 1);
+        let label = match view_item.zone.as_str() {
+            "top" => {
+                top_index += 1;
+                format!("置顶区第 {top_index} 项")
+            }
+            "bottom" => {
+                bottom_index += 1;
+                format!("置底区第 {bottom_index} 项")
+            }
+            _ => format!("第 {} 项", index + 1),
+        };
         let expected = key(&view_item.name);
         if expected.is_empty() {
-            bail!("{label} 的显示名不能为空");
-        }
-        if view_item.name.chars().count() > MAX_NAME_CHARS {
-            bail!("{label} 的名称不能超过 {MAX_NAME_CHARS} 字符");
+            bail!("{label}的显示名不能为空");
         }
         if view_item.zone != "top" && view_item.zone != "bottom" {
-            bail!("{label} 的区必须是 top 或 bottom");
+            bail!("{label}的区必须是 top 或 bottom");
         }
         if view_item.key != expected {
-            bail!("{label} 的匹配键与显示名不一致");
+            bail!("{label}的匹配键与显示名不一致");
         }
         if !seen.insert(view_item.key.as_str()) {
-            bail!("{label} 的匹配键重复: {}", view_item.key);
+            bail!("{label}的匹配键重复: {}", view_item.key);
         }
     }
     Ok(())
@@ -107,7 +114,7 @@ pub fn repair(view: Option<SortView>) -> Option<SortView> {
             return None;
         }
         let expected = key(&view_item.name);
-        if expected.is_empty() || view_item.name.chars().count() > MAX_NAME_CHARS {
+        if expected.is_empty() {
             tracing::warn!("排序视图名称不合法；已丢弃该视图");
             return None;
         }
@@ -354,6 +361,27 @@ mod tests {
             items: vec![item("\u{85}", "top")],
         };
         assert!(validate(&nel).is_ok(), "U+0085 与匹配键规则一致");
+        let long_name = "A".repeat(201);
+        let long = SortView {
+            items: vec![item(&long_name, "top")],
+        };
+        assert!(validate(&long).is_ok(), "与频道名称一样不设 200 字符上限");
+        let repaired = repair(Some(long)).expect("长名称视图应保留");
+        assert_eq!(repaired.items[0].name, long_name);
+
+        let bad_bottom = SortView {
+            items: vec![
+                item("A", "top"),
+                item("B", "top"),
+                SortViewItem {
+                    key: "wrong".into(),
+                    name: "C".into(),
+                    zone: "bottom".into(),
+                },
+            ],
+        };
+        let err = validate(&bad_bottom).expect_err("置底项键不一致应拒绝");
+        assert!(err.to_string().contains("置底区第 1 项"), "{err}");
     }
 
     #[test]

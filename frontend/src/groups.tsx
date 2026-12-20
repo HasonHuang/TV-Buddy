@@ -783,7 +783,7 @@ export function GroupsPage({
       .catch(() => setPlayToken(''));
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false): Promise<boolean> => {
     try {
       const list = await api<Group[]>('GET', '/groups/export');
       setGroups(list);
@@ -811,8 +811,10 @@ export function GroupsPage({
           (playlist.sources ?? []).map((source) => [source.id, source.name || source.id]),
         ),
       );
+      return true;
     } catch (error) {
-      err(error instanceof Error ? error.message : String(error));
+      if (!silent) err(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -3167,9 +3169,10 @@ export function GroupsPage({
           sourceNames={sourceNames}
           onClose={() => setSortViewGroup(null)}
           onSaved={async (message) => {
-            await load();
+            const reloaded = await load(true);
             setSortViewGroup(null);
-            ok(message);
+            if (reloaded) ok(message);
+            else err(`${message}，但列表刷新失败，请手动刷新`);
           }}
           onError={(message) => err(message)}
           onDirtyChange={onDirtyChange}

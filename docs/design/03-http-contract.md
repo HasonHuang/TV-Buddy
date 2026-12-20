@@ -363,7 +363,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 
 排序视图（`Group.sort_view`）语义：
 
-- `items` 最多 5000 项。`name` 非空且最多 200 字符。`zone` 缺省为 `top`，只允许 `top` 或 `bottom`。同一分组内 `key` 唯一。
+- `items` 最多 5000 项。`name` 按匹配键规则非空。`zone` 缺省为 `top`，只允许 `top` 或 `bottom`。同一分组内 `key` 唯一。
 - `key` 必须与显示名一致。生成规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写，其他码位逐字符比较。不做 Unicode 归一化或 locale 折叠。
 - 视图只保存名称项。匹配显示名相同的全部频道。有效顺序只在播放输出与面板显示时派生。`Group.channels` 始终是基础顺序。
 - 配置、分组导出、备份、同步、EPG 与质量规划都使用基础顺序。视图不改变 `plan_hash`、EPG 同名频道归属与排除列表顺序。

@@ -11347,6 +11347,19 @@ async fn sort_view_persists_base_order_and_changes_only_playback_order() {
         &session,
         reqwest::Method::PUT,
         "/api/panel/groups/missing/sort-view",
+        Some(json!({"items": [{"key": "wrong", "name": "A", "zone": "top"}]})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "缺组优先返回 404，先于请求体校验"
+    );
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/missing/sort-view",
         Some(view.clone()),
     )
     .await;
