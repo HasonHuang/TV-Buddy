@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{bail, Context, Result};
+use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -27,6 +28,10 @@ pub const MAX_CHANNEL_OVERRIDES: usize = 5000;
 const MAX_KEY_BYTES: usize = 512;
 /// 通配规则最多 `*` 数。
 const MAX_WILDCARD_STARS: usize = 16;
+/// 单条正则匹配最多回溯步数。
+const MAX_BACKTRACK_STEPS: usize = 1_000_000;
+/// 编译后程序最大字节数。
+const MAX_COMPILED_SIZE: usize = 1 << 20;
 
 /// 频道级输出动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,11 +318,51 @@ enum RuleKind {
 }
 
 #[derive(Debug, Clone)]
+enum CompiledPattern {
+    /// literal、contains、通配使用线性引擎。
+    Linear(Regex),
+    /// 正则类型使用 fancy-regex，支持 lookaround 与反向引用。
+    Fancy(FancyRegex),
+}
+
+#[derive(Debug, Clone)]
 struct CompiledRule {
     index: usize,
     kind: RuleKind,
-    regex: Regex,
+    pattern: CompiledPattern,
     replacement: String,
+}
+
+impl CompiledRule {
+    /// 执行规则并返回替换结果。未命中返回 `None`。
+    fn apply(&self, upstream: &str) -> Option<String> {
+        match (&self.kind, &self.pattern) {
+            (RuleKind::Literal | RuleKind::Contains, CompiledPattern::Linear(regex)) => {
+                if !regex.is_match(upstream) {
+                    return None;
+                }
+                Some(
+                    regex
+                        .replace(upstream, NoExpand(&self.replacement))
+                        .into_owned(),
+                )
+            }
+            (RuleKind::Wildcard, CompiledPattern::Linear(regex)) => {
+                let captures = regex.captures(upstream)?;
+                let mut out = String::new();
+                captures.expand(&self.replacement, &mut out);
+                Some(out)
+            }
+            // 回溯超限或栈溢出按不命中处理。
+            (RuleKind::Regex, CompiledPattern::Fancy(regex)) => {
+                let captures = regex.captures(upstream).ok()??;
+                let mut out = String::new();
+                captures.expand(&self.replacement, &mut out);
+                Some(out)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 编译后的规则集。非法规则按不命中处理；保存校验会拒绝非法规则。
@@ -338,10 +383,10 @@ impl CompiledRules {
         let mut warnings = Vec::new();
         for (index, rule) in rules.iter().enumerate() {
             match compile_rule(&rule.kind, &rule.pattern) {
-                Ok((kind, regex)) => compiled.push(CompiledRule {
+                Ok((kind, pattern)) => compiled.push(CompiledRule {
                     index,
                     kind,
-                    regex,
+                    pattern,
                     replacement: rule.replacement.clone(),
                 }),
                 Err(error) => warnings.push(format!("第 {} 条规则无效：{error}", index + 1)),
@@ -368,19 +413,8 @@ impl CompiledRules {
             };
         }
         for rule in &self.rules {
-            let Some(captures) = rule.regex.captures(upstream) else {
+            let Some(raw) = rule.apply(upstream) else {
                 continue;
-            };
-            let raw = match rule.kind {
-                RuleKind::Literal | RuleKind::Contains => rule
-                    .regex
-                    .replace(upstream, NoExpand(&rule.replacement))
-                    .into_owned(),
-                RuleKind::Wildcard | RuleKind::Regex => {
-                    let mut out = String::new();
-                    captures.expand(&rule.replacement, &mut out);
-                    out
-                }
             };
             let (name, empty) = sanitize_name(&raw, upstream);
             return ResolvedName {
@@ -400,41 +434,51 @@ impl CompiledRules {
     }
 }
 
-fn compile_rule(kind: &str, pattern: &str) -> Result<(RuleKind, Regex)> {
+fn compile_rule(kind: &str, pattern: &str) -> Result<(RuleKind, CompiledPattern)> {
     let kind = kind.trim().to_lowercase();
-    let (kind, regex) = match kind.as_str() {
+    let (kind, pattern) = match kind.as_str() {
         "" | "literal" => (
             RuleKind::Literal,
-            RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
-                .case_insensitive(true)
-                .build()
-                .context("整名规则无效")?,
+            CompiledPattern::Linear(
+                RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
+                    .case_insensitive(true)
+                    .build()
+                    .context("整名规则无效")?,
+            ),
         ),
         "contains" => (
             RuleKind::Contains,
-            RegexBuilder::new(&regex::escape(pattern))
-                .case_insensitive(true)
-                .build()
-                .context("包含规则无效")?,
+            CompiledPattern::Linear(
+                RegexBuilder::new(&regex::escape(pattern))
+                    .case_insensitive(true)
+                    .build()
+                    .context("包含规则无效")?,
+            ),
         ),
         "wildcard" => (
             RuleKind::Wildcard,
-            RegexBuilder::new(&wildcard_pattern(pattern)?)
-                .case_insensitive(true)
-                .build()
-                .context("通配规则无效")?,
+            CompiledPattern::Linear(
+                RegexBuilder::new(&wildcard_pattern(pattern)?)
+                    .case_insensitive(true)
+                    .build()
+                    .context("通配规则无效")?,
+            ),
         ),
         "regex" => (
             RuleKind::Regex,
-            RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .size_limit(1 << 20)
-                .build()
-                .context("正则规则无效")?,
+            CompiledPattern::Fancy(
+                FancyRegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .backtrack_limit(MAX_BACKTRACK_STEPS)
+                    .max_prog_size(MAX_COMPILED_SIZE)
+                    .delegate_size_limit(MAX_COMPILED_SIZE)
+                    .build()
+                    .context("正则规则无效")?,
+            ),
         ),
         other => bail!("不支持的类型 {other}"),
     };
-    Ok((kind, regex))
+    Ok((kind, pattern))
 }
 
 fn wildcard_pattern(pattern: &str) -> Result<String> {
@@ -1025,6 +1069,34 @@ mod tests {
     fn regex_expands_capture() {
         let rules = CompiledRules::new(&[rule("regex", r"^CCTV-(\d+) HD$", "CCTV-$1")]);
         assert_eq!(rules.resolve("CCTV-5 HD").name, "CCTV-5");
+    }
+
+    #[test]
+    fn regex_supports_lookahead() {
+        let rules = CompiledRules::new(&[rule("regex", r"^CCTV-(\d+)(?= HD$)", "CCTV-$1")]);
+        assert_eq!(rules.resolve("CCTV-5 HD").name, "CCTV-5");
+        assert_eq!(rules.resolve("CCTV-5 SD").name, "CCTV-5 SD");
+    }
+
+    #[test]
+    fn regex_supports_negative_lookahead() {
+        let rules = CompiledRules::new(&[rule("regex", r"^(?!.*备用).+$", "直播")]);
+        assert_eq!(rules.resolve("CCTV-1").name, "直播");
+        assert_eq!(rules.resolve("CCTV-1 备用").name, "CCTV-1 备用");
+    }
+
+    #[test]
+    fn regex_supports_lookbehind_and_backreference() {
+        let rules = CompiledRules::new(&[rule("regex", r"(?<=^)(\w+)-\1$", "重复")]);
+        assert_eq!(rules.resolve("CCTV-CCTV").name, "重复");
+        assert_eq!(rules.resolve("CCTV-1").name, "CCTV-1");
+    }
+
+    #[test]
+    fn regex_backtrack_limit_treats_rule_as_miss() {
+        let rules = CompiledRules::new(&[rule("regex", r"^(?=.*b)(a+)+$", "命中")]);
+        let input = format!("{}bc", "a".repeat(40));
+        assert_eq!(rules.resolve(&input).name, input);
     }
 
     #[test]

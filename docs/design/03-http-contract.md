@@ -753,7 +753,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
   - `literal` 整名匹配，不区分大小写。替换为完整新名。
   - `contains` 匹配子串，只替换第一处。
   - `wildcard` 整名匹配。`*` 匹配任意长度，`?` 匹配一个字符。替换可用 `$1..$n`。
-  - `regex` 使用 Rust regex，默认不区分大小写。替换可用 `$1` 或 `${name}`。
+  - `regex` 使用 fancy-regex，支持 lookaround 与反向引用，默认不区分大小写。替换可用 `$1` 或 `${name}`。回溯超限时按不命中处理。
   - 规则结果为空时回退上游原名。规则结果按字符截断到 200。
 - `channel_overrides` 是规则键 → 频道级设置。频道级 `new_name` 优先于源级与全局规则。
   - 动作 `keep` 可越过源 `include`、源 `exclude` 与 `group_include`。动作 `exclude` 只隐藏播放列表与 EPG，频道仍参与同步与质量检测。

@@ -52,7 +52,7 @@ const EXAMPLES: Record<
   regex: {
     pattern: '^CCTV[- ]?(\\d+).*$',
     replacement: 'CCTV$1',
-    note: 'Rust regex，默认不区分大小写；$1 是捕获组。示例：^CCTV[- ]?(\\d+).*$ → CCTV$1。不支持 lookaround/backreference。',
+    note: '支持 lookaround 与反向引用，默认不区分大小写；$1 是捕获组。示例：^CCTV[- ]?(\\d+)(?= HD$) → CCTV$1。回溯超限按不命中处理。',
   },
 };
 
