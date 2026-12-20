@@ -11341,6 +11341,16 @@ async fn sort_view_persists_base_order_and_changes_only_playback_order() {
         .get("sort_view")
         .is_none());
     assert_order(&playlist("playlist.m3u").await, &["a", "b", "g"], "sv");
+    let before_missing = config_revision(&fixture, &session).await;
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/missing/sort-view",
+        Some(view.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = panel_call(
         &fixture,
         &session,
@@ -11350,6 +11360,11 @@ async fn sort_view_persists_base_order_and_changes_only_playback_order() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        config_revision(&fixture, &session).await,
+        before_missing,
+        "缺组请求不得写入配置或改动版本"
+    );
 
     // 全量配置保存先校验原始输入，不静默修复坏视图。
     let (_, mut config) = panel_call(

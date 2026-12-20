@@ -15,7 +15,7 @@ import {
   validateView,
   zoneOf,
 } from './sortViewCore.js';
-import { Badge, Confirm, HoverTip, Modal } from './ui';
+import { Badge, Confirm, HoverTip, Modal, useDialogFocus, useTopmostEscape } from './ui';
 
 type Zone = 'top' | 'bottom';
 type DraftItem = { uid: string; key: string; name: string; zone: Zone };
@@ -92,13 +92,15 @@ function PickerModal({
   onAdd: (items: CleanItem[], zone: Zone) => void;
   onClose: () => void;
 }) {
+  const overlayRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const allRef = useRef<HTMLInputElement>(null);
   const id = useId();
   const [query, setQuery] = useState('');
   const [zone, setZone] = useState<Zone>(defaultZone);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  useTopmostEscape(overlayRef, onClose);
+  useDialogFocus(overlayRef, dialogRef);
 
   const groups = useMemo(
     () => uniqueNameGroups(channels).filter((group) => !existingKeys.has(group.key)),
@@ -132,14 +134,6 @@ function PickerModal({
   const chosen = groups.filter((group) => selected.has(group.key));
 
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    inputRef.current?.focus();
-    return () => {
-      if (previous && previous.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, []);
-
-  useEffect(() => {
     if (allRef.current) allRef.current.indeterminate = someSelected;
   }, [someSelected]);
 
@@ -164,36 +158,6 @@ function PickerModal({
     });
   };
 
-  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-      return;
-    }
-    if (event.key !== 'Tab') return;
-    const root = dialogRef.current;
-    if (!root) return;
-    const nodes = Array.from(
-      root.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    ).filter((node) => node.offsetParent !== null);
-    if (nodes.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    const first = nodes[0];
-    const last = nodes[nodes.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-
   const confirm = () => {
     if (chosen.length === 0) return;
     onAdd(
@@ -207,11 +171,11 @@ function PickerModal({
 
   return (
     <div
+      ref={overlayRef}
       className="modal-overlay sort-view-picker-overlay"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
-      onKeyDown={onKeyDown}
     >
       <div
         ref={dialogRef}
@@ -222,13 +186,18 @@ function PickerModal({
       >
         <div className="modal-head">
           <h3>添加频道到排序视图</h3>
-          <button className="icon-btn" type="button" onClick={onClose} aria-label="关闭选择器">
+          <button
+            className="icon-btn"
+            type="button"
+            onClick={onClose}
+            title="关闭选择器"
+            aria-label="关闭选择器"
+          >
             <Icon name="close" size={15} />
           </button>
         </div>
         <div className="modal-body">
           <input
-            ref={inputRef}
             className="search sort-view-picker-search"
             type="search"
             value={query}
@@ -599,16 +568,18 @@ export function SortViewDialog({
                   key={item.uid}
                   className={`sort-view-item${draggingUid === item.uid ? ' dragging' : ''}`}
                   onDragOver={(event) => {
-                    if (draggingUid === '' || draggingUid === item.uid) return;
+                    if (draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
                   }}
                   onDrop={(event) => {
-                    if (draggingUid === '' || draggingUid === item.uid) return;
+                    if (draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    dropOnItem(draggingUid, item.uid, event.clientY > rect.top + rect.height / 2);
+                    if (draggingUid !== item.uid) {
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      dropOnItem(draggingUid, item.uid, event.clientY > rect.top + rect.height / 2);
+                    }
                     setDraggingUid('');
                   }}
                 >

@@ -135,6 +135,12 @@
 
 「探测失败下线」只在 `[health].enabled = true` 时生效。
 
+有效值按频道级 > 分组级解析（`Config::offline_on_fail_for`）。
+频道最近一次探测失败（`/api/panel/health` 的 `entries["<gid>/<cid>"].ok = false`）时，
+它不进订阅清单与「我的订阅」页。探测成功后立即恢复。
+没有探测记录（新频道、刚启动）按在线处理。
+该开关只影响清单，不拦截播放。
+
 ### 1.3.2 分组排序视图
 
 `Group.sort_view` 是可选的对象：
@@ -154,7 +160,7 @@
 | --- | --- | --- |
 | `items` | 空 | 最多 5000 项。空数组等价于没有视图 |
 | `items[].key` | — | 必填。必须等于显示名按匹配键规则生成的键。同组唯一 |
-| `items[].name` | — | 必填。非空，最多 200 字符。匹配频道当前显示名 |
+| `items[].name` | — | 必填。按匹配键规则非空，最多 200 字符。匹配频道当前显示名 |
 | `items[].zone` | `top` | `top` 或 `bottom`。`top` 时省略序列化 |
 
 匹配键规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写。其他码位逐字符比较。不做 Unicode NFC、全角折叠或 locale 转换。Rust 与前端使用同一规则，并共用 `tests/fixtures/sort-view-vectors.json`。
@@ -171,11 +177,6 @@
 
 - `Config::validate` 拒绝非法视图。写入接口在 `state.mutate` 前校验并返回 `400`。
 - `Config::normalize` 只修复加载的存储数据：空视图清为 `None`；项数超限、区不合法、名称为空或过长、键与名称不一致时丢弃整个视图；重复键保留先出现的项。修复不改基础频道数组。
-有效值按频道级 > 分组级解析（`Config::offline_on_fail_for`）。
-频道最近一次探测失败（`/api/panel/health` 的 `entries["<gid>/<cid>"].ok = false`）时，
-它不进订阅清单与「我的订阅」页。探测成功后立即恢复。
-没有探测记录（新频道、刚启动）按在线处理。
-该开关只影响清单，不拦截播放。
 
 ### 1.4 归一与并发
 

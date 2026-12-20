@@ -54,6 +54,26 @@ fn validate_sort_view(group: &Group) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 事务闭包内找不到分组时返回该错误，避免失败请求写入配置或递增版本。
+#[derive(Debug)]
+struct GroupMissing;
+
+impl std::fmt::Display for GroupMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Group not found")
+    }
+}
+
+impl std::error::Error for GroupMissing {}
+
+fn map_group_mutation(err: anyhow::Error) -> ApiError {
+    if err.downcast_ref::<GroupMissing>().is_some() {
+        ApiError::not_found("Group not found")
+    } else {
+        ApiError::internal(format!("{err:#}"))
+    }
+}
+
 /// 校验分组请求体内嵌的所有频道。
 fn validate_group_channels(group: &Group) -> Result<(), ApiError> {
     let mut seen = std::collections::HashSet::new();
@@ -227,20 +247,14 @@ pub async fn set_sort_view(
     } else {
         Some(view)
     };
-    let mut found = false;
     state
         .mutate(|config| {
-            if let Some(group) = config.group_mut(&gid) {
-                group.sort_view = next;
-                found = true;
-            }
+            let group = config.group_mut(&gid).ok_or(GroupMissing)?;
+            group.sort_view = next;
             Ok(())
         })
         .await
-        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
-    if !found {
-        return Err(ApiError::not_found("Group not found"));
-    }
+        .map_err(map_group_mutation)?;
     tracing::info!(group = %gid, "保存排序视图");
     Ok(Json(json!({ "ok": true })))
 }
@@ -251,20 +265,14 @@ pub async fn delete_sort_view(
     State(state): State<Arc<AppState>>,
     Path(gid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut found = false;
     state
         .mutate(|config| {
-            if let Some(group) = config.group_mut(&gid) {
-                group.sort_view = None;
-                found = true;
-            }
+            let group = config.group_mut(&gid).ok_or(GroupMissing)?;
+            group.sort_view = None;
             Ok(())
         })
         .await
-        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
-    if !found {
-        return Err(ApiError::not_found("Group not found"));
-    }
+        .map_err(map_group_mutation)?;
     tracing::info!(group = %gid, "删除排序视图");
     Ok(Json(json!({ "ok": true })))
 }

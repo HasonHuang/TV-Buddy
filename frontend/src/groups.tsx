@@ -3170,7 +3170,6 @@ export function GroupsPage({
             await load();
             setSortViewGroup(null);
             ok(message);
-            window.dispatchEvent(new Event('tv-buddy:quality-changed'));
           }}
           onError={(message) => err(message)}
           onDirtyChange={onDirtyChange}

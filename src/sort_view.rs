@@ -63,8 +63,8 @@ pub fn validate(view: &SortView) -> anyhow::Result<()> {
     let mut seen = HashSet::new();
     for (index, view_item) in view.items.iter().enumerate() {
         let label = format!("第 {} 项", index + 1);
-        let name = view_item.name.trim();
-        if name.is_empty() {
+        let expected = key(&view_item.name);
+        if expected.is_empty() {
             bail!("{label} 的显示名不能为空");
         }
         if view_item.name.chars().count() > MAX_NAME_CHARS {
@@ -72,10 +72,6 @@ pub fn validate(view: &SortView) -> anyhow::Result<()> {
         }
         if view_item.zone != "top" && view_item.zone != "bottom" {
             bail!("{label} 的区必须是 top 或 bottom");
-        }
-        let expected = key(&view_item.name);
-        if expected.is_empty() {
-            bail!("{label} 的匹配键不能为空");
         }
         if view_item.key != expected {
             bail!("{label} 的匹配键与显示名不一致");
@@ -345,6 +341,19 @@ mod tests {
             zone: "top".into(),
         });
         assert!(validate(&view).is_err());
+
+        let blank = SortView {
+            items: vec![item(" \t\n", "top")],
+        };
+        assert!(validate(&blank).is_err(), "纯 ASCII 空白显示名应拒绝");
+        let full_width = SortView {
+            items: vec![item("\u{3000}", "top")],
+        };
+        assert!(validate(&full_width).is_ok(), "非 ASCII 空白按匹配键保留");
+        let nel = SortView {
+            items: vec![item("\u{85}", "top")],
+        };
+        assert!(validate(&nel).is_ok(), "U+0085 与匹配键规则一致");
     }
 
     #[test]

@@ -88,4 +88,7 @@ test('前端校验与后端规则一致', () => {
     validateView({ items: [makeViewItem('A'), makeViewItem('a')] }),
     /重复/,
   );
+  assert.match(validateView({ items: [makeViewItem(' \t\n')] }), /显示名/);
+  assert.equal(validateView({ items: [makeViewItem('　')] }), '', '全角空格按键规则保留');
+  assert.equal(validateView({ items: [makeViewItem('\u0085')] }), '', 'U+0085 按键规则保留');
 });

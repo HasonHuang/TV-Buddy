@@ -196,13 +196,21 @@ export function PageHead({
   );
 }
 
+function isTopmostOverlay(overlay: HTMLElement | null): boolean {
+  if (!overlay) return false;
+  const overlays = document.querySelectorAll('.modal-overlay');
+  return overlays[overlays.length - 1] === overlay;
+}
+
 /** 只在最上层遮罩响应 Esc。嵌套弹窗按 Esc 时只关最里面一层。 */
-function useTopmostEscape(overlay: React.RefObject<HTMLDivElement | null>, onClose: () => void) {
+export function useTopmostEscape(
+  overlay: React.RefObject<HTMLDivElement | null>,
+  onClose: () => void,
+) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      const overlays = document.querySelectorAll('.modal-overlay');
-      if (overlays[overlays.length - 1] !== overlay.current) return;
+      if (!isTopmostOverlay(overlay.current)) return;
       onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -219,8 +227,11 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
-/** 弹窗打开时聚焦内部控件，Tab 留在弹窗内，关闭后恢复焦点。 */
-function useDialogFocus(dialog: React.RefObject<HTMLDivElement | null>) {
+/** 弹窗打开时聚焦内部控件，Tab 留在最上层弹窗内，关闭后恢复焦点。 */
+export function useDialogFocus(
+  overlay: React.RefObject<HTMLDivElement | null>,
+  dialog: React.RefObject<HTMLDivElement | null>,
+) {
   useEffect(() => {
     const root = dialog.current;
     if (!root) return;
@@ -235,6 +246,7 @@ function useDialogFocus(dialog: React.RefObject<HTMLDivElement | null>) {
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Tab') return;
+      if (!isTopmostOverlay(overlay.current)) return;
       const nodes = focusables();
       if (nodes.length === 0) {
         event.preventDefault();
@@ -255,12 +267,12 @@ function useDialogFocus(dialog: React.RefObject<HTMLDivElement | null>) {
         nodes[0].focus();
       }
     };
-    root.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
-      root.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown);
       if (previous && previous.isConnected) previous.focus({ preventScroll: true });
     };
-  }, [dialog]);
+  }, [overlay, dialog]);
 }
 
 /** 弹窗壳。遮罩点击与 Esc 都能关闭。 */
@@ -280,7 +292,7 @@ export function Modal({
   const overlay = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   useTopmostEscape(overlay, onClose);
-  useDialogFocus(dialog);
+  useDialogFocus(overlay, dialog);
 
   return (
     <div ref={overlay} className="modal-overlay" onClick={onClose}>
@@ -295,7 +307,7 @@ export function Modal({
       >
         <div className="modal-head">
           <h3>{title}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label="关闭">
+          <button className="icon-btn" type="button" onClick={onClose} title="关闭" aria-label="关闭">
             <Icon name="close" size={15} />
           </button>
         </div>

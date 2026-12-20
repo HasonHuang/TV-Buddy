@@ -224,11 +224,11 @@ export function validateView(view) {
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     const label = `第 ${index + 1} 项`;
-    if (!item || typeof item.name !== 'string' || item.name.trim() === '') return `${label} 的显示名不能为空`;
+    if (!item || typeof item.name !== 'string') return `${label} 的显示名不能为空`;
+    const expected = sortKey(item.name);
+    if (expected === '') return `${label} 的显示名不能为空`;
     if ([...item.name].length > 200) return `${label} 的名称不能超过 200 字符`;
     if (item.zone !== 'top' && item.zone !== 'bottom') return `${label} 的区必须是 top 或 bottom`;
-    const expected = sortKey(item.name);
-    if (expected === '') return `${label} 的匹配键不能为空`;
     if (item.key !== expected) return `${label} 的匹配键与显示名不一致`;
     if (seen.has(item.key)) return `${label} 的匹配键重复: ${item.key}`;
     seen.add(item.key);
