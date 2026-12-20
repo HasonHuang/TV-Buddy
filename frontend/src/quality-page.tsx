@@ -4,7 +4,7 @@
  * 结果页与来源页在后续任务补齐筛选与操作，这里先给出可读视图。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 
 import {
   api,
@@ -49,6 +49,7 @@ import {
 } from './ui';
 
 type Tab = 'overview' | 'rules' | 'results' | 'sources';
+type RulesFocus = 'cache';
 type Cfg = Record<string, unknown>;
 
 const TABS: [Tab, string][] = [
@@ -199,6 +200,25 @@ function presetSummary(values: Record<string, string | number | boolean>): strin
     channelLimit > 0 ? `频道上限 ${channelLimit}` : '频道不限',
     values['quality.ffprobe'] ? 'ffprobe 开' : 'ffprobe 关',
   ];
+}
+
+/** 检测缓存的草稿状态说明。 */
+function cacheSummaryText(
+  qualityEnabled: boolean,
+  queueEnabled: boolean,
+  cacheEnabled: boolean,
+  cacheTtl: number,
+  cacheMaxEntries: number,
+): string {
+  if (!qualityEnabled) return '质量校验已关闭，检测缓存不生效。';
+  if (!queueEnabled) return '队列准入已关闭（回退旧引擎），检测缓存不生效。';
+  if (!cacheEnabled) {
+    return '检测缓存已关闭：不复用进程内缓存。成功缓存与最大条目不可用，已填值保留。';
+  }
+  if (cacheTtl <= 0) {
+    return '成功缓存为 0：检测缓存不保存结果，最大条目不可用。已填值保留。';
+  }
+  return `当前生效：成功结果复用 ${cacheTtl} 秒，最多 ${cacheMaxEntries} 条。`;
 }
 
 function resultActionText(item: QualityResult): string {
@@ -365,7 +385,7 @@ const OVERRIDE_LABEL: Record<string, string> = {
   min_resolution: '最低分辨率',
   max_resolution: '最高分辨率',
   resolution_speed_map: '分辨率速率表',
-  host_cache: 'Host 缓存',
+  host_cache: '同 Host 测速复用',
   stale_keep_secs: '失败宽限',
 };
 
@@ -537,7 +557,7 @@ function overrideValueText(key: string, value: unknown): string {
       return `分辨率速率表 ${map.map(([label, speed]) => `${label}=${speed}`).join(' ')}`;
     }
     case 'host_cache':
-      return `Host 缓存 ${value === false ? '关' : '开'}`;
+      return `同 Host 测速复用 ${value === false ? '关' : '开'}`;
     case 'stale_keep_secs':
       return `失败宽限 ${String(value)} 秒`;
     default:
@@ -1096,12 +1116,14 @@ function OverviewTab({
   status,
   onRun,
   onOpenRules,
+  onOpenCache,
   onOpenSources,
   onOpenResults,
 }: {
   status: QualityStatus | null;
   onRun: () => void;
   onOpenRules: () => void;
+  onOpenCache: () => void;
   onOpenSources: () => void;
   onOpenResults: (params?: Partial<QualityRoute>) => void;
 }) {
@@ -1445,7 +1467,7 @@ function OverviewTab({
               缓存只在内存，进程重启后清空。当前代次 {status.cache.epoch}。
             </div>
             <div className="quality-card-foot">
-              <button type="button" className="ghost" onClick={onOpenRules}>
+              <button type="button" className="ghost" onClick={onOpenCache}>
                 调整缓存
               </button>
             </div>
@@ -1459,16 +1481,25 @@ function OverviewTab({
 /** 规则标签。 */
 function RulesTab({
   status,
+  focus,
+  onFocusDone,
+  onOpenOverview,
   onSaved,
   onQueued,
   onDirtyChange,
 }: {
   status: QualityStatus | null;
+  focus: RulesFocus | null;
+  onFocusDone: () => void;
+  onOpenOverview: () => void;
   onSaved: () => void;
   onQueued: () => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const { node, ok, err } = useToast();
+  const summaryId = useId();
+  const cacheCardRef = useRef<HTMLDivElement | null>(null);
+  const cacheTitleRef = useRef<HTMLHeadingElement | null>(null);
   const [draft, setDraft] = useState<Cfg | null>(null);
   const [original, setOriginal] = useState<Cfg | null>(null);
   /** 首次读取配置；失败时保留重试入口。 */
@@ -1507,6 +1538,22 @@ function RulesTab({
 
   // 离开规则页时清掉脏标记。切页确认由页面容器处理。
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
+
+  const cacheReady = !loading && draft !== null;
+
+  // 从概览「调整缓存」进入时，等配置加载完成再定位到缓存卡片。
+  useEffect(() => {
+    if (focus !== 'cache' || !cacheReady) return;
+    const card = cacheCardRef.current;
+    if (!card) return;
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    card.scrollIntoView({
+      block: 'start',
+      behavior: reduce ? 'auto' : 'smooth',
+    });
+    cacheTitleRef.current?.focus({ preventScroll: true });
+    onFocusDone();
+  }, [focus, cacheReady, onFocusDone]);
 
   const update = (path: string, value: unknown) => {
     setSelectedPreset('');
@@ -1724,6 +1771,9 @@ function RulesTab({
           : configuredProbe;
   const cacheEnabled = asBool(draft, 'quality.probe_cache_enabled');
   const cacheTtl = asNumber(draft, 'quality.probe_cache_ttl_secs');
+  const cacheMaxEntries = asNumber(draft, 'quality.probe_cache_max_entries');
+  const qualityEnabled = asBool(draft, 'quality.enabled');
+  const queueEnabled = asBool(draft, 'quality.queue_enabled');
   const probeHint =
     configuredProbe === 'full' && !ffprobeEnabled
       ? '实际档位：测速（ffprobe 未启用）'
@@ -1934,44 +1984,6 @@ function RulesTab({
             />
           </Field>
           <Field
-            label="检测缓存"
-            tip="只合并短时间内重复的探测，不替代定期检测。缓存只在内存。失败判定不复用缓存。"
-          >
-            <Switch
-              checked={cacheEnabled}
-              onChange={(next) => update('quality.probe_cache_enabled', next)}
-              label="检测缓存"
-            />
-          </Field>
-          <Field
-            label="成功缓存"
-            tip="通过判定的测量可复用的时长；0 表示关闭缓存。"
-            hint="秒，0–600"
-          >
-            <NumberInput
-              ariaLabel="成功缓存"
-              min={0}
-              max={600}
-              value={cacheTtl}
-              disabled={!cacheEnabled}
-              onChange={(value) => update('quality.probe_cache_ttl_secs', value)}
-            />
-          </Field>
-          <Field
-            label="最大条目"
-            tip="进程内缓存条目上限；超出时按最近最少使用淘汰。"
-            hint="16–16384"
-          >
-            <NumberInput
-              ariaLabel="最大条目"
-              min={16}
-              max={16384}
-              value={asNumber(draft, 'quality.probe_cache_max_entries')}
-              disabled={!cacheEnabled || cacheTtl <= 0}
-              onChange={(value) => update('quality.probe_cache_max_entries', value)}
-            />
-          </Field>
-          <Field
             label="单轮流量预算"
             tip="一轮最多下载多少 MB。接近上限时停止本轮，剩余频道留到下一轮。"
             hint="MB，0 = 不限制"
@@ -2057,6 +2069,77 @@ function RulesTab({
           </div>
         ) : null}
       </div>
+      <div className="card" id="quality-cache-card" ref={cacheCardRef}>
+        <div className="card-head">
+          <div className="card-head-text">
+            <h2 id="quality-cache-title" ref={cacheTitleRef} tabIndex={-1}>
+              检测缓存
+            </h2>
+            <span className="muted">
+              按完整 URL 与探测条件缓存完整测量；命中后按当前规则重新判定。只在内存中，保存后立即生效
+            </span>
+          </div>
+          <div className="card-actions">
+            <button type="button" className="ghost" onClick={onOpenOverview}>
+              查看缓存统计
+            </button>
+          </div>
+        </div>
+        <div className="fields">
+          <Field
+            label="检测缓存"
+            tip="合并短时间内重复的探测，不替代定期检测。失败判定不复用。"
+          >
+            <Switch
+              checked={cacheEnabled}
+              onChange={(next) => update('quality.probe_cache_enabled', next)}
+              label="检测缓存"
+            />
+          </Field>
+          <Field
+            label="成功缓存"
+            tip="通过判定的测量结果可复用的时长。0 表示不保存结果。"
+            hint="秒，0–600；0 = 不复用"
+          >
+            <NumberInput
+              ariaLabel="成功缓存"
+              min={0}
+              max={600}
+              value={cacheTtl}
+              disabled={!cacheEnabled}
+              describedBy={summaryId}
+              onChange={(value) => update('quality.probe_cache_ttl_secs', value)}
+            />
+          </Field>
+          <Field
+            label="最大条目"
+            tip="进程内缓存条目上限。超出时按最近最少使用淘汰。"
+            hint="16–16384"
+          >
+            <NumberInput
+              ariaLabel="最大条目"
+              min={16}
+              max={16384}
+              value={cacheMaxEntries}
+              disabled={!cacheEnabled || cacheTtl <= 0}
+              describedBy={summaryId}
+              onChange={(value) => update('quality.probe_cache_max_entries', value)}
+            />
+          </Field>
+        </div>
+        <div className="hint" id={summaryId}>
+          {cacheSummaryText(
+            qualityEnabled,
+            queueEnabled,
+            cacheEnabled,
+            cacheTtl,
+            cacheMaxEntries,
+          )}
+        </div>
+        <div className="hint">
+          失败判定不复用；进程重启后清空。手动校验默认忽略缓存。
+        </div>
+      </div>
       <div className="card quality-rules-card">
         <div className="card-head">
           <div className="card-head-text">
@@ -2122,13 +2205,6 @@ function RulesTab({
               value={asText(draft, 'quality.rules.max_resolution')}
               onChange={(event) => update('quality.rules.max_resolution', event.target.value)}
               placeholder="3840x2160"
-            />
-          </Field>
-          <Field label="Host 缓存" tip="复用同一 Host 的成功测速，减少重复下载。">
-            <Switch
-              checked={asBool(draft, 'quality.rules.host_cache')}
-              onChange={(next) => update('quality.rules.host_cache', next)}
-              label="Host 缓存"
             />
           </Field>
           <Field
@@ -2207,6 +2283,17 @@ function RulesTab({
             </button>
           </Field>
           <h3 className="quality-section-title">其他</h3>
+          <Field
+            label="同 Host 测速复用"
+            tip="同 Host（scheme/host/port、账号、档位、分辨率上限、请求头与代理相同）复用首个成功测速的速率与延迟。路径不同的资源也会共享，差异可能很大，仅作单轮启发式加速。"
+            hint="仅本轮运行内生效；完整档启用 ffprobe 或 DASH 回退时不生效。默认关闭。"
+          >
+            <Switch
+              checked={asBool(draft, 'quality.rules.host_cache')}
+              onChange={(next) => update('quality.rules.host_cache', next)}
+              label="同 Host 测速复用"
+            />
+          </Field>
           <Field
             label="手工频道隐藏宽限"
             tip="只对参与质量检测且开启失败隐藏的手工频道生效。失败后超过该时长才从订阅隐藏。同步源频道立即移出。"
@@ -3635,10 +3722,13 @@ export function QualityPage({
   const [confirmRun, setConfirmRun] = useState(false);
   const [runBypassCache, setRunBypassCache] = useState(true);
   const [rulesDirty, setRulesDirty] = useState(false);
+  const [rulesFocus, setRulesFocus] = useState<RulesFocus | null>(null);
   const [pendingRoute, setPendingRoute] = useState<QualityRoute | null>(null);
   const rulesDirtyRef = useRef(false);
   const tabRef = useRef(tab);
   const routeRef = useRef(route);
+
+  const clearRulesFocus = useCallback(() => setRulesFocus(null), []);
 
   const markRulesDirty = useCallback((dirty: boolean) => {
     rulesDirtyRef.current = dirty;
@@ -3658,27 +3748,34 @@ export function QualityPage({
     onDirtyChange?.(rulesDirty);
   }, [onDirtyChange, rulesDirty]);
 
-  const applyRoute = useCallback((next: QualityRoute) => {
-    tabRef.current = next.tab;
-    routeRef.current = next;
-    setRoute(next);
-    setTab(next.tab);
-    const target = routeHash(next);
-    if (window.location.hash !== target) {
-      window.history.replaceState(null, '', target);
-    }
-  }, []);
+  const applyRoute = useCallback(
+    (next: QualityRoute, focus: RulesFocus | null = null) => {
+      tabRef.current = next.tab;
+      routeRef.current = next;
+      setRoute(next);
+      setTab(next.tab);
+      setRulesFocus(next.tab === 'rules' ? focus : null);
+      const target = routeHash(next);
+      if (window.location.hash !== target) {
+        window.history.replaceState(null, '', target);
+      }
+    },
+    [],
+  );
 
   /** 切标签。规则页有未保存修改时先确认。 */
   const requestTab = useCallback(
-    (next: Tab) => {
-      if (next === tabRef.current) return;
+    (next: Tab, focus: RulesFocus | null = null) => {
+      if (next === tabRef.current) {
+        if (next === 'rules' && focus) setRulesFocus(focus);
+        return;
+      }
       const nextRoute = emptyRoute(next);
       if (tabRef.current === 'rules' && rulesDirtyRef.current) {
         setPendingRoute(nextRoute);
         return;
       }
-      applyRoute(nextRoute);
+      applyRoute(nextRoute, next === 'rules' ? focus : null);
     },
     [applyRoute],
   );
@@ -3722,6 +3819,7 @@ export function QualityPage({
       }
       setRoute(next);
       setTab(next.tab);
+      setRulesFocus(null);
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -3917,6 +4015,7 @@ export function QualityPage({
             status={status}
             onRun={openRunConfirm}
             onOpenRules={() => requestTab('rules')}
+            onOpenCache={() => requestTab('rules', 'cache')}
             onOpenSources={() => requestTab('sources')}
             onOpenResults={openResults}
           />
@@ -3924,6 +4023,9 @@ export function QualityPage({
         {tab === 'rules' && (
           <RulesTab
             status={status}
+            focus={rulesFocus}
+            onFocusDone={clearRulesFocus}
+            onOpenOverview={() => requestTab('overview')}
             onSaved={() => void load()}
             onQueued={() => void load()}
             onDirtyChange={markRulesDirty}
