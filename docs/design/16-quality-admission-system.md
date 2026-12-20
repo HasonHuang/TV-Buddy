@@ -285,6 +285,7 @@ CREATE TABLE IF NOT EXISTS quality_meta (
 - 周期与手动校验使用同一套 headers 与代理回退，避免门控准入后直连复测。
 - 新候选 `probe_error`：不准入。
 - URL 变化 `probe_error`：暂停同步，保留原频道与原地址。
+- 上游返回非 HLS 清单正文（如 HTTP 200 HTML 错误页）：按普通失败处理，不属于 `probe_error`。已准入同步频道移出，新候选拒绝，URL 变化按新地址判定。
 
 ### 5.3 周期与手动校验
 
@@ -639,7 +640,8 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 - 同步门控准入。
 - 已准入失败立即移出。
-- `probe_error` 不移出。
+- 内部 `probe_error` 不移出。
+- 上游返回非 HLS 响应按失败移出。
 - 安全阀触发与关闭。
 - 源停用保留/移出。
 - 源删除保留为本地/随源删除。

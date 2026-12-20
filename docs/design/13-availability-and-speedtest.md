@@ -465,7 +465,7 @@ effective.enabled =
 | 结果 | 含义 | 默认是否隐藏 |
 | --- | --- | --- |
 | `pass` | 全部规则通过 | 否 |
-| `unreachable` | 连接失败、非 2xx、正文为空、超时 | 是。宽限后隐藏 |
+| `unreachable` | 连接失败、非 2xx、正文为空、超时、HTTP 200 但响应不是有效 HLS 清单 | 是。宽限后隐藏 |
 | `speed_low` | 速率低于阈值 | 是 |
 | `resolution_low` | 分辨率低于下限 | 是 |
 | `resolution_high` | 分辨率高于上限 | 是 |
@@ -474,7 +474,7 @@ effective.enabled =
 | `track_missing` | 缺少要求的视频或音频轨道 | 是 |
 | `ip_mismatch` | 协议族不符合要求 | 是 |
 | `ad` | 识别为短循环或广告占位 | 是 |
-| `probe_error` | 探测程序错误、清单解析失败 | **否**。按未知处理 |
+| `probe_error` | 探测程序错误、解析脚本失败、不支持的探测格式、有效清单的结构解析失败 | **否**。按未知处理 |
 | `unknown` | 没有结果或结果已过期 | 否 |
 
 补充规则：
@@ -568,6 +568,13 @@ effective.enabled =
 - URL 含 `.m3u8`。
 - `Content-Type` 含 `application/x-mpegurl`、`application/vnd.apple.mpegurl`、`audio/mpegurl`、`audio/x-mpegurl`。
 - 正文以 `#EXTM3U` 开头。
+
+响应校验：
+
+- 按 HLS 处理时，正文必须以 `#EXTM3U` 开头。允许 UTF-8 BOM 与前导空白。
+- 正文不符合时，记 `unreachable`。例如 HTTP 200 的 HTML 错误页或空正文。
+- 主清单中的变体响应同样校验。变体 HTTP 非 2xx 或正文不是有效 HLS 清单时，记 `unreachable`。
+- 正文以 `#EXTM3U` 开头但缺少可用结构时，仍按各节约定记 `probe_error`。例如主清单没有变体、媒体清单没有切片、切片全部失败。
 
 主清单：
 
@@ -709,8 +716,9 @@ delay_ms  = 首字节时间 - 请求开始时间
 | HTTP 4xx / 5xx | `unreachable` |
 | 首字节超时 | `unreachable` |
 | 正文为空 | `unreachable` |
-| 清单格式错误 | `probe_error` |
-| 清单没有切片 | `probe_error` |
+| 响应不是有效 HLS 清单（非 `#EXTM3U`、空正文、HTML 错误页） | `unreachable` |
+| 变体 HTTP 4xx / 5xx 或变体响应不是有效 HLS 清单 | `unreachable` |
+| 有效清单但没有切片 | `probe_error` |
 | `ffprobe` 失败或超时 | 分辨率保持未知。使用兜底速率。不记 `probe_error` |
 | 解析脚本失败 | `probe_error` |
 | 达到阈值但未通过 | 对应阈值原因 |
@@ -1435,7 +1443,8 @@ limit_by_count  = max_channels_per_run（0 表示不限）
 | 404 / 连接拒绝 | `unreachable`。 |
 | 重定向链 | 跟随到最终地址。超过上限 → `probe_error`。 |
 | 空正文 | `unreachable`。 |
-| 损坏的 m3u8 | `probe_error`，不隐藏。 |
+| 响应 200 但正文不是 HLS 清单（如 HTML 错误页） | `unreachable`，按失败处理。 |
+| 有效 HLS 清单但切片全部失败 | `probe_error`，不隐藏。 |
 | 短循环广告清单 | `ad`。 |
 | 无清单的连续流 | 按采样测速。 |
 | `ffprobe` 缺失 | 仍可判定，分辨率保持未知，使用兜底速率。 |

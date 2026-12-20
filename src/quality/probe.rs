@@ -236,10 +236,16 @@ enum ProbeBody {
     Stream { bytes: u64, elapsed: Duration },
 }
 
+fn strip_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+fn is_hls_playlist(text: &str) -> bool {
+    strip_bom(text).trim_start().starts_with("#EXTM3U")
+}
+
 fn starts_hls(chunk: &[u8]) -> bool {
-    String::from_utf8_lossy(chunk)
-        .trim_start()
-        .starts_with("#EXTM3U")
+    is_hls_playlist(&String::from_utf8_lossy(chunk))
 }
 
 /// 读首块判定 HLS。HLS 保留正文到清单上限；连续流只累计字节数。
@@ -642,7 +648,19 @@ pub async fn probe(
     };
     total_bytes = total_bytes.saturating_add(body.len() as u64);
 
-    let body_text = String::from_utf8_lossy(&body);
+    let body_cow = String::from_utf8_lossy(&body);
+    if !is_hls_playlist(&body_cow) {
+        measurement.reachable = false;
+        measurement.error = Some("响应不是有效 HLS 清单".to_string());
+        return ProbeOutput {
+            measurement,
+            bytes: total_bytes,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
+        };
+    }
+    let body_text = strip_bom(&body_cow).to_string();
+    drop(body_cow);
 
     let (media_url, media_body, variant_width, variant_height) = if body_text
         .contains("#EXT-X-STREAM-INF")
@@ -663,7 +681,8 @@ pub async fn probe(
         let response = match request.send().await {
             Ok(response) if response.status().is_success() => response,
             Ok(response) => {
-                measurement = probe_error(format!("变体 HTTP {}", response.status()), true);
+                measurement.reachable = false;
+                measurement.error = Some(format!("变体 HTTP {}", response.status()));
                 return ProbeOutput {
                     measurement,
                     bytes: total_bytes,
@@ -702,9 +721,20 @@ pub async fn probe(
             }
         };
         total_bytes = total_bytes.saturating_add(media.len() as u64);
+        let media_text = strip_bom(&String::from_utf8_lossy(&media)).to_string();
+        if !is_hls_playlist(&media_text) {
+            measurement.reachable = false;
+            measurement.error = Some("变体响应不是有效 HLS 清单".to_string());
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+            };
+        }
         (
             variant.url.clone(),
-            String::from_utf8_lossy(&media).to_string(),
+            media_text,
             variant.width,
             variant.height,
         )
@@ -1024,6 +1054,180 @@ high/index.m3u8\n";
         .await;
         assert!(!out.measurement.reachable);
         assert!(out.measurement.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_marks_non_hls_playlist_response_unreachable() {
+        for mode in [ProbeMode::Playlist, ProbeMode::Speed] {
+            let url = serve_once(
+                "/live.m3u8",
+                "text/html; charset=UTF-8",
+                "sign error".to_string(),
+                "200 OK",
+            )
+            .await;
+            let client = reqwest::Client::new();
+            let out = probe(
+                &client,
+                &url,
+                &[],
+                mode,
+                None,
+                &ProbeLimits::for_test(),
+                &ProbeGates::unlimited(),
+            )
+            .await;
+            assert!(!out.measurement.reachable, "{mode:?} 应判不可达");
+            assert!(!out.measurement.probe_error, "{mode:?} 不得判探测错误");
+            assert_eq!(
+                out.measurement.error.as_deref(),
+                Some("响应不是有效 HLS 清单")
+            );
+        }
+    }
+
+    #[test]
+    fn hls_playlist_check_allows_bom_and_leading_whitespace() {
+        assert!(is_hls_playlist("#EXTM3U\n"));
+        assert!(is_hls_playlist("\u{feff}#EXTM3U\n"));
+        assert!(is_hls_playlist("  \n#EXTM3U\n"));
+        assert!(!is_hls_playlist("sign error"));
+        assert!(!is_hls_playlist(""));
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_playlist_with_bom() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (mime, payload): (&str, Vec<u8>) = if request.starts_with("GET /live.m3u8 ") {
+                    (
+                        "application/vnd.apple.mpegurl",
+                        "\u{feff}#EXTM3U\n#EXTINF:1,\nseg1\n#EXTINF:1,\nseg2\n"
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                } else {
+                    let mut segment = vec![0u8; 512];
+                    segment[0] = 0x47;
+                    segment[188] = 0x47;
+                    segment[376] = 0x47;
+                    ("video/mp2t", segment)
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error);
+        assert!(out.measurement.speed_mib.is_some());
+    }
+
+    async fn serve_master_with_variant(
+        variant_status: &'static str,
+        variant_mime: &'static str,
+        variant_body: &'static str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (status, mime, payload) = if request.starts_with("GET /master.m3u8 ") {
+                    (
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8\n",
+                    )
+                } else {
+                    (variant_status, variant_mime, variant_body)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/master.m3u8")
+    }
+
+    #[tokio::test]
+    async fn probe_marks_variant_http_error_unreachable() {
+        let url = serve_master_with_variant("404 Not Found", "text/plain", "").await;
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &url,
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable);
+        assert!(!out.measurement.probe_error);
+        assert!(out
+            .measurement
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("变体 HTTP 404")));
+    }
+
+    #[tokio::test]
+    async fn probe_marks_variant_non_hls_response_unreachable() {
+        let url = serve_master_with_variant("200 OK", "text/html", "sign error").await;
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &url,
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable);
+        assert!(!out.measurement.probe_error);
+        assert_eq!(
+            out.measurement.error.as_deref(),
+            Some("变体响应不是有效 HLS 清单")
+        );
     }
 
     #[tokio::test]

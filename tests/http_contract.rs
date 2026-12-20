@@ -326,6 +326,7 @@ async fn upstream_file(
         "live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "gate-live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "badseg.m3u8" => ("application/vnd.apple.mpegurl", BADSEG.as_bytes()),
+        "sign-error.m3u8" => ("text/html; charset=UTF-8", b"sign error"),
         "master.m3u8" => ("application/vnd.apple.mpegurl", MASTER.as_bytes()),
         "v0/index.m3u8" => ("application/vnd.apple.mpegurl", VARIANT.as_bytes()),
         "seg1.ts" | "seg2.ts" | "v0/v1.ts" => ("video/mp2t", SEGMENT),
@@ -9906,6 +9907,70 @@ async fn admitted_failure_is_removed_by_engine() {
         .expect("结果")
         .expect("存在");
     assert_eq!(item.action, "removed");
+}
+
+#[tokio::test]
+async fn non_hls_playlist_response_is_removed_by_engine() {
+    let extra = r#"{
+        "quality": { "enabled": true, "probe_mode": "playlist", "max_channels_per_run": 10 },
+        "playlist": { "sources": [{
+            "id": "src", "name": "源", "mode": "sync", "enabled": true,
+            "url": "{upstream}/noop.m3u8"
+        }] },
+        "groups": [{
+            "id": "sign", "name": "错误页组", "mode": "proxy", "access": "public",
+            "origin": "sync", "source_id": "src",
+            "channels": [{
+                "id": "sign", "name": "错误页频道", "url": "{upstream}/sign-error.m3u8",
+                "source_id": "src", "source_key": "sign"
+            }]
+        }]
+    }"#;
+    let fixture = fixture_with_extra(extra).await;
+    fixture
+        .state
+        .quality_store
+        .upsert(&tv_buddy::quality::store::QualityResult {
+            key: "sync:src:sign".into(),
+            scope: "sync".into(),
+            source_id: "src".into(),
+            source_key: "sign".into(),
+            gid: "sign".into(),
+            cid: "sign".into(),
+            name: "错误页频道".into(),
+            target_group: "错误页组".into(),
+            action: "admitted".into(),
+            reason: "pass".into(),
+            ok: true,
+            ..Default::default()
+        })
+        .expect("写结果");
+    let summary = tv_buddy::quality::engine::run(
+        &fixture.state,
+        tv_buddy::quality::engine::RunSpec {
+            run_id: "q-non-hls".into(),
+            trigger: tv_buddy::quality::engine::RunTrigger::Manual,
+            scope: tv_buddy::quality::state::RunScope::All,
+            measure_only: false,
+        },
+    )
+    .await
+    .expect("运行");
+    assert_eq!(summary.removed, 1);
+    assert_eq!(summary.skipped, 0);
+    assert!(fixture
+        .state
+        .snapshot()
+        .group("sign")
+        .is_some_and(|group| group.channels.is_empty()));
+    let item = fixture
+        .state
+        .quality_store
+        .get("sync:src:sign")
+        .expect("结果")
+        .expect("存在");
+    assert_eq!(item.action, "removed");
+    assert_eq!(item.reason, "unreachable");
 }
 
 #[tokio::test]
