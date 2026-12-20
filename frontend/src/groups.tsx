@@ -29,6 +29,8 @@ import { QualityBadges, qualityCounts } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
 import { ScriptManagerModal } from './scripts';
+import { SortViewDialog } from './sort-view';
+import { activeView, projectChannels, summarizeView } from './sortViewCore.js';
 import {
   Badge,
   Card,
@@ -59,6 +61,8 @@ export type Channel = {
   source_key?: string;
   /** 跟随来源字段。缺失按 true 处理。 */
   sync_follow?: boolean;
+  /** 上游原名。排序视图按当前显示名匹配，不直接使用它。 */
+  source_name?: string;
   /** 本地回看（`常驻` 徽章的来源）。 */
   livestream?: boolean;
   /** 手工频道失败隐藏；缺省继承分组。关闭即免检。 */
@@ -68,6 +72,17 @@ export type Channel = {
   /** DASH 轨道选择；空数组 = 全轨道（`全轨道` 徽章的来源）。 */
   selected_tracks?: string[];
   [key: string]: unknown;
+};
+
+export type SortViewItem = {
+  key: string;
+  name: string;
+  /** `top`（默认）或 `bottom`。 */
+  zone?: string;
+};
+
+export type SortView = {
+  items?: SortViewItem[];
 };
 
 export type Group = {
@@ -85,6 +100,8 @@ export type Group = {
   /** 质量检测覆盖。`enabled` 为 `false` 时免检。 */
   quality?: QualityOverrideLike | null;
   channels?: Channel[];
+  /** 排序视图。只保存名称项与区，不改变基础频道顺序。 */
+  sort_view?: SortView | null;
   [key: string]: unknown;
 };
 
@@ -623,7 +640,11 @@ function NetworkBlock({
   );
 }
 
-export function GroupsPage() {
+export function GroupsPage({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void;
+} = {}) {
   const { node, ok, err } = useToast();
   const [groups, setGroups] = useState<Group[]>([]);
   /** 首次加载。已有数据后的刷新沿用列表，不切回加载占位。 */
@@ -647,6 +668,7 @@ export function GroupsPage() {
     prefetch: PrefetchForm;
     isNew: boolean;
   } | null>(null);
+  const [sortViewGroup, setSortViewGroup] = useState<Group | null>(null);
   const [confirmBatch, setConfirmBatch] = useState(false);
   const [removing, setRemoving] = useState<
     {
@@ -1502,6 +1524,52 @@ export function GroupsPage() {
     { value: '', label: '全部访问范围' },
     ...ACCESS.map((item) => ({ value: item.value, label: item.label })),
   ];
+  /** 每个分组按排序视图派生出的显示顺序、角色与数量。输入始终是基础频道。 */
+  const derivedViews = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        channels: Channel[];
+        roles: Map<string, 'top' | 'bottom' | 'remainder'>;
+        hasView: boolean;
+        summary: {
+          matchedChannels: number;
+          remainderChannels: number;
+          unmatchedItems: number;
+          totalChannels: number;
+          itemCount: number;
+        } | null;
+      }
+    >();
+    for (const group of groups) {
+      const raw = group.channels ?? [];
+      const view = activeView(group);
+      if (!view) {
+        map.set(group.id, { channels: raw, roles: new Map(), hasView: false, summary: null });
+        continue;
+      }
+      const projection = projectChannels(raw, view);
+      const roles = new Map<string, 'top' | 'bottom' | 'remainder'>();
+      for (const entry of projection.ordered) {
+        roles.set(entry.channel.id, entry.role);
+      }
+      const summary = summarizeView(raw, view);
+      map.set(group.id, {
+        channels: projection.ordered.map((entry) => entry.channel),
+        roles,
+        hasView: true,
+        summary: {
+          matchedChannels: summary.matchedChannels,
+          remainderChannels: summary.remainderChannels,
+          unmatchedItems: summary.unmatchedItems,
+          totalChannels: summary.totalChannels,
+          itemCount: summary.items.length,
+        },
+      });
+    }
+    return map;
+  }, [groups]);
+
   /** 先按分组与访问范围过滤分组，再按关键字过滤组内频道。
    *
    * 关键字生效时，组内只保留命中的频道；没有命中频道的分组不显示。
@@ -1511,7 +1579,9 @@ export function GroupsPage() {
     .filter((group) => accessFilter === '' || group.access === accessFilter)
     .map((group) => ({
       group,
-      channels: (group.channels ?? []).filter(matchesChannel),
+      channels: (derivedViews.get(group.id)?.channels ?? group.channels ?? []).filter(
+        matchesChannel,
+      ),
     }))
     .filter((item) => needle === '' || item.channels.length > 0);
   /** 全部频道数，含折叠与未匹配项。筛选条常驻显示。 */
@@ -1745,7 +1815,11 @@ export function GroupsPage() {
       )}
 
       {visible.map(({ group, channels: shown }) => {
-        const channels = group.channels ?? [];
+        const rawChannels = group.channels ?? [];
+        const viewInfo = derivedViews.get(group.id);
+        const hasView = viewInfo?.hasView === true;
+        const channels = hasView ? viewInfo!.channels : rawChannels;
+        const channelIndexMap = new Map(channels.map((item, index) => [item.id, index]));
         // 排序按 `groups` 的绝对下标；搜索过滤时也不会错位。
         const groupIndex = groups.indexOf(group);
         const isExpandedGroup = isExpanded(group.id);
@@ -1883,6 +1957,11 @@ export function GroupsPage() {
                     ? `${shown.length} / ${channels.length} 频道`
                     : `${channels.length} 频道`}
                 </span>
+                {viewInfo?.summary && viewInfo.summary.unmatchedItems > 0 ? (
+                  <HoverTip text={`排序视图有 ${viewInfo.summary.unmatchedItems} 个名称项未匹配频道；点「排序视图」查看。`}>
+                    <Badge tone="warn">视图未匹配 {viewInfo.summary.unmatchedItems} 项</Badge>
+                  </HoverTip>
+                ) : null}
               </div>
               <div className="ops">
                 {!multi && (
@@ -1940,6 +2019,19 @@ export function GroupsPage() {
                     >
                       编辑
                     </button>
+                    <button
+                      className="chip"
+                      title={
+                        viewInfo?.hasView && viewInfo.summary
+                          ? `排序视图：置顶/置底共 ${viewInfo.summary.itemCount} 项，显式排序 ${viewInfo.summary.matchedChannels} 个频道，其余 ${viewInfo.summary.remainderChannels} 个自动顺延`
+                          : '按频道名称设置分组的显示顺序'
+                      }
+                      aria-label={`编辑排序视图 ${group.name || group.id}`}
+                      onClick={() => setSortViewGroup(group)}
+                    >
+                      <Icon name="grip" size={12} />
+                      排序视图
+                    </button>
                     {group.source_id && (
                       <button
                         className="chip"
@@ -1992,7 +2084,8 @@ export function GroupsPage() {
               <div className="group-channels" id={panelId}>
                 {shown.map((channel) => {
               // 排序按钮按完整列表的下标判断边界，搜索过滤不影响排序。
-              const channelIndex = channels.indexOf(channel);
+              const channelIndex = channelIndexMap.get(channel.id) ?? 0;
+              const viewRole = viewInfo?.roles.get(channel.id);
               const menuKey = `${group.id}/${channel.id}`;
               const state = health[menuKey];
               const qualityResult = quality[menuKey];
@@ -2023,7 +2116,9 @@ export function GroupsPage() {
                   className={`ch-row${multi ? ' selectable' : ''}${
                     isChannelSelected(group.id, channel.id) ? ' selected' : ''
                   }${
-                    draggingChannel?.gid === group.id && draggingChannel.cid === channel.id
+                    !hasView &&
+                    draggingChannel?.gid === group.id &&
+                    draggingChannel.cid === channel.id
                       ? ' dragging'
                       : ''
                   }`}
@@ -2034,7 +2129,7 @@ export function GroupsPage() {
                     toggleChannelSelected(group.id, channel.id);
                   }}
                   onDragOver={(event) => {
-                    if (draggingChannel?.gid !== group.id) return;
+                    if (hasView || draggingChannel?.gid !== group.id) return;
                     if (draggingChannel.cid === channel.id) {
                       markDrop(channelDropRef, null);
                       return;
@@ -2043,6 +2138,7 @@ export function GroupsPage() {
                     markDrop(channelDropRef, event.currentTarget, afterMidpoint(event));
                   }}
                   onDragLeave={(event) => {
+                    if (hasView) return;
                     if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
                       return;
                     }
@@ -2052,7 +2148,7 @@ export function GroupsPage() {
                   }}
                   onDrop={(event) => {
                     // 分组拖动交给外层分组卡处理；这里只接频道拖动。
-                    if (!draggingChannel) return;
+                    if (hasView || !draggingChannel) return;
                     event.preventDefault();
                     if (draggingChannel.gid === group.id) {
                       void moveChannelTo(
@@ -2066,25 +2162,38 @@ export function GroupsPage() {
                     markDrop(channelDropRef, null);
                   }}
                 >
-                  <span
-                    className="grip"
-                    draggable
-                    title="拖动排序"
-                    onDragStart={(event) => {
-                      setDraggingChannel({ gid: group.id, cid: channel.id });
-                      markDrop(channelDropRef, null);
-                      event.dataTransfer.effectAllowed = 'move';
-                      // Firefox 需要写入数据才会开始拖动。
-                      event.dataTransfer.setData('text/plain', channel.id);
-                      dragGhost(event, channel.name || channel.id, `[${channel.id}]`);
-                    }}
-                    onDragEnd={() => {
-                      setDraggingChannel(null);
-                      markDrop(channelDropRef, null);
-                    }}
-                  >
-                    <Icon name="grip" size={13} />
-                  </span>
+                  {hasView ? (
+                    <span
+                      className="grip locked"
+                      title={
+                        viewRole === 'remainder'
+                          ? '由排序视图管理：未列入视图的频道自动顺延，保持基础顺序'
+                          : '由排序视图管理：在排序视图里调整'
+                      }
+                    >
+                      <Icon name="grip" size={13} />
+                    </span>
+                  ) : (
+                    <span
+                      className="grip"
+                      draggable
+                      title="拖动排序"
+                      onDragStart={(event) => {
+                        setDraggingChannel({ gid: group.id, cid: channel.id });
+                        markDrop(channelDropRef, null);
+                        event.dataTransfer.effectAllowed = 'move';
+                        // Firefox 需要写入数据才会开始拖动。
+                        event.dataTransfer.setData('text/plain', channel.id);
+                        dragGhost(event, channel.name || channel.id, `[${channel.id}]`);
+                      }}
+                      onDragEnd={() => {
+                        setDraggingChannel(null);
+                        markDrop(channelDropRef, null);
+                      }}
+                    >
+                      <Icon name="grip" size={13} />
+                    </span>
+                  )}
                   {multi && (
                     <input
                       className="ch-select"
@@ -2116,6 +2225,17 @@ export function GroupsPage() {
                       )}
                     </div>
                     <div className="ch-badges">
+                      {hasView && (viewRole === 'top' || viewRole === 'bottom') && (
+                        <HoverTip
+                          text={
+                            viewRole === 'top'
+                              ? '由排序视图排在其余频道之前。'
+                              : '由排序视图排在其余频道之后。'
+                          }
+                        >
+                          <Badge tone="info">视图排序</Badge>
+                        </HoverTip>
+                      )}
                       {channel.source_id ? (
                         <HoverTip
                           text={
@@ -2159,35 +2279,37 @@ export function GroupsPage() {
                   </div>
                   {!multi && (
                     <div className="ch-ops">
-                      <div className="sort-group" role="group" aria-label="调整频道顺序">
-                        <button
-                          className="icon-btn"
-                          disabled={channelIndex === 0}
-                          title="置顶频道"
-                          aria-label="置顶频道"
-                          onClick={() => void moveChannelTo(group.id, channel.id, null)}
-                        >
-                          <Icon name="pin" size={12} />
-                        </button>
-                        <button
-                          className="icon-btn"
-                          disabled={channelIndex === 0}
-                          title="上移频道"
-                          aria-label="上移频道"
-                          onClick={() => void moveChannel(group.id, channel.id, -1)}
-                        >
-                          <Icon name="up" size={12} />
-                        </button>
-                        <button
-                          className="icon-btn"
-                          disabled={channelIndex >= channels.length - 1}
-                          title="下移频道"
-                          aria-label="下移频道"
-                          onClick={() => void moveChannel(group.id, channel.id, 1)}
-                        >
-                          <Icon name="down" size={12} />
-                        </button>
-                      </div>
+                      {!hasView && (
+                        <div className="sort-group" role="group" aria-label="调整频道顺序">
+                          <button
+                            className="icon-btn"
+                            disabled={channelIndex === 0}
+                            title="置顶频道"
+                            aria-label="置顶频道"
+                            onClick={() => void moveChannelTo(group.id, channel.id, null)}
+                          >
+                            <Icon name="pin" size={12} />
+                          </button>
+                          <button
+                            className="icon-btn"
+                            disabled={channelIndex === 0}
+                            title="上移频道"
+                            aria-label="上移频道"
+                            onClick={() => void moveChannel(group.id, channel.id, -1)}
+                          >
+                            <Icon name="up" size={12} />
+                          </button>
+                          <button
+                            className="icon-btn"
+                            disabled={channelIndex >= channels.length - 1}
+                            title="下移频道"
+                            aria-label="下移频道"
+                            onClick={() => void moveChannel(group.id, channel.id, 1)}
+                          >
+                            <Icon name="down" size={12} />
+                          </button>
+                        </div>
+                      )}
                       <button
                         className="chip icon-only"
                         title="复制播放地址"
@@ -3038,6 +3160,22 @@ export function GroupsPage() {
           />
         </Confirm>
       ) : null}
+
+      {sortViewGroup && (
+        <SortViewDialog
+          group={groups.find((item) => item.id === sortViewGroup.id) ?? sortViewGroup}
+          sourceNames={sourceNames}
+          onClose={() => setSortViewGroup(null)}
+          onSaved={async (message) => {
+            await load();
+            setSortViewGroup(null);
+            ok(message);
+            window.dispatchEvent(new Event('tv-buddy:quality-changed'));
+          }}
+          onError={(message) => err(message)}
+          onDirtyChange={onDirtyChange}
+        />
+      )}
 
       {node}
     </>

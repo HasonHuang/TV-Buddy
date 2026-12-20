@@ -190,10 +190,12 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const qualityDirtyRef = useRef(false);
   /** 订阅源工作台有没有未保存修改；离开前先确认。 */
   const subsDirtyRef = useRef(false);
+  /** 分组排序视图有没有未保存修改；离开前先确认。 */
+  const groupsDirtyRef = useRef(false);
   const [pendingNav, setPendingNav] = useState<SectionId | null>(null);
-  const [pendingDirty, setPendingDirty] = useState<'settings' | 'quality' | 'subs' | null>(
-    null,
-  );
+  const [pendingDirty, setPendingDirty] = useState<
+    'settings' | 'quality' | 'subs' | 'groups' | null
+  >(null);
   /** 侧栏分区搜索。只过滤导航，不触达接口。 */
   const [navQuery, setNavQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -267,14 +269,17 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     const dirty =
       (sectionRef.current === 'settings' && settingsDirtyRef.current) ||
       (sectionRef.current === 'quality' && qualityDirtyRef.current) ||
-      (sectionRef.current === 'subs' && subsDirtyRef.current);
+      (sectionRef.current === 'subs' && subsDirtyRef.current) ||
+      (sectionRef.current === 'groups' && groupsDirtyRef.current);
     if (dirty) {
       setPendingDirty(
         sectionRef.current === 'quality'
           ? 'quality'
           : sectionRef.current === 'subs'
             ? 'subs'
-            : 'settings',
+            : sectionRef.current === 'groups'
+              ? 'groups'
+              : 'settings',
       );
       setPendingNav(next);
       return;
@@ -297,6 +302,11 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     subsDirtyRef.current = dirty;
   }, []);
 
+  /** 分组排序视图报告未保存状态。 */
+  const markGroupsDirty = useCallback((dirty: boolean) => {
+    groupsDirtyRef.current = dirty;
+  }, []);
+
   // 浏览器前进/后退：地址已经变了，让面板跟上。设置页有未保存修改时先确认；
   // 取消（或非法分区）后把地址改回当前分区，避免面板与地址栏不一致。
   useEffect(() => {
@@ -310,7 +320,8 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       const dirty =
         (sectionRef.current === 'settings' && settingsDirtyRef.current) ||
         (sectionRef.current === 'quality' && qualityDirtyRef.current) ||
-        (sectionRef.current === 'subs' && subsDirtyRef.current);
+        (sectionRef.current === 'subs' && subsDirtyRef.current) ||
+        (sectionRef.current === 'groups' && groupsDirtyRef.current);
       if (dirty) {
         // pushState 保留后退目标条目；replaceState 会把目标改写成当前分区，
         // 取消离开后历史记录就被破坏。恢复完整哈希，子页也不会丢。
@@ -324,7 +335,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             ? 'quality'
             : sectionRef.current === 'subs'
               ? 'subs'
-              : 'settings',
+              : sectionRef.current === 'groups'
+                ? 'groups'
+                : 'settings',
         );
         setPendingNav(next);
         return;
@@ -485,7 +498,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           <Overview features={features} featureLabels={FEATURE_LABELS} />
         )}
         {active === 'cache' && <CachePage />}
-        {active === 'groups' && <GroupsPage />}
+        {active === 'groups' && <GroupsPage onDirtyChange={markGroupsDirty} />}
         {active === 'quality' && (
           <QualityPage onDirtyChange={markQualityDirty} />
         )}
@@ -517,13 +530,15 @@ function Shell({ onLogout }: { onLogout: () => void }) {
               ? '离开质量校验？'
               : pendingDirty === 'subs'
                 ? '离开订阅源编辑？'
-                : '离开系统设置？'
+                : pendingDirty === 'groups'
+                  ? '离开分组管理？'
+                  : '离开系统设置？'
           }
           text={
             pendingDirty === 'quality'
               ? '当前有未保存的规则更改。离开后这些更改会丢失。'
-              : pendingDirty === 'subs'
-                ? '当前有未保存的修改。离开后这些修改会丢失。'
+              : pendingDirty === 'groups'
+                ? '当前有未保存的排序视图修改。离开后这些修改会丢失。'
                 : '当前有未保存的修改。离开后这些修改会丢失。'
           }
           confirmText="放弃修改并离开"
@@ -538,6 +553,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             setPendingDirty(null);
             if (dirty === 'quality') markQualityDirty(false);
             else if (dirty === 'subs') markSubsDirty(false);
+            else if (dirty === 'groups') markGroupsDirty(false);
             else markSettingsDirty(false);
             show(next);
           }}

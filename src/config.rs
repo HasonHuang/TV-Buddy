@@ -65,6 +65,10 @@ pub fn validate(config: &Config) -> anyhow::Result<()> {
         if group.origin != "manual" && group.origin != "sync" {
             bail!("分组 {} 的 origin 必须是 manual 或 sync", group.id);
         }
+        if let Some(view) = &group.sort_view {
+            crate::sort_view::validate(view)
+                .map_err(|err| anyhow::anyhow!("分组 {} 的排序视图无效：{err}", group.id))?;
+        }
     }
     validate_playlist(&config.playlist)?;
     validate_quality(&config.quality)?;

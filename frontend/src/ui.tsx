@@ -210,6 +210,59 @@ function useTopmostEscape(overlay: React.RefObject<HTMLDivElement | null>, onClo
   }, [onClose, overlay]);
 }
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+/** 弹窗打开时聚焦内部控件，Tab 留在弹窗内，关闭后恢复焦点。 */
+function useDialogFocus(dialog: React.RefObject<HTMLDivElement | null>) {
+  useEffect(() => {
+    const root = dialog.current;
+    if (!root) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (node) => node.offsetParent !== null,
+      );
+    const initial = focusables().find((node) => !node.closest('.modal-head'));
+    if (!root.contains(document.activeElement)) {
+      (initial ?? focusables()[0] ?? root).focus({ preventScroll: true });
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const nodes = focusables();
+      if (nodes.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const active = document.activeElement;
+      const index = nodes.indexOf(active as HTMLElement);
+      if (index === -1) {
+        event.preventDefault();
+        nodes[event.shiftKey ? nodes.length - 1 : 0].focus();
+        return;
+      }
+      if (event.shiftKey && index === 0) {
+        event.preventDefault();
+        nodes[nodes.length - 1].focus();
+      } else if (!event.shiftKey && index === nodes.length - 1) {
+        event.preventDefault();
+        nodes[0].focus();
+      }
+    };
+    root.addEventListener('keydown', onKeyDown);
+    return () => {
+      root.removeEventListener('keydown', onKeyDown);
+      if (previous && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [dialog]);
+}
+
 /** 弹窗壳。遮罩点击与 Esc 都能关闭。 */
 export function Modal({
   title,
@@ -225,12 +278,19 @@ export function Modal({
   className?: string;
 }) {
   const overlay = useRef<HTMLDivElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
   useTopmostEscape(overlay, onClose);
+  useDialogFocus(dialog);
 
   return (
     <div ref={overlay} className="modal-overlay" onClick={onClose}>
       <div
+        ref={dialog}
+        tabIndex={-1}
         className={['modal', className].filter(Boolean).join(' ')}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="modal-head">

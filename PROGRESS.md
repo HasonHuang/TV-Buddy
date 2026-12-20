@@ -797,6 +797,20 @@ OpenRC 单元已补 `directory="/opt/tv-buddy"`，`scripts/build-release.sh` 加
 
 ---
 
+## 5.5 分组排序视图（v2026.76）
+
+- 每个分组可有可选的 `sort_view`。项格式为 `{key, name, zone}`；`zone` 为 `top`（默认）或 `bottom`。视图只保存名称项，不保存频道 ID。
+- 匹配键 `key` 与显示名一起保存。规则：只修剪并折叠 ASCII 空白（空格、`\t`、`\r`、`\n`），只把 ASCII `A-Z` 转小写；其他码位逐字符比较。Rust 与前端共用 `tests/fixtures/sort-view-vectors.json`。
+- 派生顺序：置顶项匹配频道（按项顺序，同名保持基础相对顺序）→ 未匹配频道（保持基础顺序）→ 置底项匹配频道（按项顺序，同名保持基础相对顺序）。没有缺口项，每个频道恰好出现一次。
+- `Group.channels` 始终是基础顺序。有效顺序只在播放输出（`playlist::push_group` 与 `playlist::user_view`）和分组页显示时派生。配置、导出、备份、同步、EPG 归属与质量规划仍读基础顺序；`sort_view` 不在 `PlanProjection` 中，保存视图不改变 `plan_hash`。
+- 写入接口：`PUT /api/panel/groups/{gid}/sort-view` 与 `DELETE /api/panel/groups/{gid}/sort-view`。空 `items` 清除视图。`POST/PUT /groups`、`PUT /config` 与 JSON 导入都校验视图；非法时返回 `400` 且不改版本。`Config::normalize` 保守修复加载数据，只丢弃非法视图或重复项，不改基础频道。
+- 界面：分组头「排序视图」打开弹窗。弹窗实时预览应用后的顺序（每页 200 行），可拖动、键盘上移/下移、区间移动与移除；未匹配项显示警告并可一次移除。添加频道使用独立选择器模态层：按唯一键合并同名频道，支持搜索名称、键、ID、来源与多选；全选作用于全部筛选结果；批量添加按基础顺序追加到区尾。
+- 有视图时，分组页频道行的拖动、置顶、上移、下移禁用；拖动柄显示锁定说明。保存、删除或刷新后重新读取基础分组并重新派生显示。弹窗有未保存确认、`beforeunload` 与 Shell 切分区/浏览器后退拦截。
+- 导入语义：JSON 导入保留视图；JSON `force` 导入按请求体重置；M3U `merge` 保留目标组视图；M3U `replace` 重建分组并清空视图；新组没有视图。
+- 验证：`cargo fmt --check` 通过；`cargo clippy --all-targets` 0 问题；`cargo test --lib` 1109 项通过；`cargo test --test http_contract` 180 项通过（含排序视图契约用例）；`pnpm build`（`tsc --noEmit` + Vite）通过；前端 `node --test` 6 项通过；`scripts/smoke-groups.sh` 全部通过（含视图保存、订阅顺序、基础顺序不变、非法视图 `400`、删除恢复）。
+
+---
+
 ## 6. 关键设计结论
 
 EPG：

@@ -2988,6 +2988,70 @@ async fn login(fixture: &Fixture) -> String {
     body["token"].as_str().expect("应返回 token").to_string()
 }
 
+/// 带会话调用面板 JSON 接口。
+async fn panel_call(
+    fixture: &Fixture,
+    session: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = fixture
+        .client
+        .request(method, format!("{}{}", fixture.base, path))
+        .header("authorization", format!("Bearer {session}"));
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body.to_string());
+    }
+    let response = request.send().await.expect("请求面板接口");
+    let status = response.status();
+    let text = response.text().await.expect("读正文");
+    let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+fn channel_positions(body: &str, ids: &[&str], gid: &str) -> Vec<usize> {
+    ids.iter()
+        .map(|id| {
+            body.find(&format!("/{gid}/{id}."))
+                .unwrap_or_else(|| panic!("订阅缺少 {gid}/{id}"))
+        })
+        .collect()
+}
+
+async fn config_revision(fixture: &Fixture, session: &str) -> serde_json::Value {
+    let (_, config) = panel_call(
+        fixture,
+        session,
+        reqwest::Method::GET,
+        "/api/panel/config",
+        None,
+    )
+    .await;
+    config["revision"].clone()
+}
+
+async fn exported_group(fixture: &Fixture, session: &str, gid: &str) -> serde_json::Value {
+    let (status, groups) = panel_call(
+        fixture,
+        session,
+        reqwest::Method::GET,
+        "/api/panel/groups/export",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    groups
+        .as_array()
+        .expect("分组数组")
+        .iter()
+        .find(|group| group["id"] == gid)
+        .cloned()
+        .unwrap_or_else(|| panic!("应有 {gid}"))
+}
+
 /// 读取质量状态。
 async fn quality_status(fixture: &Fixture, auth: &str) -> serde_json::Value {
     let text = fixture
@@ -11063,4 +11127,360 @@ async fn ffmpeg_remove_rejects_during_install() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!fixture.state.ffmpeg_install.running());
+}
+
+#[tokio::test]
+async fn sort_view_persists_base_order_and_changes_only_playback_order() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+
+    let created = json!({
+        "id": "sv",
+        "name": "排序视图组",
+        "mode": "proxy",
+        "access": "public",
+        "channels": [
+            { "id": "a", "name": "Alpha", "url": "http://upstream/a.m3u8" },
+            { "id": "b", "name": "Beta", "url": "http://upstream/b.m3u8" },
+            { "id": "g", "name": "Gamma", "url": "http://upstream/g.m3u8" }
+        ]
+    });
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups",
+        Some(created),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let playlist = |rest: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let response = fetch(fixture, &fixture.sub(&fixture.token, rest)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response.text().await.expect("读订阅")
+        }
+    };
+    let assert_order = |body: &str, ids: &[&str], gid: &str| {
+        let positions = channel_positions(body, ids, gid);
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "期望顺序 {:?}，正文:\n{body}",
+            ids
+        );
+    };
+
+    let base_body = playlist("playlist.m3u").await;
+    assert_order(&base_body, &["a", "b", "g"], "sv");
+    assert_order(&playlist("sv/playlist.m3u").await, &["a", "b", "g"], "sv");
+
+    let before_invalid = config_revision(&fixture, &session).await;
+
+    for bad in [
+        json!({"items": [
+            {"key": "gamma", "name": "Gamma", "zone": "top"},
+            {"key": "gamma", "name": "Gamma", "zone": "bottom"}
+        ]}),
+        json!({"items": [{"key": "beta", "name": "Gamma", "zone": "top"}]}),
+        json!({"items": [{"key": "gamma", "name": "Gamma", "zone": "middle"}]}),
+    ] {
+        let (status, _) = panel_call(
+            &fixture,
+            &session,
+            reqwest::Method::PUT,
+            "/api/panel/groups/sv/sort-view",
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups",
+        Some(json!({
+            "id": "sv-bad",
+            "name": "坏视图组",
+            "mode": "proxy",
+            "access": "public",
+            "sort_view": {"items": [{"key": "wrong", "name": "A", "zone": "top"}]}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        config_revision(&fixture, &session).await,
+        before_invalid,
+        "非法视图不得改动配置版本"
+    );
+
+    let view = json!({"items": [
+        {"key": "gamma", "name": "Gamma", "zone": "top"},
+        {"key": "beta", "name": "Beta", "zone": "bottom"}
+    ]});
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv/sort-view",
+        Some(view.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let group = exported_group(&fixture, &session, "sv").await;
+    let channel_ids: Vec<&str> = group["channels"]
+        .as_array()
+        .expect("频道数组")
+        .iter()
+        .map(|channel| channel["id"].as_str().expect("频道 id"))
+        .collect();
+    assert_eq!(channel_ids, vec!["a", "b", "g"], "导出保留基础顺序");
+    assert_eq!(group["sort_view"]["items"][0]["key"], "gamma");
+    assert_eq!(group["sort_view"]["items"][1]["zone"], "bottom");
+
+    assert_order(&playlist("playlist.m3u").await, &["g", "a", "b"], "sv");
+    assert_order(&playlist("sv/playlist.m3u").await, &["g", "a", "b"], "sv");
+
+    // 分组局部更新不带 sort_view 时保留视图；显式传 null 时清除。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv",
+        Some(json!({"name": "改名组"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let group = exported_group(&fixture, &session, "sv").await;
+    assert_eq!(group["name"], "改名组");
+    assert_eq!(
+        group["sort_view"]["items"]
+            .as_array()
+            .expect("视图项")
+            .len(),
+        2
+    );
+    assert_eq!(
+        group["channels"]
+            .as_array()
+            .expect("频道数组")
+            .iter()
+            .map(|channel| channel["id"].as_str().expect("频道 id"))
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "g"]
+    );
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv",
+        Some(json!({"sort_view": {"items": [{"key": "wrong", "name": "A"}]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv",
+        Some(json!({"sort_view": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let group = exported_group(&fixture, &session, "sv").await;
+    assert!(group.get("sort_view").is_none(), "null 清除视图");
+    assert_order(&playlist("playlist.m3u").await, &["a", "b", "g"], "sv");
+
+    // 空 items 等价于删除；DELETE 幂等清除；未知分组返回 404。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv/sort-view",
+        Some(view.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv/sort-view",
+        Some(json!({"items": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_order(&playlist("playlist.m3u").await, &["a", "b", "g"], "sv");
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sv/sort-view",
+        Some(view.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::DELETE,
+        "/api/panel/groups/sv/sort-view",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(exported_group(&fixture, &session, "sv")
+        .await
+        .get("sort_view")
+        .is_none());
+    assert_order(&playlist("playlist.m3u").await, &["a", "b", "g"], "sv");
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::DELETE,
+        "/api/panel/groups/missing/sort-view",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 全量配置保存先校验原始输入，不静默修复坏视图。
+    let (_, mut config) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/config",
+        None,
+    )
+    .await;
+    let group_slot = config["groups"]
+        .as_array_mut()
+        .expect("分组数组")
+        .iter_mut()
+        .find(|group| group["id"] == "sv")
+        .expect("应有 sv");
+    group_slot["sort_view"] = json!({"items": [{"key": "beta", "name": "Gamma"}]});
+    let bad_revision = config["revision"].clone();
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/config",
+        Some(config),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        config_revision(&fixture, &session).await,
+        bad_revision,
+        "非法配置保存不得改动版本"
+    );
+
+    let (_, mut config) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/config",
+        None,
+    )
+    .await;
+    let group_slot = config["groups"]
+        .as_array_mut()
+        .expect("分组数组")
+        .iter_mut()
+        .find(|group| group["id"] == "sv")
+        .expect("应有 sv");
+    group_slot["sort_view"] = view.clone();
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/config",
+        Some(config),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let group = exported_group(&fixture, &session, "sv").await;
+    assert_eq!(
+        group["sort_view"]["items"]
+            .as_array()
+            .expect("视图项")
+            .len(),
+        2
+    );
+    assert_order(&playlist("playlist.m3u").await, &["g", "a", "b"], "sv");
+
+    // JSON 导入保留视图；force 导入整体替换并按请求体刷新视图；非法视图拒绝。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/import",
+        Some(json!([{
+            "id": "svi",
+            "name": "导入视图组",
+            "mode": "proxy",
+            "access": "public",
+            "channels": [
+                { "id": "i1", "name": "One", "url": "http://upstream/1.m3u8" },
+                { "id": "i2", "name": "Two", "url": "http://upstream/2.m3u8" }
+            ],
+            "sort_view": {"items": [{"key": "two", "name": "Two", "zone": "top"}]}
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let group = exported_group(&fixture, &session, "svi").await;
+    assert_eq!(group["sort_view"]["items"][0]["key"], "two");
+    let imported_body = playlist("playlist.m3u").await;
+    assert_order(&imported_body, &["i2", "i1"], "svi");
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/import",
+        Some(json!([{
+            "id": "sv-bad-2",
+            "name": "坏导入组",
+            "mode": "proxy",
+            "access": "public",
+            "sort_view": {"items": [{"key": "wrong", "name": "A"}]}
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/import/force",
+        Some(json!([{
+            "id": "svi",
+            "name": "覆盖视图组",
+            "mode": "proxy",
+            "access": "public",
+            "channels": [
+                { "id": "i1", "name": "One", "url": "http://upstream/1.m3u8" },
+                { "id": "i2", "name": "Two", "url": "http://upstream/2.m3u8" }
+            ]
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let group = exported_group(&fixture, &session, "svi").await;
+    assert!(
+        group.get("sort_view").is_none(),
+        "force 导入按请求体重置视图"
+    );
+    let imported_body = playlist("playlist.m3u").await;
+    assert_order(&imported_body, &["i1", "i2"], "svi");
 }

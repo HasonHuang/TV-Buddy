@@ -1,0 +1,110 @@
+{
+  "cases": [
+    {
+      "name": "没有视图时保持基础顺序",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "x", "name": "X" },
+        { "id": "b", "name": "B" }
+      ],
+      "view": { "items": [] },
+      "expected": ["a", "x", "b"]
+    },
+    {
+      "name": "单项置顶把同名频道成组移到最前",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "x", "name": "X" },
+        { "id": "b", "name": "B" },
+        { "id": "a2", "name": "a" }
+      ],
+      "view": {
+        "items": [{ "key": "a", "name": "A", "zone": "top" }]
+      },
+      "expected": ["a", "a2", "x", "b"]
+    },
+    {
+      "name": "单项置底把同名频道移到末尾",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B" },
+        { "id": "x", "name": "X" }
+      ],
+      "view": {
+        "items": [{ "key": "b", "name": "B", "zone": "bottom" }]
+      },
+      "expected": ["a", "x", "b"]
+    },
+    {
+      "name": "置顶、其余、置底三段与项内稳定顺序",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "x", "name": "X" },
+        { "id": "b", "name": "B" },
+        { "id": "y", "name": "Y" },
+        { "id": "a2", "name": "A" }
+      ],
+      "view": {
+        "items": [
+          { "key": "b", "name": "B", "zone": "top" },
+          { "key": "a", "name": "A", "zone": "top" },
+          { "key": "y", "name": "Y", "zone": "bottom" }
+        ]
+      },
+      "expected": ["b", "a", "a2", "x", "y"]
+    },
+    {
+      "name": "未匹配视图项占位不影响排序",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B" }
+      ],
+      "view": {
+        "items": [
+          { "key": "z", "name": "Z", "zone": "top" },
+          { "key": "b", "name": "B", "zone": "top" }
+        ]
+      },
+      "expected": ["b", "a"]
+    },
+    {
+      "name": "ASCII 空白与大小写归一化后匹配多个同名频道",
+      "channels": [
+        { "id": "c1", "name": "  cctv-1  " },
+        { "id": "x", "name": "X" },
+        { "id": "c2", "name": "CCTV-1" }
+      ],
+      "view": {
+        "items": [{ "key": "cctv-1", "name": "CCTV-1", "zone": "top" }]
+      },
+      "expected": ["c1", "c2", "x"]
+    },
+    {
+      "name": "仅折叠 ASCII 空白与 ASCII 大小写，其他码位精确比较",
+      "channels": [
+        { "id": "full", "name": "CCTV　1" },
+        { "id": "ascii", "name": "CCTV 1" },
+        { "id": "other", "name": "CCTV 2" }
+      ],
+      "view": {
+        "items": [{ "key": "cctv 1", "name": "CCTV 1", "zone": "top" }]
+      },
+      "expected": ["ascii", "full", "other"]
+    },
+    {
+      "name": "置底多个项按视图顺序排列",
+      "channels": [
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B" },
+        { "id": "c", "name": "C" }
+      ],
+      "view": {
+        "items": [
+          { "key": "c", "name": "C", "zone": "bottom" },
+          { "key": "b", "name": "B", "zone": "bottom" }
+        ]
+      },
+      "expected": ["a", "c", "b"]
+    }
+  ]
+}

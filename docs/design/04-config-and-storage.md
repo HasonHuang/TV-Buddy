@@ -58,7 +58,7 @@
 | `[subtitle.translate]` | `enabled`、`url`、`token`、`source`、`target(s)`、`batch` | 字幕机翻 |
 | `[playlist]` | `merge_ttl_secs`、`merge_position`、`global_exclude`、`name_rules`、`sync_*` | 聚合缓存参数、插入位置、全局排除、全局名称规则与同步默认值。见 §1.2 |
 | `[[playlist.sources]]` | `id`、`name`、`url`、`enabled`、`ttl_secs`、`group_map`、`group_mode`、`merge_group`、`unlisted_groups`、`include`、`exclude`、`group_include`、`name_rules`、`channel_overrides`、`mode`、`merge_into`、`merge_new`、同步与抓取字段 | 源缓存、分组选择/改名、过滤、组内白名单、名称规则、频道覆盖、托管同步。见 §1.2；`ttl_secs=0` 按 3600 秒 |
-| `[[groups]]`/`[[groups.channels]]` | 见 `02-architecture.md` §4.1；新增 `origin`、`source_id`、`source_group`、`source_key`、`sync_follow` | 数据面。见 §1.3 |
+| `[[groups]]`/`[[groups.channels]]` | 见 `02-architecture.md` §4.1；新增 `origin`、`source_id`、`source_group`、`source_key`、`sync_follow`、`sort_view` | 数据面。见 §1.3 |
 
 ### 1.2 订阅同步配置
 
@@ -111,6 +111,7 @@
 | `Group` | `origin`（`manual` / `sync`） | `manual` 时省略 |
 | `Group` | `source_id`、`source_group` | 空时省略 |
 | `Group` | `offline_on_fail`（默认 false） | 总是写出 |
+| `Group` | `sort_view` | 可选。空视图或没有视图时省略。见 §1.3.2 |
 | `Channel` | `source_id`、`source_key` | 空时省略 |
 | `Channel` | `source_name` | 上游 `#EXTINF` 原名。空时省略。名称规则、EPG 匹配与防回流键用它 |
 | `Channel` | `sync_follow`（默认 true） | true 时省略，只写 false |
@@ -133,6 +134,43 @@
 同步频道的有效模式不能是 `passthrough`。
 
 「探测失败下线」只在 `[health].enabled = true` 时生效。
+
+### 1.3.2 分组排序视图
+
+`Group.sort_view` 是可选的对象：
+
+```json
+{
+  "sort_view": {
+    "items": [
+      { "key": "cctv-1", "name": "CCTV-1" },
+      { "key": "cctv-5", "name": "CCTV-5", "zone": "bottom" }
+    ]
+  }
+}
+```
+
+| 字段 | 默认 | 规则 |
+| --- | --- | --- |
+| `items` | 空 | 最多 5000 项。空数组等价于没有视图 |
+| `items[].key` | — | 必填。必须等于显示名按匹配键规则生成的键。同组唯一 |
+| `items[].name` | — | 必填。非空，最多 200 字符。匹配频道当前显示名 |
+| `items[].zone` | `top` | `top` 或 `bottom`。`top` 时省略序列化 |
+
+匹配键规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写。其他码位逐字符比较。不做 Unicode NFC、全角折叠或 locale 转换。Rust 与前端使用同一规则，并共用 `tests/fixtures/sort-view-vectors.json`。
+
+派生顺序：
+
+1. 置顶项匹配的频道。按视图项顺序排列；同一项匹配多个同名频道时，保持基础相对顺序。
+2. 其余未匹配频道。保持基础相对顺序。
+3. 置底项匹配的频道。按视图项顺序排列；同名频道保持基础相对顺序。
+
+`Group.channels` 始终是基础顺序。只有在播放输出（`playlist::push_group`、`playlist::user_view`）与面板显示时派生有效顺序。配置、导出、备份、同步、EPG 与质量规划都读基础顺序。视图不在 `PlanProjection` 中，保存视图不改变 `plan_hash`。
+
+归一与校验：
+
+- `Config::validate` 拒绝非法视图。写入接口在 `state.mutate` 前校验并返回 `400`。
+- `Config::normalize` 只修复加载的存储数据：空视图清为 `None`；项数超限、区不合法、名称为空或过长、键与名称不一致时丢弃整个视图；重复键保留先出现的项。修复不改基础频道数组。
 有效值按频道级 > 分组级解析（`Config::offline_on_fail_for`）。
 频道最近一次探测失败（`/api/panel/health` 的 `entries["<gid>/<cid>"].ok = false`）时，
 它不进订阅清单与「我的订阅」页。探测成功后立即恢复。

@@ -192,6 +192,7 @@ impl Config {
             if group.origin.trim().is_empty() {
                 group.origin = "manual".to_string();
             }
+            group.sort_view = crate::sort_view::repair(group.sort_view.take());
         }
         for group in &mut self.groups {
             if group
@@ -1304,6 +1305,35 @@ impl ProxyCfg {
     }
 }
 
+/// 分组排序视图。只存名称项与区，频道顺序按名称在读取时派生。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SortView {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SortViewItem>,
+}
+
+/// 一个排序视图项。`key` 是匹配键，`name` 是显示名。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SortViewItem {
+    pub key: String,
+    pub name: String,
+    /// `top`（默认）或 `bottom`。
+    #[serde(skip_serializing_if = "is_top_zone")]
+    pub zone: String,
+}
+
+impl Default for SortViewItem {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            name: String::new(),
+            zone: "top".into(),
+        }
+    }
+}
+
 /// `[[groups]]`——工作模式属于分组（S-MODE-02）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1345,6 +1375,9 @@ pub struct Group {
     pub source_group: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<Channel>,
+    /// 分组排序视图；缺省表示按基础数组顺序输出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_view: Option<SortView>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -1370,6 +1403,7 @@ impl Default for Group {
             source_id: String::new(),
             source_group: String::new(),
             channels: Vec::new(),
+            sort_view: None,
             extra: Extra::new(),
         }
     }
@@ -1918,6 +1952,10 @@ impl Default for PlaylistSource {
 
 fn is_manual(value: &str) -> bool {
     value == "manual"
+}
+
+fn is_top_zone(value: &str) -> bool {
+    value == "top"
 }
 
 fn is_true(value: &bool) -> bool {

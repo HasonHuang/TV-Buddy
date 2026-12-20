@@ -253,6 +253,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | `x-tvg-url` | 指向该用户自己的 `/sub/<token>/epg.xml.gz` | F-1 §3.3 |
 | `m3u_header_lines` | 追加在 `#EXTM3U` 后；热重载生效 | S-URL-07 |
 | 范围 | 只含 `allowed_group_ids` 与 `allowed_channel_ids` 允许的频道 | F-1 §5 |
+| 频道顺序 | 有 `sort_view` 时按派生顺序输出：置顶项匹配频道 → 未匹配频道（保持基础顺序）→ 置底项匹配频道；同名频道保持基础相对顺序。没有视图时按 `Group.channels` 基础顺序。播放过滤在派生顺序上执行 | 本实现扩展 |
 | 分组订阅范围 | 只含指定分组；分组不存在、已归档或对用户不可见时返回 `404` | — |
 | 分组订阅聚合源 | 不含聚合源条目；聚合源不属于任何本地分组 | — |
 
@@ -335,6 +336,8 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | POST | `/api/panel/groups` | `{"id":"<gid>", …}` | `{"ok":true}`；重复 → `409` `Group id already exists` | F-013 §5 |
 | PUT | `/api/panel/groups/{gid}` | **局部**字段 | `{"ok":true}`；缺组 → `404` `Group not found` | F-005、F-013 §5 |
 | DELETE | `/api/panel/groups/{gid}` | — | `{"ok":true}`；缺组 → `404` | F-013 §5 |
+| PUT | `/api/panel/groups/{gid}/sort-view` | `{"items":[{"key","name","zone?":"top\|bottom"}]}` | `{"ok":true}`；空 `items` 清除视图；字段不合法 → `400`；缺组 → `404` | 本实现扩展 |
+| DELETE | `/api/panel/groups/{gid}/sort-view` | — | `{"ok":true}`；缺组 → `404` | 本实现扩展 |
 | POST | `/api/panel/groups/{gid}/channels` | `{"id","name","url", …}` | `{"ok":true}` | F-004 |
 | PUT | `/api/panel/groups/{gid}/channels/{cid}` | 局部字段 | `{"ok":true}` | F-004 |
 | DELETE | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"ok":true}`；缺 → `404` `Channel not found` | F-013 §5 |
@@ -358,6 +361,16 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 
 写入语义：分组与频道改动**立即写入数据库**；`PUT /config` 是**全量替换**（F-013 §6）。
 
+排序视图（`Group.sort_view`）语义：
+
+- `items` 最多 5000 项。`name` 非空且最多 200 字符。`zone` 缺省为 `top`，只允许 `top` 或 `bottom`。同一分组内 `key` 唯一。
+- `key` 必须与显示名一致。生成规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写，其他码位逐字符比较。不做 Unicode 归一化或 locale 折叠。
+- 视图只保存名称项。匹配显示名相同的全部频道。有效顺序只在播放输出与面板显示时派生。`Group.channels` 始终是基础顺序。
+- 配置、分组导出、备份、同步、EPG 与质量规划都使用基础顺序。视图不改变 `plan_hash`、EPG 同名频道归属与排除列表顺序。
+- `PUT /api/panel/groups/{gid}` 省略 `sort_view` 时保留原视图；`sort_view: null` 清除视图。`POST /groups`、`PUT /groups/{gid}`、`PUT /config` 与 JSON 导入都校验 `sort_view`。非法时返回 `400`，不改配置版本。
+- `PUT /config` 先校验原始输入。加载时的 `normalize` 只作为安全网：非法视图整体丢弃，重复项保留先出现的项。修复不改基础频道数组。
+- `/groups/export` 与 `/groups/{gid}/export` 保留基础频道顺序与 `sort_view`。JSON `force` 导入按请求体重置视图。M3U `replace` 用新组重建，视图清空；`merge` 保留目标组视图，新频道追加到基础顺序末尾。
+
 ### 6.2.1 M3U 导入语义
 
 请求体是 JSON（不是 multipart）：`{"text":"#EXTM3U…","mode":"append","group_mode":"auto"}`。
@@ -371,6 +384,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 频道 id | 有 `tvg-id` 用 `tvg-id`；否则 `g-<6hex>`（不幂等，与目标一致）。组内重复时追加 `-2`、`-3` |
 | 无 `group-title` | 落到分组 `Default` |
 | 属性保留 | `tvg_id`/`tvg_name`/`tvg_logo`/`group_title` 存入频道 `extra`；订阅渲染时 `logo` 优先、回退 `tvg_logo`；`#EXTVLCOPT`、`#EXTHTTP` 与行内 `http-user-agent`/`http-referer` 转为 `channel.headers` 的 `{name,value}` 对象 |
+| 排序视图 | 新组没有视图。`merge` 保留目标组视图，新频道追加到基础顺序末尾。`replace` 重建分组，视图清空 |
 | 响应 | `{"ok":true,"parsed_groups","parsed_channels","added_groups","merged_channels","replaced_groups","skipped_groups","group_mode"}` |
 
 > `channel.headers` 在**代理/改写/串流（dash、remux）取上游清单与切片**时附加。302 模式（redirect、passthrough）由客户端直连上游，无法附加。空 `text` 或未解析到频道 → `400`。
@@ -465,7 +479,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 输出标识 | `out_id = (tvg_id \|\| channel.id).to_ascii_lowercase()`；XMLTV 的 `channel/@id`、节目 `channel`、公开 API 与面板报告均使用小写 `out_id` |
 | 额外频道 | `extra.json` 持久化；`out_id` 为空时用源频道 ID；与输出 ID 冲突时跳过 |
 | 频道匹配 | 手工映射优先；源停用、采集失败或上游频道不存在时回退自动匹配。自动匹配顺序：`tvg_id`（大小写不敏感）→ 名称（删全部空白含 U+3000、转小写、完全相等，不做子串）；`match_by_name=false` 时只保留 `tvg_id` |
-| 冲突 | 同一源频道被多个本地频道命中 → 配置顺序第一个获得节目；重复 `out_id` 标为 `duplicate` |
+| 冲突 | 同一源频道被多个本地频道命中 → 配置基础顺序第一个获得节目（排序视图不影响归属）；重复 `out_id` 标为 `duplicate` |
 | 输出 | `<cache>/epg/epg.xml` 与 `epg.xml.gz`；根节点 `generator-info-name="tv-buddy"`；保留 `programme` 的 `start`/`stop`/`channel` |
 | 语言 | 文本节点缺 `xml:lang` 时补 `lang="zh"`；显式语言保留 |
 | 原样保留 | `icon`、`credits` 等未建模子节点按原片段输出 |

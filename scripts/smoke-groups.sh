@@ -224,6 +224,43 @@ check "全轨道徽章字段" "[]" "$(jget 'd["channels"][0]["selected_tracks"]'
 code "${A[@]}" "$B/api/panel/groups/ga/export" >/dev/null
 check "DASH 组外的全轨道不显示（mode）" "proxy" "$(jget 'd["mode"]')"
 
+# --- 排序视图：播放输出按派生顺序，基础数组不变 ---
+check "排序视图保存 200" "200" "$(code -X PUT "${A[@]}" \
+  -d '{"items":[{"key":"甲一","name":"甲一","zone":"top"}]}' \
+  "$B/api/panel/groups/ga/sort-view")"
+curl -s "$B/sub/$PTOK/ga/playlist.m3u" > "$WORK/sv.m3u"
+check "排序视图改变订阅顺序" "a1,a2" \
+  "$(python3 - "$WORK/sv.m3u" <<'PY'
+import re, sys
+order = []
+for line in open(sys.argv[1]):
+    match = re.search(r"/ga/(a\d+)\.m3u8", line)
+    if match and match.group(1) not in order:
+        order.append(match.group(1))
+print(",".join(order))
+PY
+)"
+code "${A[@]}" "$B/api/panel/groups/ga/export" >/dev/null
+check "排序视图不改基础顺序" "a2,a1" \
+  "$(python3 -c 'import json;d=json.load(open("'"$WORK"'/body"));print(",".join(c["id"] for c in d["channels"]))')"
+check "排序视图字段已保存" "甲一" "$(jget 'd["sort_view"]["items"][0]["key"]')"
+check "非法排序视图 400" "400" "$(code -X PUT "${A[@]}" \
+  -d '{"items":[{"key":"wrong","name":"甲一","zone":"top"}]}' \
+  "$B/api/panel/groups/ga/sort-view")"
+check "删除排序视图 200" "200" "$(code -X DELETE "${A[@]}" "$B/api/panel/groups/ga/sort-view")"
+curl -s "$B/sub/$PTOK/ga/playlist.m3u" > "$WORK/sv-base.m3u"
+check "删除视图恢复基础顺序" "a2,a1" \
+  "$(python3 - "$WORK/sv-base.m3u" <<'PY'
+import re, sys
+order = []
+for line in open(sys.argv[1]):
+    match = re.search(r"/ga/(a\d+)\.m3u8", line)
+    if match and match.group(1) not in order:
+        order.append(match.group(1))
+print(",".join(order))
+PY
+)"
+
 # --- 前端已内嵌 A9/A10 的入口文案（ASCII needle，esbuild 会转义中文） ---
 PAGE=$(curl -s -H "Authorization: Bearer $T" "$B/page")
 ASSET=$(printf '%s' "$PAGE" | grep -oE '/static/panel/assets/panel-[A-Za-z0-9_.-]*\.js' | head -n1)

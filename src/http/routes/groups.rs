@@ -13,7 +13,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    config::model::{Channel, Config, Group},
+    config::model::{Channel, Config, Group, SortView},
     http::{error::ApiError, ext::PanelAuth},
     m3u,
     state::AppState,
@@ -45,6 +45,13 @@ fn validate_channel_mode(group: &Group, channel: &Channel) -> Result<(), ApiErro
 
 fn validate_group_mode(group: &Group) -> Result<(), ApiError> {
     crate::config::validate_group_mode(group).map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn validate_sort_view(group: &Group) -> Result<(), ApiError> {
+    if let Some(view) = &group.sort_view {
+        crate::sort_view::validate(view).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    }
+    Ok(())
 }
 
 /// 校验分组请求体内嵌的所有频道。
@@ -120,6 +127,7 @@ pub async fn create_group(
     let mut group: Group = merge_into(&Group::default(), &body)?;
     validate_group_mode(&group)?;
     validate_group_channels(&group)?;
+    validate_sort_view(&group)?;
     for channel in &mut group.channels {
         restore_mode_source(channel, None);
     }
@@ -149,6 +157,7 @@ pub async fn update_group(
     let mut updated: Group = merge_into(group, &body)?;
     validate_group_mode(&updated)?;
     validate_group_channels(&updated)?;
+    validate_sort_view(&updated)?;
     mark_group_channels_manual(group, &mut updated);
     let offline_changed = group.offline_on_fail != updated.offline_on_fail;
     let quality_changed = group.quality != updated.quality;
@@ -196,6 +205,67 @@ pub async fn update_group(
             forget_quality_results(&state, &gid, old_channel);
         }
     }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `PUT /api/panel/groups/{gid}/sort-view`——保存分组排序视图。
+///
+/// 只写视图字段，不改基础频道数组；空 items 等价于删除视图。
+pub async fn set_sort_view(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Path(gid): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let view: SortView = serde_json::from_value(body)
+        .map_err(|err| ApiError::bad_request(format!("排序视图字段不合法: {err}")))?;
+    if !view.items.is_empty() {
+        crate::sort_view::validate(&view).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    }
+    let next = if view.items.is_empty() {
+        None
+    } else {
+        Some(view)
+    };
+    let mut found = false;
+    state
+        .mutate(|config| {
+            if let Some(group) = config.group_mut(&gid) {
+                group.sort_view = next;
+                found = true;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    if !found {
+        return Err(ApiError::not_found("Group not found"));
+    }
+    tracing::info!(group = %gid, "保存排序视图");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `DELETE /api/panel/groups/{gid}/sort-view`——删除排序视图，保留基础顺序。
+pub async fn delete_sort_view(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Path(gid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut found = false;
+    state
+        .mutate(|config| {
+            if let Some(group) = config.group_mut(&gid) {
+                group.sort_view = None;
+                found = true;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    if !found {
+        return Err(ApiError::not_found("Group not found"));
+    }
+    tracing::info!(group = %gid, "删除排序视图");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -508,6 +578,7 @@ async fn import(
         }
         validate_group_mode(&group)?;
         validate_group_channels(&group)?;
+        validate_sort_view(&group)?;
         match existing {
             Some(current) => mark_group_channels_manual(current, &mut group),
             None => {

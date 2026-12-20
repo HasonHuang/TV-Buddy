@@ -92,7 +92,7 @@ fn push_group(
     quality: Option<&QualityState>,
     output: &crate::naming::OutputIndex<'_>,
 ) {
-    for channel in &group.channels {
+    for channel in crate::sort_view::ordered_channels(group) {
         if !user.can_see_channel(&group.id, &channel.id) {
             continue;
         }
@@ -191,7 +191,7 @@ pub fn user_view(
             continue;
         }
         let mut channels = Vec::new();
-        for channel in &group.channels {
+        for channel in crate::sort_view::ordered_channels(group) {
             if !user.can_see_channel(&group.id, &channel.id) {
                 continue;
             }
@@ -504,6 +504,89 @@ mod tests {
         let mut config = config_with(vec![group("g1", "public", "proxy")]);
         config.groups[0].channels.clear();
         assert!(user_view(&config, &admin(), "http://host", "tok", None, None).is_empty());
+    }
+
+    fn sort_view_group() -> Group {
+        let channel = |id: &str, name: &str| Channel {
+            id: id.into(),
+            name: name.into(),
+            url: format!("http://upstream/{id}.m3u8"),
+            ..Channel::default()
+        };
+        Group {
+            id: "g1".into(),
+            name: "g1".into(),
+            access: "public".into(),
+            mode: "proxy".into(),
+            channels: vec![
+                channel("a", "A"),
+                channel("x", "X"),
+                channel("b", "B"),
+                channel("a2", "a"),
+            ],
+            sort_view: Some(crate::config::model::SortView {
+                items: vec![
+                    crate::sort_view::item("B", "top"),
+                    crate::sort_view::item("A", "bottom"),
+                ],
+            }),
+            ..Group::default()
+        }
+    }
+
+    fn entry_positions(body: &str, ids: &[&str]) -> Vec<usize> {
+        ids.iter()
+            .map(|id| {
+                body.find(&format!("/{id}.m3u8"))
+                    .unwrap_or_else(|| panic!("缺少频道 {id}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_view_orders_all_subscription_views() {
+        let config = config_with(vec![sort_view_group()]);
+        let expected = vec!["b", "x", "a", "a2"];
+
+        let body = render_user(&config, &admin(), "http://host", "tok", None, None);
+        let positions = entry_positions(&body, &expected);
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+
+        let group_body =
+            render_user_group(&config, &admin(), "http://host", "tok", None, None, "g1")
+                .expect("分组可渲染");
+        let positions = entry_positions(&group_body, &expected);
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{group_body}"
+        );
+
+        let groups = user_view(&config, &admin(), "http://host", "tok", None, None);
+        let order: Vec<&str> = groups[0]
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect();
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn sort_view_keeps_relative_order_after_channel_filter() {
+        let config = config_with(vec![sort_view_group()]);
+        let mut viewer = plain(&["g1"]);
+        viewer.channel_filter_enabled = true;
+        viewer.allowed_channel_ids = vec!["g1/a".into(), "g1/x".into(), "g1/b".into()];
+        let body = render_user(&config, &viewer, "http://host", "tok", None, None);
+        assert!(!body.contains("/a2."), "被过滤频道不输出");
+        let positions = entry_positions(&body, &["b", "x", "a"]);
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+        let groups = user_view(&config, &viewer, "http://host", "tok", None, None);
+        let order: Vec<&str> = groups[0]
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect();
+        assert_eq!(order, vec!["b", "x", "a"]);
     }
 
     #[test]

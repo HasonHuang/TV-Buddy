@@ -120,11 +120,13 @@
 | `origin` | string | `manual` | `manual` / `sync` |
 | `source_id` | string | 空 | 创建该分组的源 id。只用于显示与清理 |
 | `source_group` | string | 空 | 上游原分组名。同源内匹配用 |
+| `sort_view` | object | 空 | 排序视图。只影响播放输出与面板显示顺序。同步不改写该字段 |
 
 序列化：
 
 - `origin=manual` 时省略。
 - `source_id` 与 `source_group` 为空时省略。
+- `sort_view` 为空时省略。字段与校验见 [`03-http-contract.md`](03-http-contract.md) §6.2 与 [`04-config-and-storage.md`](04-config-and-storage.md) §1.3.2。
 
 ### 3.4 频道 `[[groups.channels]]`
 
@@ -248,6 +250,8 @@
    - 只剩其他源的同步频道：改挂该源。
    - 只剩手工或固定频道：转为 `manual`，清空来源字段。
 8. 手工分组永不自动删除。手工频道永不自动删除。
+
+同步只改写基础频道数组，不改写 `Group.sort_view`。同步新增频道追加到基础顺序末尾；删除频道后，对应视图项保留为未匹配项。播放输出按派生顺序排列，基础数组保持同步计划顺序。
 
 “更新”指上游字段实际变化：`name`、`source_name`、`url`、`headers`、`tvg_id`、`tvg_name`、`tvg_logo`、`group_title`。值相同不计。
 
