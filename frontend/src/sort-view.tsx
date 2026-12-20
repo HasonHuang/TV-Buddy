@@ -45,8 +45,16 @@ function setRowDragImage(event: DragEvent<HTMLElement>) {
   ghost.style.width = `${rect.width}px`;
   ghost.style.height = `${rect.height}px`;
   document.body.append(ghost);
-  const offsetX = Math.min(rect.width, Math.max(0, event.clientX - rect.left));
-  const offsetY = Math.min(rect.height, Math.max(0, event.clientY - rect.top));
+  // 强制完成布局后再设置影像。部分浏览器不会在 setDragImage 内同步布局。
+  const ghostRect = ghost.getBoundingClientRect();
+  const offsetX = Math.min(
+    ghostRect.width,
+    Math.max(0, event.clientX - rect.left),
+  );
+  const offsetY = Math.min(
+    ghostRect.height,
+    Math.max(0, event.clientY - rect.top),
+  );
   event.dataTransfer.setDragImage(ghost, Math.round(offsetX), Math.round(offsetY));
   window.setTimeout(() => ghost.remove(), 0);
 }
@@ -83,6 +91,54 @@ function orderByZone(items: DraftItem[]): DraftItem[] {
     ...items.filter((item) => item.zone === 'top'),
     ...items.filter((item) => item.zone === 'bottom'),
   ];
+}
+
+function sameDraftOrder(left: DraftItem[], right: DraftItem[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (item, index) =>
+        item.uid === right[index].uid && item.zone === right[index].zone,
+    )
+  );
+}
+
+/** 把拖动项移入目标项所在的区，并插到目标项前或后。顺序不变时返回原数组。 */
+function moveItemNear(
+  current: DraftItem[],
+  draggedUid: string,
+  targetUid: string,
+  after: boolean,
+): DraftItem[] {
+  if (draggedUid === targetUid) return current;
+  const dragged = current.find((entry) => entry.uid === draggedUid);
+  const target = current.find((entry) => entry.uid === targetUid);
+  if (!dragged || !target) return current;
+  const remaining = current.filter((entry) => entry.uid !== draggedUid);
+  const targetIndex = remaining.findIndex((entry) => entry.uid === targetUid);
+  const moved = { ...dragged, zone: target.zone };
+  const next = [...remaining];
+  next.splice(targetIndex + (after ? 1 : 0), 0, moved);
+  const ordered = orderByZone(next);
+  return sameDraftOrder(ordered, current) ? current : ordered;
+}
+
+/** 把拖动项移到目标区末尾。顺序不变时返回原数组。 */
+function moveItemToZoneEnd(
+  current: DraftItem[],
+  draggedUid: string,
+  zone: Zone,
+): DraftItem[] {
+  const dragged = current.find((entry) => entry.uid === draggedUid);
+  if (!dragged) return current;
+  const remaining = current.filter((entry) => entry.uid !== draggedUid);
+  const moved = { ...dragged, zone };
+  const targetZone = remaining.filter((entry) => entry.zone === zone);
+  const other = remaining.filter((entry) => entry.zone !== zone);
+  const ordered = orderByZone(
+    zone === 'top' ? [...targetZone, moved, ...other] : [...other, ...targetZone, moved],
+  );
+  return sameDraftOrder(ordered, current) ? current : ordered;
 }
 
 function sourceSummary(channels: Channel[], sourceNames: Record<string, string>): string {
@@ -348,6 +404,8 @@ export function SortViewDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const dragStartDraftRef = useRef<DraftItem[] | null>(null);
+  const dropCommittedRef = useRef(false);
   const hasStoredView = baseline !== '[]';
   const clean = useMemo(() => cleanItems(draft), [draft]);
   const dirty = signature(clean) !== baseline;
@@ -445,37 +503,16 @@ export function SortViewDialog({
     });
   };
 
-  const dropOnItem = (draggedUid: string, targetUid: string, after: boolean) => {
+  /** 拖动经过时实时重排草稿，列表直接显示落点腾位结果。 */
+  const previewOnItem = (draggedUid: string, targetUid: string, after: boolean) => {
     if (busy || draggedUid === targetUid) return;
-    setDraft((current) => {
-      const dragged = current.find((entry) => entry.uid === draggedUid);
-      const target = current.find((entry) => entry.uid === targetUid);
-      if (!dragged || !target) return current;
-      const remaining = current.filter((entry) => entry.uid !== draggedUid);
-      const moved = { ...dragged, zone: target.zone };
-      const targetIndex = remaining.findIndex((entry) => entry.uid === targetUid);
-      const next = [...remaining];
-      next.splice(targetIndex + (after ? 1 : 0), 0, moved);
-      return orderByZone(next);
-    });
+    setDraft((current) => moveItemNear(current, draggedUid, targetUid, after));
   };
 
-  const dropOnZone = (draggedUid: string, zone: Zone) => {
+  /** 拖动经过区头或空区时实时移到该区末尾。 */
+  const previewOnZone = (draggedUid: string, zone: Zone) => {
     if (busy) return;
-    setDraft((current) => {
-      const dragged = current.find((entry) => entry.uid === draggedUid);
-      if (!dragged) return current;
-      if (dragged.zone === zone && current[current.length - 1]?.uid === draggedUid && zone === 'bottom') {
-        return current;
-      }
-      const remaining = current.filter((entry) => entry.uid !== draggedUid);
-      const moved = { ...dragged, zone };
-      const targetZone = remaining.filter((entry) => entry.zone === zone);
-      const other = remaining.filter((entry) => entry.zone !== zone);
-      return orderByZone(
-        zone === 'top' ? [...targetZone, moved, ...other] : [...other, ...targetZone, moved],
-      );
-    });
+    setDraft((current) => moveItemToZoneEnd(current, draggedUid, zone));
   };
 
   const removeItem = (uid: string) => {
@@ -547,13 +584,19 @@ export function SortViewDialog({
         className="sort-view-zone"
         aria-label={label}
         onDragOver={(event) => {
-          if (!busy && draggingUid !== '') event.preventDefault();
+          if (busy || draggingUid === '') return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          const target = event.target as Element | null;
+          if (target?.closest('.sort-view-items')) return;
+          previewOnZone(draggingUid, zone);
         }}
         onDrop={(event) => {
           if (busy || draggingUid === '') return;
           event.preventDefault();
           event.stopPropagation();
-          dropOnZone(draggingUid, zone);
+          dropCommittedRef.current = true;
+          previewOnZone(draggingUid, zone);
           setDraggingUid('');
         }}
       >
@@ -606,14 +649,27 @@ export function SortViewDialog({
                     if (busy || draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
+                    event.dataTransfer.dropEffect = 'move';
+                    if (draggingUid === item.uid) return;
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    previewOnItem(
+                      draggingUid,
+                      item.uid,
+                      event.clientY > rect.top + rect.height / 2,
+                    );
                   }}
                   onDrop={(event) => {
                     if (busy || draggingUid === '') return;
                     event.preventDefault();
                     event.stopPropagation();
+                    dropCommittedRef.current = true;
                     if (draggingUid !== item.uid) {
                       const rect = event.currentTarget.getBoundingClientRect();
-                      dropOnItem(draggingUid, item.uid, event.clientY > rect.top + rect.height / 2);
+                      previewOnItem(
+                        draggingUid,
+                        item.uid,
+                        event.clientY > rect.top + rect.height / 2,
+                      );
                     }
                     setDraggingUid('');
                   }}
@@ -627,12 +683,21 @@ export function SortViewDialog({
                         event.preventDefault();
                         return;
                       }
+                      dragStartDraftRef.current = draft;
+                      dropCommittedRef.current = false;
                       setDraggingUid(item.uid);
                       event.dataTransfer.effectAllowed = 'move';
                       event.dataTransfer.setData('text/plain', item.uid);
                       setRowDragImage(event);
                     }}
-                    onDragEnd={() => setDraggingUid('')}
+                    onDragEnd={() => {
+                      if (!dropCommittedRef.current && dragStartDraftRef.current) {
+                        setDraft(dragStartDraftRef.current);
+                      }
+                      dragStartDraftRef.current = null;
+                      dropCommittedRef.current = false;
+                      setDraggingUid('');
+                    }}
                   >
                     <Icon name="grip" size={13} />
                   </span>
