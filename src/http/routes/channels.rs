@@ -134,8 +134,12 @@ fn probe_view(
     result: Option<&QualityResult>,
     health_entries: &HashMap<String, health::Entry>,
 ) -> ProbeView {
-    let exempt_layer =
-        quality::exempt::channel(config, group, channel).map(|layer| layer.as_str().to_string());
+    // 归档组不参与质量校验，也不计为免检。与 `/quality/exemptions` 口径一致。
+    let exempt_layer = if group.access == "archived" {
+        None
+    } else {
+        quality::exempt::channel(config, group, channel).map(|layer| layer.as_str().to_string())
+    };
     let health_entry = health_entries
         .get(&format!("{}/{}", group.id, channel.id))
         .cloned();
@@ -189,6 +193,9 @@ fn quality_summary_json(
             if item.ok && item.action != "hidden" {
                 valid += 1;
             }
+        }
+        if group.access == "archived" {
+            continue;
         }
         if let Some(layer) = quality::exempt::channel(config, group, channel) {
             exempt += 1;

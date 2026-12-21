@@ -230,6 +230,8 @@ type QueryResultState = {
   loading: boolean;
   loadingMore: boolean;
   error: string;
+  /** 错误来自“加载更多”；重试时继续追加，不重载第一页。 */
+  errorFromMore: boolean;
   facets: { groups: { id: string; matched: number }[]; total_groups: number };
 };
 
@@ -827,6 +829,8 @@ export function GroupsPage({
   const [m3uMode, setM3uMode] = useState<'append' | 'merge' | 'replace'>('append');
   /** 正在发起单频道质量校验的 `gid/cid`。 */
   const [checkingQuality, setCheckingQuality] = useState('');
+  /** 正在读取最新质量开关以打开校验确认框的 `gid/cid`。 */
+  const [preparingQuality, setPreparingQuality] = useState('');
   const [qualityIgnoreCache, setQualityIgnoreCache] = useState(true);
   const [qualityConfirm, setQualityConfirm] = useState<{
     gid: string;
@@ -863,6 +867,9 @@ export function GroupsPage({
   const [queryReload, setQueryReload] = useState(0);
   const querySeqRef = useRef(0);
   const baselineSeqRef = useRef(0);
+  const metaRef = useRef<GroupsMeta | null>(null);
+  const channelOpenSeqRef = useRef(0);
+  const qualityConfirmSeqRef = useRef(0);
   /** 正在拖动的分组 id。为空表示没有拖动。 */
   const [dragging, setDragging] = useState('');
   /** 正在拖动的频道。只允许在同一分组内排序。 */
@@ -949,6 +956,7 @@ export function GroupsPage({
         const body = await api<GroupsResponse>('GET', '/groups');
         if (seq !== baselineSeqRef.current) return false;
         setGroups(body.items);
+        metaRef.current = body.meta;
         setMeta(body.meta);
         const live = new Set(body.items.map((group) => group.id));
         const keepLive = (current: string[]) => {
@@ -1005,6 +1013,15 @@ export function GroupsPage({
     setChannelCache({});
   }, []);
 
+  /** 已读完整组频道后，移除该组不再存在的选中项。 */
+  const pruneSelectedChannels = useCallback((gid: string, items: { id: string }[]) => {
+    const alive = new Set(items.map((item) => item.id));
+    setSelectedChannels((current) => {
+      const next = current.filter((item) => item.gid !== gid || alive.has(item.cid));
+      return next.length === current.length ? current : next;
+    });
+  }, []);
+
   /** 加载一个分组的频道。首次加载或“加载更多”。 */
   const loadGroupChannels = useCallback(
     async (gid: string, opts?: { append?: boolean; force?: boolean }) => {
@@ -1047,12 +1064,14 @@ export function GroupsPage({
           loadingMore: false,
           error: '',
         });
+        if (items.length >= page.total) pruneSelectedChannels(gid, items);
       } catch (error) {
         if (epoch !== cacheEpochRef.current || inFlightRef.current.get(gid) !== token) return;
         const latest = cacheRef.current[gid] ?? baseState;
         putGroupCache(gid, {
           ...latest,
-          ready: false,
+          // “加载更多”失败保留 ready，重试按钮才能继续追加。
+          ready: opts?.append ? latest.ready : false,
           loading: false,
           loadingMore: false,
           error: error instanceof Error ? error.message : String(error),
@@ -1061,7 +1080,7 @@ export function GroupsPage({
         if (inFlightRef.current.get(gid) === token) inFlightRef.current.delete(gid);
       }
     },
-    [putGroupCache],
+    [putGroupCache, pruneSelectedChannels],
   );
 
   // 浏览模式：展开的分组按需加载第一页，并发受限。
@@ -1114,8 +1133,8 @@ export function GroupsPage({
     const token = ++querySeqRef.current;
     let active = true;
     setQuery((previous) =>
-      previous
-        ? { ...previous, loading: true, loadingMore: false, error: '' }
+      previous && previous.key === queryFilterKey
+        ? { ...previous, loading: true, loadingMore: false, error: '', errorFromMore: false }
         : {
             key: queryFilterKey,
             items: [],
@@ -1124,6 +1143,7 @@ export function GroupsPage({
             loading: true,
             loadingMore: false,
             error: '',
+            errorFromMore: false,
             facets: { groups: [], total_groups: 0 },
           },
     );
@@ -1146,6 +1166,7 @@ export function GroupsPage({
           loading: false,
           loadingMore: false,
           error: '',
+          errorFromMore: false,
           facets: page.facets,
         });
       })
@@ -1160,6 +1181,7 @@ export function GroupsPage({
           loading: false,
           loadingMore: false,
           error: message,
+          errorFromMore: false,
           facets:
             previous && previous.key === queryFilterKey
               ? previous.facets
@@ -1182,10 +1204,18 @@ export function GroupsPage({
 
   const loadMoreQuery = useCallback(async () => {
     const current = query;
-    if (!current || current.loading || current.loadingMore || !current.hasMore) return;
+    if (
+      !current ||
+      current.key !== queryFilterKey ||
+      current.loading ||
+      current.loadingMore ||
+      !current.hasMore
+    ) {
+      return;
+    }
     const key = queryFilterKey;
     const token = ++querySeqRef.current;
-    setQuery({ ...current, loadingMore: true, error: '' });
+    setQuery({ ...current, loadingMore: true, error: '', errorFromMore: false });
     try {
       const page = await fetchChannelPage({
         q: settledKeyword,
@@ -1206,6 +1236,7 @@ export function GroupsPage({
           hasMore: page.has_more,
           loadingMore: false,
           error: '',
+          errorFromMore: false,
           facets: page.facets,
         };
       });
@@ -1214,7 +1245,7 @@ export function GroupsPage({
       const message = error instanceof Error ? error.message : String(error);
       setQuery((previous) =>
         previous && previous.key === key
-          ? { ...previous, loadingMore: false, error: message }
+          ? { ...previous, loadingMore: false, error: message, errorFromMore: true }
           : previous,
       );
     }
@@ -1241,8 +1272,9 @@ export function GroupsPage({
 
   const refreshGroup = useCallback(
     async (gid?: string) => {
-      const okBase = await loadBaseline(true);
-      if (!okBase) return;
+      // loadBaseline 被并发刷新取代时仍要清理目标组并重读查询，
+      // 否则该组会保留刷新前的频道缓存。
+      await loadBaseline(true);
       if (gid) deleteGroupCache(gid);
       if (queryMode) setQueryReload((value) => value + 1);
     },
@@ -1296,15 +1328,24 @@ export function GroupsPage({
       )
     : null;
 
-  /** 打开确认框前读取当前列表的全局质量开关。 */
-  const openQualityConfirm = (gid: string, cid: string, label: string) => {
-    setQualityIgnoreCache(true);
-    setQualityConfirm({
-      gid,
-      cid,
-      label,
-      measureOnly: meta ? !meta.quality_enabled : null,
-    });
+  /** 打开确认框前重读分组页摘要，避免用加载时的旧开关描述后果。 */
+  const openQualityConfirm = async (gid: string, cid: string, label: string) => {
+    const seq = ++qualityConfirmSeqRef.current;
+    setPreparingQuality(`${gid}/${cid}`);
+    try {
+      const okBase = await loadBaseline(true);
+      if (seq !== qualityConfirmSeqRef.current) return;
+      setQualityIgnoreCache(true);
+      const currentMeta = okBase ? metaRef.current : null;
+      setQualityConfirm({
+        gid,
+        cid,
+        label,
+        measureOnly: currentMeta ? !currentMeta.quality_enabled : null,
+      });
+    } finally {
+      if (seq === qualityConfirmSeqRef.current) setPreparingQuality('');
+    }
   };
 
   const checkQuality = async (gid: string, cid: string, ignoreCache: boolean) => {
@@ -1321,11 +1362,15 @@ export function GroupsPage({
     }
   };
 
-  // 分组被删除后，清掉失效的分组选中项。
+  // 分组被删除后，清掉失效的分组与频道选中项。
   useEffect(() => {
     const groupIds = new Set(groups.map((group) => group.id));
     setSelected((current) => {
       const next = current.filter((gid) => groupIds.has(gid));
+      return next.length === current.length ? current : next;
+    });
+    setSelectedChannels((current) => {
+      const next = current.filter((item) => groupIds.has(item.gid));
       return next.length === current.length ? current : next;
     });
   }, [groups]);
@@ -1375,6 +1420,13 @@ export function GroupsPage({
     }
   };
 
+  /** 关闭频道表单并作废在途详情请求。 */
+  const closeChannelForm = () => {
+    channelOpenSeqRef.current += 1;
+    setOpeningChannel('');
+    setChannelForm(null);
+  };
+
   const saveChannel = async () => {
     if (!channelForm) return;
     const { gid, form, prefetch, isNew } = channelForm;
@@ -1413,7 +1465,7 @@ export function GroupsPage({
       } else {
         await api('PUT', `/groups/${gid}/channels/${form.id}`, payload);
       }
-      setChannelForm(null);
+      closeChannelForm();
       ok(isNew ? '频道已创建' : '频道已保存');
       await refreshGroup(gid);
     } catch (error) {
@@ -1760,6 +1812,8 @@ export function GroupsPage({
   };
 
   const openGroup = (group?: Group | GroupSummary) => {
+    channelOpenSeqRef.current += 1;
+    setOpeningChannel('');
     setGroupForm({
       form: group
         ? {
@@ -1794,7 +1848,9 @@ export function GroupsPage({
 
   const openChannel = async (gid: string, cid?: string) => {
     setScriptManagerOpen(false);
+    const seq = ++channelOpenSeqRef.current;
     if (!cid) {
+      setOpeningChannel('');
       void loadScripts();
       setChannelForm({
         gid,
@@ -1837,6 +1893,7 @@ export function GroupsPage({
         'GET',
         `/groups/${gid}/channels/${cid}`,
       );
+      if (seq !== channelOpenSeqRef.current) return;
       void loadScripts();
       const channel = detail.channel;
       const script = text(channel, 'resolver_script');
@@ -1878,9 +1935,10 @@ export function GroupsPage({
       });
       setEffective({ key, loading: false, error: false, data: detail.effective });
     } catch (error) {
+      if (seq !== channelOpenSeqRef.current) return;
       err(error instanceof Error ? error.message : String(error));
     } finally {
-      setOpeningChannel('');
+      if (seq === channelOpenSeqRef.current) setOpeningChannel('');
     }
   };
 
@@ -1955,21 +2013,27 @@ export function GroupsPage({
     })),
   ];
 
+  /** 只使用匹配当前筛选键的查询结果；切换筛选后的首帧视为加载中。 */
+  const activeQuery =
+    queryMode && query && query.key === queryFilterKey ? query : null;
+  const queryFirstPageLoading =
+    queryMode && (activeQuery === null || (activeQuery.loading && activeQuery.items.length === 0));
+
   /** 查询模式按命中频道反推要显示的分组卡；只显示已有加载行的分组。 */
   const queryChannelsByGroup = useMemo(() => {
     const map = new Map<string, ChannelItem[]>();
-    for (const item of query?.items ?? []) {
+    for (const item of activeQuery?.items ?? []) {
       const list = map.get(item.gid);
       if (list) list.push(item);
       else map.set(item.gid, [item]);
     }
     return map;
-  }, [query?.items]);
+  }, [activeQuery?.items]);
 
   const queryFacets = useMemo(
     () =>
-      new Map((query?.facets.groups ?? []).map((item) => [item.id, item.matched])),
-    [query?.facets],
+      new Map((activeQuery?.facets.groups ?? []).map((item) => [item.id, item.matched])),
+    [activeQuery?.facets],
   );
 
   const visible = groups
@@ -1995,7 +2059,7 @@ export function GroupsPage({
   const totalChannels = groups.reduce((sum, group) => sum + group.channel_total, 0);
   /** 当前可见范围内的频道数。查询模式用服务端匹配总数。 */
   const shownChannels = queryMode
-    ? query?.total ?? 0
+    ? activeQuery?.total ?? 0
     : visible.reduce((sum, item) => sum + item.group.channel_total, 0);
   /** 当前可见分组里已展开的数量。 */
   const expandedVisible = visible.filter((item) => isExpanded(item.group.id)).length;
@@ -2125,7 +2189,10 @@ export function GroupsPage({
     <>
       {head}
 
-      <div className="filter-bar" aria-busy={queryMode && query?.loading ? true : undefined}>
+      <div
+        className="filter-bar"
+        aria-busy={queryMode && (activeQuery === null || activeQuery.loading) ? true : undefined}
+      >
         <input
           className="search"
           aria-label="搜索频道"
@@ -2198,15 +2265,17 @@ export function GroupsPage({
             </button>
           </div>
         )}
-        {queryMode && query?.loading && visible.length > 0 && (
+        {queryMode && (activeQuery === null || activeQuery.loading) && visible.length > 0 && (
           <span className="muted">筛选中…</span>
         )}
         {groups.length > 0 && (
           <span className="muted filter-count" aria-live="polite">
             {queryMode
-              ? query
-                ? `匹配 ${query.facets.total_groups} 个分组 · ${query.total} 个频道${
-                    query.items.length < query.total ? ` · 已加载 ${query.items.length}` : ''
+              ? activeQuery
+                ? `匹配 ${activeQuery.facets.total_groups} 个分组 · ${activeQuery.total} 个频道${
+                    activeQuery.items.length < activeQuery.total
+                      ? ` · 已加载 ${activeQuery.items.length}`
+                      : ''
                   }`
                 : '筛选中…'
               : filtering
@@ -2216,22 +2285,21 @@ export function GroupsPage({
         )}
       </div>
 
-      {queryMode && query?.loading && query.items.length === 0 && (
+      {queryFirstPageLoading && (
         <Card>
           <Loading compact text="正在筛选频道…" />
         </Card>
       )}
 
-      {visible.length === 0 &&
-        !(queryMode && query?.loading && query.items.length === 0) && (
+      {visible.length === 0 && !queryFirstPageLoading && (
           <Card>
             <Empty
               icon="groups"
               text={
                 groups.length === 0
                   ? '还没有分组。点「新建分组」创建，或用 M3U 导入现有清单。'
-                  : queryMode && query?.error
-                    ? `筛选失败：${query.error}`
+                  : queryMode && activeQuery?.error
+                    ? `筛选失败：${activeQuery.error}`
                     : '没有匹配的分组或频道。'
               }
               action={
@@ -2252,7 +2320,7 @@ export function GroupsPage({
                       新建分组
                     </button>
                   </div>
-                ) : queryMode && query?.error ? (
+                ) : queryMode && activeQuery?.error ? (
                   <button
                     className="ghost"
                     onClick={() => setQueryReload((value) => value + 1)}
@@ -2276,12 +2344,12 @@ export function GroupsPage({
         const viewSummary = group.view_summary;
         const queryMatched = queryMode ? queryFacets.get(group.id) ?? channels.length : null;
         const cache = queryMode ? null : channelCache[group.id];
-        const groupError = queryMode ? query?.error ?? '' : cache?.error ?? '';
+        const groupError = queryMode ? activeQuery?.error ?? '' : cache?.error ?? '';
         const groupLoading = queryMode
-          ? Boolean(query?.loading && channels.length === 0)
+          ? Boolean(activeQuery?.loading && channels.length === 0)
           : !cache || (!cache.ready && cache.error === '');
         const loadingMore = queryMode
-          ? Boolean(query?.loadingMore)
+          ? Boolean(activeQuery?.loadingMore)
           : Boolean(cache?.loadingMore);
         const groupTotal = queryMode
           ? queryMatched ?? group.channel_total
@@ -2817,16 +2885,20 @@ export function GroupsPage({
                             <button
                               className="chip"
                               title="立即校验这个频道。使用已保存的质量规则。"
-                              disabled={checkingQuality === menuKey}
+                              disabled={checkingQuality === menuKey || preparingQuality !== ''}
                               onClick={() =>
-                                openQualityConfirm(
+                                void openQualityConfirm(
                                   group.id,
                                   channel.id,
                                   channel.name || channel.id,
                                 )
                               }
                             >
-                              {checkingQuality === menuKey ? '已排入…' : '校验'}
+                              {checkingQuality === menuKey
+                                ? '已排入…'
+                                : preparingQuality === menuKey
+                                  ? '读取中…'
+                                  : '校验'}
                             </button>
                           ) : null}
                           <button
@@ -2921,18 +2993,21 @@ export function GroupsPage({
         );
       })}
 
-      {queryMode && query && query.items.length > 0 && (query.hasMore || query.error) && (
+      {queryMode && activeQuery && activeQuery.items.length > 0 && (activeQuery.hasMore || activeQuery.error) && (
         <div className="ch-empty">
           <span className="muted">
-            已加载 {query.items.length} / {query.total} 个匹配频道
+            已加载 {activeQuery.items.length} / {activeQuery.total} 个匹配频道
           </span>{' '}
-          {query.error ? (
+          {activeQuery.error ? (
             <>
-              <span className="muted">加载失败：{query.error}</span>{' '}
+              <span className="muted">加载失败：{activeQuery.error}</span>{' '}
               <button
                 className="ghost"
                 type="button"
-                onClick={() => setQueryReload((value) => value + 1)}
+                onClick={() => {
+                  if (activeQuery.errorFromMore) void loadMoreQuery();
+                  else setQueryReload((value) => value + 1);
+                }}
               >
                 重试
               </button>
@@ -2941,10 +3016,10 @@ export function GroupsPage({
             <button
               className="ghost"
               type="button"
-              disabled={Boolean(query.loadingMore)}
+              disabled={Boolean(activeQuery.loadingMore)}
               onClick={() => void loadMoreQuery()}
             >
-              {query.loadingMore ? '加载中…' : '加载更多'}
+              {activeQuery.loadingMore ? '加载中…' : '加载更多'}
             </button>
           )}
         </div>
@@ -3156,10 +3231,10 @@ export function GroupsPage({
       {channelForm && (
         <Modal
           title={channelForm.isNew ? '新建频道' : '编辑频道'}
-          onClose={() => setChannelForm(null)}
+          onClose={closeChannelForm}
           footer={
             <>
-              <button className="ghost" onClick={() => setChannelForm(null)}>
+              <button className="ghost" onClick={closeChannelForm}>
                 取消
               </button>
               <button onClick={() => void saveChannel()}>保存</button>

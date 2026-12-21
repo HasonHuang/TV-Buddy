@@ -800,24 +800,34 @@ impl AppState {
 
     /// 只调整分组或频道的基础顺序。
     ///
-    /// 排序不改变源计划语义，不运行质量联动钩子；否则计划哈希里的数组顺序
-    /// 会被当作源计划变更，触发不必要的重新同步与代次递增。
+    /// 排序不改变源计划语义，不运行质量联动钩子；但 `plan_hash` 包含数组顺序，
+    /// 所以同一事务内把源状态与 pending 的计划指纹对齐到新顺序，保持代次不变。
     pub async fn mutate_order<F>(&self, change: F) -> anyhow::Result<()>
     where
         F: FnOnce(&mut Config) -> anyhow::Result<()>,
     {
         let _admission = self.admission_lock.lock().await;
-        self.write_config_inner_with_post_commit(
-            ConfigWriteMode::Edit,
-            false,
-            false,
-            RevisionCheck::Skip,
-            move |config| {
-                change(config)?;
-                Ok(MutationOutput::default())
-            },
-            |_| {},
+        let write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut next = match self.config_store.load_tx(&tx)? {
+            Some(config) => config,
+            None => (*self.snapshot()).clone(),
+        };
+        change(&mut next)?;
+        let (_, saved) = self.config_store.save_tx(&tx, &next)?;
+        crate::quality::hooks::realign_plan_hashes_for_order_tx(
+            &tx,
+            &saved,
+            crate::schedule::now_epoch(),
         )?;
+        tx.commit()?;
+        drop(conn);
+        drop(write_guard);
+        self.replace(saved);
         Ok(())
     }
 
@@ -2253,6 +2263,137 @@ mod tests {
             assert!(cache.contains_key(&right_key));
             assert!(cache.contains_key("direct"));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_order_realigns_plan_hashes_without_bumping_generation() {
+        use crate::quality::identity::{PendingKind, PENDING_PAYLOAD_VERSION};
+        use crate::quality::task_store::{
+            GuardScope, NewPending, PendingState, SourceState, TaskStore,
+        };
+
+        let (state, dir) = test_state();
+        let mut config = (*state.snapshot()).clone();
+        config
+            .playlist
+            .sources
+            .push(crate::config::model::PlaylistSource {
+                id: "s1".into(),
+                name: "源".into(),
+                url: "http://up/list.m3u".into(),
+                mode: "sync".into(),
+                enabled: true,
+                ..Default::default()
+            });
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "同步组".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            mode: "proxy".into(),
+            channels: vec![
+                Channel {
+                    id: "c1".into(),
+                    url: "http://up/c1.m3u8".into(),
+                    source_id: "s1".into(),
+                    source_key: "k1".into(),
+                    sync_follow: true,
+                    ..Channel::default()
+                },
+                Channel {
+                    id: "c2".into(),
+                    url: "http://up/c2.m3u8".into(),
+                    source_id: "s1".into(),
+                    source_key: "k2".into(),
+                    sync_follow: true,
+                    ..Channel::default()
+                },
+            ],
+            ..Group::default()
+        });
+        state.replace_config(config).await.expect("保存配置");
+
+        let before_config = state.snapshot();
+        let source = before_config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("源")
+            .clone();
+        let before_hash = crate::quality::identity::plan_hash(&before_config, &source);
+        let seeded_state = SourceState {
+            source_id: "s1".into(),
+            incarnation: "inc-order".into(),
+            generation: 7,
+            plan_hash: before_hash.clone(),
+            resync_due: 99,
+            recovery_attempts: 2,
+            recovery_next_due: 55,
+            updated_at: 10,
+        };
+        let pending = NewPending {
+            source_id: "s1".into(),
+            incarnation: "inc-order".into(),
+            generation: 7,
+            kind: PendingKind::New,
+            existing_gid: String::new(),
+            existing_cid: String::new(),
+            existing_key: String::new(),
+            existing_url_hash: String::new(),
+            planned_key: "k3".into(),
+            candidate_fingerprint: "fp".into(),
+            payload_version: PENDING_PAYLOAD_VERSION,
+            payload: "{}".into(),
+            plan_hash: before_hash.clone(),
+            state: PendingState::AwaitingProbe,
+            attempts: 0,
+            guard_scope: GuardScope::Source,
+            next_due: 0,
+        };
+        state
+            .task_store
+            .with_tx(|tx| {
+                TaskStore::put_source_state_tx(tx, &seeded_state)?;
+                TaskStore::replace_source_pending_tx(tx, "s1", std::slice::from_ref(&pending))
+            })
+            .expect("写入源状态与 pending");
+
+        state
+            .mutate_order(|config| {
+                let group = config
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.id == "g1")
+                    .expect("分组");
+                group.channels.reverse();
+                Ok(())
+            })
+            .await
+            .expect("调整顺序");
+
+        let after_config = state.snapshot();
+        let after_hash = crate::quality::identity::plan_hash(&after_config, &source);
+        assert_ne!(after_hash, before_hash, "排序必须改变 plan_hash");
+        let saved = state
+            .task_store
+            .source_state("s1")
+            .expect("查询源状态")
+            .expect("源状态存在");
+        assert_eq!(saved.plan_hash, after_hash, "源状态指纹必须对齐新顺序");
+        assert_eq!(saved.generation, 7, "排序不得递增代次");
+        assert_eq!(saved.incarnation, "inc-order");
+        assert_eq!(saved.resync_due, 99, "排序不得设置重新同步标记");
+        assert_eq!(saved.recovery_attempts, 2);
+        assert_eq!(saved.recovery_next_due, 55);
+        let rows = state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].plan_hash, after_hash, "pending 指纹必须对齐新顺序");
+        assert_eq!(rows[0].generation, 7, "pending 代次不得变化");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

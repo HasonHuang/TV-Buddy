@@ -11944,8 +11944,16 @@ async fn panel_channel_list_filters_by_probe_state() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{none_only}");
-    assert_eq!(none_only["total"], json!(1));
-    assert_eq!(none_only["items"][0]["gid"], json!("op"));
+    // 归档组不参与免检判定，未检测的归档频道归入“暂无结果”。
+    assert_eq!(none_only["total"], json!(2));
+    let none_gids: Vec<&str> = none_only["items"]
+        .as_array()
+        .expect("频道数组")
+        .iter()
+        .filter_map(|item| item["gid"].as_str())
+        .collect();
+    assert!(none_gids.contains(&"op"));
+    assert!(none_gids.contains(&"ar"));
 
     let (status, exempt_only) = panel_call(
         &fixture,
@@ -11956,7 +11964,15 @@ async fn panel_channel_list_filters_by_probe_state() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{exempt_only}");
-    assert_eq!(exempt_only["total"], json!(4));
+    assert_eq!(exempt_only["total"], json!(3));
+    assert!(
+        exempt_only["items"]
+            .as_array()
+            .expect("频道数组")
+            .iter()
+            .all(|item| item["gid"] != "ar"),
+        "归档组频道不得算作免检: {exempt_only}"
+    );
 
     // 分组头汇总包含这些结果。
     let (status, groups) = panel_call(
@@ -11975,4 +11991,10 @@ async fn panel_channel_list_filters_by_probe_state() {
     let pm = items.iter().find(|group| group["id"] == "pm").expect("pm");
     assert_eq!(pm["quality_summary"]["tested"], json!(1));
     assert_eq!(pm["quality_summary"]["valid"], json!(1));
+    let ar = items.iter().find(|group| group["id"] == "ar").expect("ar");
+    assert_eq!(
+        ar["quality_summary"]["exempt"],
+        json!(0),
+        "归档组汇总不得计入免检: {ar}"
+    );
 }

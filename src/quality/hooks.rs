@@ -405,6 +405,31 @@ pub fn apply_config_effects(
     Ok(effects)
 }
 
+/// 仅调整分组或频道顺序后，把源状态与 pending 的计划指纹对齐到新配置。
+///
+/// 不改变代次、incarnation 或 resync_due。顺序变化不改变源计划语义，
+/// 但 `plan_hash` 包含数组顺序；不同步会让后续准入与同步误判为计划变更。
+pub(crate) fn realign_plan_hashes_for_order_tx(
+    tx: &Transaction<'_>,
+    config: &Config,
+    now: i64,
+) -> anyhow::Result<()> {
+    for source in &config.playlist.sources {
+        let plan_hash = identity::plan_hash(config, source);
+        tx.execute(
+            "UPDATE quality_source_state SET plan_hash = ?2, updated_at = ?3 \
+             WHERE source_id = ?1 AND plan_hash != ?2",
+            rusqlite::params![source.id.as_str(), plan_hash.as_str(), now],
+        )?;
+        tx.execute(
+            "UPDATE quality_pending SET plan_hash = ?2, updated_at = ?3 \
+             WHERE source_id = ?1 AND plan_hash != ?2",
+            rusqlite::params![source.id.as_str(), plan_hash.as_str(), now],
+        )?;
+    }
+    Ok(())
+}
+
 /// 配置提交后、仍持有 `admission_lock` 时执行队列取消与运行时重建。
 pub fn apply_post_commit(state: &AppState, effects: &HookEffects, config: &Config) {
     if effects.cancel_all {
