@@ -154,6 +154,33 @@ impl QualityStore {
         Ok((usize::try_from(total).unwrap_or(usize::MAX), items))
     }
 
+    /// 按结果键批量读取。键不存在时跳过。
+    pub fn get_many(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, QualityResult>> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let mut statement = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM quality_results WHERE key = ?1"
+        ))?;
+        for key in keys {
+            if out.contains_key(key) {
+                continue;
+            }
+            if let Some(item) = statement
+                .query_row(params![key], row_to_result)
+                .optional()?
+            {
+                out.insert(key.clone(), item);
+            }
+        }
+        Ok(out)
+    }
+
     /// 到期结果。`next_check_at <= now`，按到期时间升序。
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<QualityResult>> {
         let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());

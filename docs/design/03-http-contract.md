@@ -342,6 +342,11 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | PUT | `/api/panel/groups/{gid}/channels/{cid}` | 局部字段 | `{"ok":true}` | F-004 |
 | DELETE | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"ok":true}`；缺 → `404` `Channel not found` | F-013 §5 |
 | POST | `/api/panel/subs/{id}/backfill-mode` | — | `{"ok":true,"updated":n,"modes":{"<模式>":n}}`；只回填未设置模式且 `mode_source != "manual"` 的同步频道 | 本实现扩展 |
+| GET | `/api/panel/groups` | 可选筛选由前端处理分组织；无组级请求参数 | `{"meta":{"quality_enabled","health_enabled","last_quality_run_id","revision","play_token","sources":[{"id","name","enabled"}]},"items":[{分组配置（不含 `channels`）,"channel_total","quality_summary":{"tested","valid","exempt","exempt_layers"},"view_summary":{"has_view","item_count","matched_channels","remainder_channels","total_channels","unmatched_items"},"mode_summary":{"explicit","unsafe_channels","unsafe_manual","unsafe_backfill"}}]}`；供分组管理页首屏 | 本实现扩展 |
+| GET | `/api/panel/channels` | `gid`、`q`、`probe`（`ok\|error\|exempt\|none`）、`source_id`、`access`（`public\|archived`）、`order`（`effective` 默认或 `base`）、`offset`（默认 0）、`limit`（默认 200，最大 500） | `{"items":[{"gid","id","cid","name","source_name","url","play_url","source_id","sync_follow","livestream","effective_mode","mode_differs","all_tracks","has_tvg_id","has_logo","prefetch","view_role","probe":{"state","source","exempt_layer","offline","quality","health"}}],"total","offset","limit","has_more","order","facets":{"groups":[{"id","matched"}],"total_groups"}}`；列表不返回完整编辑字段；`total` 是全部匹配数，不暗中截断 | 本实现扩展 |
+| GET | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"channel":{完整频道配置},"effective":{生效质量设置}}`；仅编辑弹窗打开时调用 | 本实现扩展 |
+| POST | `/api/panel/groups/{gid}/order` | `{"action":"top\|up\|down\|before\|after","anchor":"<gid>"}`；`before`/`after` 需 `anchor` | `{"ok":true}`；缺组 → `404`；缺锚点 → `400` | 本实现扩展 |
+| POST | `/api/panel/groups/{gid}/channels/{cid}/order` | 同上，`anchor` 为频道 id | `{"ok":true}`；缺组或频道 → `404`；缺锚点 → `400`；分组有排序视图 → `409` | 本实现扩展 |
 | GET | `/api/panel/groups/export` | — | 顶层**数组**（完整分组对象） | F-013 §1 |
 | POST | `/api/panel/groups/import` | — | 体为分组数组；id 已存在则跳过；`{"ok":true,"imported":n,"skipped":m}` | F-013 |
 | POST | `/api/panel/groups/import/force` | — | 同上，但同 id 覆盖 | F-013 |
@@ -360,6 +365,8 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | GET | `/api/panel/groups/{gid}/export` | — | 单个分组对象 | F-013 §1 |
 
 写入语义：分组与频道改动**立即写入数据库**；`PUT /config` 是**全量替换**（F-013 §6）。
+
+分组管理页读模型只用于页面展示：`/groups` 返回分组头与运行汇总，`/channels` 按展开/筛选分页读取频道。导入导出仍走下方独立端点，导出内容仍是纯配置。排序接口只改基础数组顺序，不读写整份配置。
 
 排序视图（`Group.sort_view`）语义：
 

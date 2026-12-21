@@ -104,6 +104,13 @@ T=$(curl -s -X POST "$B/api/panel/login" -H 'Content-Type: application/json' \
 A=(-H "Authorization: Bearer $T" -H 'Content-Type: application/json')
 code() { curl -s -o "$WORK/body" -w '%{http_code}' "$@"; }
 jget() { python3 -c "import sys,json;d=json.load(open('$WORK/body'));print($1)"; }
+# --- 分组页读模型（摘要与频道分离） ---
+check "分组列表 200" "200" "$(code "${A[@]}" "$B/api/panel/groups")"
+check "分组列表带汇总" "2" "$(jget 'd["items"][0]["channel_total"]')"
+check "分组列表不含频道数组" "False" "$(jget '"channels" in d["items"][0]')"
+check "频道列表 200" "200" "$(code "${A[@]}" "$B/api/panel/channels?gid=ga")"
+check "频道列表总数" "2" "$(jget 'd["total"]')"
+check "频道列表带状态" "exempt" "$(jget 'd["items"][0]["probe"]["source"]')"
 getcfg() { curl -s -H "Authorization: Bearer $T" "$B/api/panel/config" > "$1"; }
 putcfg() { curl -s -o /dev/null -w '%{http_code}' -X PUT "$B/api/panel/config" \
   -H "Authorization: Bearer $T" -H 'Content-Type: application/json' --data-binary "@$1"; }
@@ -262,7 +269,7 @@ PY
 )"
 
 # --- 前端已内嵌 A9/A10 的入口文案（ASCII needle，esbuild 会转义中文） ---
-PAGE=$(curl -s -H "Authorization: Bearer $T" "$B/page")
+PAGE=$(curl -s -H "Authorization: Bearer $T" "$B/page/panel")
 ASSET=$(printf '%s' "$PAGE" | grep -oE '/static/panel/assets/panel-[A-Za-z0-9_.-]*\.js' | head -n1)
 check "面板页引用 panel 资源" "yes" "$([ -n "$ASSET" ] && echo yes || echo no)"
 JS=$(curl -s "$B$ASSET")
@@ -277,7 +284,7 @@ needle 'groups.json' '导出全部文件名'
 # 上移/下移按钮改用 SVG 图标，产物里没有 ▲ 字面量。改查按钮标题。
 needle '上移分组' '分组上移按钮'
 needle '拖动排序' '分组拖动把手'
-needle 'selected_tracks' '全轨道徽章'
+needle 'all_tracks' '全轨道徽章'
 
 if [ "$fail" = "0" ]; then
   printf '分组管理冒烟测试全部通过\n'

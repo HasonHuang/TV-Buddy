@@ -798,6 +798,29 @@ impl AppState {
         Ok(revision)
     }
 
+    /// 只调整分组或频道的基础顺序。
+    ///
+    /// 排序不改变源计划语义，不运行质量联动钩子；否则计划哈希里的数组顺序
+    /// 会被当作源计划变更，触发不必要的重新同步与代次递增。
+    pub async fn mutate_order<F>(&self, change: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<()>,
+    {
+        let _admission = self.admission_lock.lock().await;
+        self.write_config_inner_with_post_commit(
+            ConfigWriteMode::Edit,
+            false,
+            false,
+            RevisionCheck::Skip,
+            move |config| {
+                change(config)?;
+                Ok(MutationOutput::default())
+            },
+            |_| {},
+        )?;
+        Ok(())
+    }
+
     /// 改配置：读库 → 改 → 落库 → 替换快照。
     ///
     /// 以数据库为唯一事实源，避免内存态覆盖外部直改

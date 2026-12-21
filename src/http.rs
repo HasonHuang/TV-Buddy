@@ -321,7 +321,11 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
         )
         .route("/epg/tz-preview/:id", get(routes::epg::tz_preview))
         .route("/epg/match-report", get(routes::epg::match_report))
-        .route("/groups", post(routes::groups::create_group))
+        .route(
+            "/groups",
+            get(routes::channels::list_groups).post(routes::groups::create_group),
+        )
+        .route("/channels", get(routes::channels::list_channels))
         .route("/groups/export", get(routes::groups::export_all))
         .route("/groups/import", post(routes::groups::import_groups))
         .route(
@@ -342,9 +346,16 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
             "/groups/:gid/channels",
             post(routes::groups::create_channel),
         )
+        .route("/groups/:gid/order", post(routes::channels::move_group))
         .route(
             "/groups/:gid/channels/:cid",
-            put(routes::groups::update_channel).delete(routes::groups::delete_channel),
+            get(routes::channels::channel_detail)
+                .put(routes::groups::update_channel)
+                .delete(routes::groups::delete_channel),
+        )
+        .route(
+            "/groups/:gid/channels/:cid/order",
+            post(routes::channels::move_channel),
         )
         .route("/groups/:gid/detach", post(routes::groups::detach_group))
         .route(

@@ -480,7 +480,7 @@ pub async fn me(
 ///
 /// 每个用户一个，`Purpose::WebUiLinks`，不过期。没有就建一个。
 /// 这样面板里的播放地址与订阅地址始终有效，不需要用户手工建设备令牌。
-fn ensure_web_token(state: &AppState, user: &User) -> Result<String, ApiError> {
+pub(crate) fn ensure_web_token(state: &AppState, user: &User) -> Result<String, ApiError> {
     if let Some(existing) = state
         .users
         .list_tokens(&user.id)

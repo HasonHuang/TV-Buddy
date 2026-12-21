@@ -15,22 +15,16 @@ import {
   type QualityResult,
   api,
   copyText,
-  fetchQualityEffective,
-  fetchQualityExemptions,
-  fetchQualityResults,
-  fetchQualityStatus,
-  putConfig,
   runQuality,
 } from './api';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
-import { QualityBadges, qualityCounts } from './quality';
+import { QualityBadges } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
 import { ScriptManagerModal } from './scripts';
 import { SortViewDialog } from './sort-view';
-import { activeView, projectChannels, summarizeView } from './sortViewCore.js';
 import {
   Badge,
   Card,
@@ -105,7 +99,7 @@ export type Group = {
   [key: string]: unknown;
 };
 
-/** `/api/panel/health` 的单频道条目。 */
+/** 检测状态里的健康探测条目。 */
 export type HealthEntry = {
   checked_at: number;
   consecutive_fails: number;
@@ -114,6 +108,162 @@ export type HealthEntry = {
   latency_ms: number | null;
   ok: boolean;
 };
+
+/** 行内检测状态：与前端提示优先级一致，服务端已计算。 */
+export type ChannelProbe = {
+  state: 'ok' | 'error' | 'exempt' | 'none';
+  source: 'exempt' | 'quality' | 'health' | 'none';
+  exempt_layer: string | null;
+  offline: boolean;
+  quality: QualityResult | null;
+  health: HealthEntry | null;
+};
+
+/** `GET /api/panel/channels` 的频道项。只含列表显示与操作需要的字段。 */
+export type ChannelItem = {
+  gid: string;
+  id: string;
+  cid?: string;
+  name: string;
+  source_name?: string;
+  url: string;
+  play_url: string;
+  source_id?: string;
+  sync_follow?: boolean;
+  livestream?: boolean;
+  effective_mode: string;
+  mode_differs: boolean;
+  all_tracks: boolean;
+  has_tvg_id: boolean;
+  has_logo: boolean;
+  prefetch?: unknown;
+  view_role?: 'top' | 'bottom' | null;
+  probe: ChannelProbe;
+};
+
+/** 分组头汇总。频道数组由 `/api/panel/channels` 按需加载。 */
+export type GroupSummary = {
+  id: string;
+  name: string;
+  mode: string;
+  access: string;
+  format: string;
+  headers?: unknown;
+  proxy?: unknown;
+  prefetch?: unknown;
+  offline_on_fail?: boolean;
+  quality?: QualityOverrideLike | null;
+  origin?: string;
+  source_id?: string;
+  source_group?: string;
+  sort_view?: SortView | null;
+  channel_total: number;
+  quality_summary: {
+    tested: number;
+    valid: number;
+    exempt: number;
+    exempt_layers: Record<string, number>;
+  };
+  view_summary: {
+    has_view: boolean;
+    item_count: number;
+    matched_channels: number;
+    remainder_channels: number;
+    total_channels: number;
+    unmatched_items: number;
+  };
+  mode_summary: {
+    explicit: number;
+    unsafe_channels: number;
+    unsafe_manual: number;
+    unsafe_backfill: number;
+  };
+  [key: string]: unknown;
+};
+
+export type GroupsMeta = {
+  quality_enabled: boolean;
+  health_enabled: boolean;
+  last_quality_run_id: string;
+  revision: number;
+  play_token: string;
+  sources: { id: string; name: string; enabled: boolean }[];
+};
+
+export type GroupsResponse = {
+  meta: GroupsMeta;
+  items: GroupSummary[];
+};
+
+export type ChannelsPage = {
+  items: ChannelItem[];
+  total: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  facets: {
+    groups: { id: string; matched: number }[];
+    total_groups: number;
+  };
+};
+
+/** 每组每页 200 条频道。 */
+const CHANNEL_PAGE_SIZE = 200;
+/** 展开加载的并发上限。 */
+const CHANNEL_LOAD_CONCURRENCY = 4;
+
+type GroupChannelState = {
+  items: ChannelItem[];
+  total: number;
+  /** 首次加载已完成（可能还有下一页）。 */
+  ready: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string;
+};
+
+type QueryResultState = {
+  key: string;
+  items: ChannelItem[];
+  total: number;
+  hasMore: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string;
+  facets: { groups: { id: string; matched: number }[]; total_groups: number };
+};
+
+type OrderAction = 'top' | 'up' | 'down' | 'before' | 'after';
+
+type ChannelQuery = {
+  gid?: string;
+  q?: string;
+  probe?: string;
+  source_id?: string;
+  access?: string;
+  order?: 'base';
+  offset?: number;
+  limit?: number;
+};
+
+function channelQueryString(params: ChannelQuery): string {
+  const search = new URLSearchParams();
+  if (params.gid) search.set('gid', params.gid);
+  if (params.q) search.set('q', params.q);
+  if (params.probe) search.set('probe', params.probe);
+  if (params.source_id) search.set('source_id', params.source_id);
+  if (params.access) search.set('access', params.access);
+  if (params.order) search.set('order', params.order);
+  if (params.offset !== undefined) search.set('offset', String(params.offset));
+  if (params.limit !== undefined) search.set('limit', String(params.limit));
+  const query = search.toString();
+  return query === '' ? '' : `?${query}`;
+}
+
+function fetchChannelPage(params: ChannelQuery): Promise<ChannelsPage> {
+  return api<ChannelsPage>('GET', `/channels${channelQueryString(params)}`);
+}
+
 
 const ACCESS: { value: string; label: string; desc: string }[] = [
   { value: 'public', label: '公开', desc: '正常出现在订阅里。' },
@@ -204,25 +354,6 @@ function dragGhost(event: DragEvent<HTMLElement>, name: string, note: string) {
   const rect = ghost.getBoundingClientRect();
   event.dataTransfer.setDragImage(ghost, rect.width / 2, rect.height / 2);
   window.setTimeout(() => ghost.remove(), 0);
-}
-
-/** 播放地址后缀由分组格式决定（S-URL-03）。 */
-function entryExt(group: Group): string {
-  return group.format === 'mpd' ? 'mpd' : 'm3u8';
-}
-
-function entryUrl(group: Group, channel: Channel): string {
-  return `${location.origin}/api/play/${group.id}/${channel.id}.${entryExt(group)}`;
-}
-
-/**
- * 播放地址。附上当前账号的播放凭证。
- *
- * 与订阅里的地址同规则（`src/playlist.rs::entry_url`）。
- */
-function playUrl(group: Group, channel: Channel, token: string): string {
-  if (token === '') return entryUrl(group, channel);
-  return `${location.origin}/api/play/token/${encodeURIComponent(token)}/${group.id}/${channel.id}.${entryExt(group)}`;
 }
 
 /** 读频道配置里的字符串字段；空串按未设置处理。 */
@@ -646,13 +777,21 @@ export function GroupsPage({
   onDirtyChange?: (dirty: boolean) => void;
 } = {}) {
   const { node, ok, err } = useToast();
-  const [groups, setGroups] = useState<Group[]>([]);
+  /** 分组头列表。频道数组另行按需加载，不放进这里。 */
+  const [groups, setGroups] = useState<GroupSummary[]>([]);
+  const [meta, setMeta] = useState<GroupsMeta | null>(null);
   /** 首次加载。已有数据后的刷新沿用列表，不切回加载占位。 */
   const [loading, setLoading] = useState(true);
   /** 页头刷新按钮的忙态。 */
   const [refreshing, setRefreshing] = useState(false);
   /** 频道关键字：匹配频道 ID、名称与源地址。 */
   const [keyword, setKeyword] = useState('');
+  /** 防抖后的关键字，服务端查询使用。 */
+  const [settledKeyword, setSettledKeyword] = useState('');
+  /** 质量状态筛选桶：`ok`、`error`、`exempt`、`none`；空串表示全部。 */
+  const [stateFilter, setStateFilter] = useState('');
+  /** 来源筛选：源 id；空串表示全部。 */
+  const [sourceFilter, setSourceFilter] = useState('');
   /** 分组筛选：分组 id；空串表示全部分组。 */
   const [groupFilter, setGroupFilter] = useState('');
   /** 访问范围筛选：`public`、`archived`；空串表示全部。 */
@@ -669,6 +808,10 @@ export function GroupsPage({
     isNew: boolean;
   } | null>(null);
   const [sortViewGroup, setSortViewGroup] = useState<Group | null>(null);
+  /** 正在读取排序视图所需完整频道时的分组 id。 */
+  const [loadingSortView, setLoadingSortView] = useState('');
+  /** 正在读取频道详情时的 `gid/cid`。 */
+  const [openingChannel, setOpeningChannel] = useState('');
   const [confirmBatch, setConfirmBatch] = useState(false);
   const [removing, setRemoving] = useState<
     {
@@ -682,15 +825,6 @@ export function GroupsPage({
   const [importing, setImporting] = useState<{ kind: 'json' | 'm3u'; force: boolean } | null>(null);
   const [importText, setImportText] = useState('');
   const [m3uMode, setM3uMode] = useState<'append' | 'merge' | 'replace'>('append');
-  const [health, setHealth] = useState<Record<string, HealthEntry>>({});
-  /** `[health].enabled`。关闭时不按探测结果下线。 */
-  const [healthEnabled, setHealthEnabled] = useState(true);
-  /** 全局质量检测开关。`null` = 读取中或读取失败。 */
-  const [qualityEnabled, setQualityEnabled] = useState<boolean | null>(null);
-  /** 质量结果，键为 `gid/cid`。读取失败时保持空，不影响分组页。 */
-  const [quality, setQuality] = useState<Record<string, QualityResult>>({});
-  /** 最近一次质量任务 ID，用于标记「上次结果」。 */
-  const [qualityLastRunId, setQualityLastRunId] = useState('');
   /** 正在发起单频道质量校验的 `gid/cid`。 */
   const [checkingQuality, setCheckingQuality] = useState('');
   const [qualityIgnoreCache, setQualityIgnoreCache] = useState(true);
@@ -698,22 +832,16 @@ export function GroupsPage({
     gid: string;
     cid: string;
     label: string;
-    /** 打开确认框时读取的全局质量开关；`null` = 读取失败。 */
+    /** 打开确认框时的全局质量开关；`null` = 未知。 */
     measureOnly: boolean | null;
   } | null>(null);
-  /** 免检频道：`gid/cid` → 免检来源层。读取失败时保留上次成功数据。 */
-  const [exemptions, setExemptions] = useState<Record<string, string>>({});
-  const [exemptionsReady, setExemptionsReady] = useState(false);
-  /** 弹窗里的生效设置。`key` 用于丢弃过期响应。 */
+  /** 弹窗里的生效设置。 */
   const [effective, setEffective] = useState<{
     key: string;
     loading: boolean;
     error: boolean;
     data: QualityEffective | null;
   } | null>(null);
-  const effectiveSeq = useRef(0);
-  /** 质量开关请求序号。丢弃过期响应。 */
-  const statusSeq = useRef(0);
   const [tracks, setTracks] = useState<{ gid: string; cid: string; body: string } | null>(null);
   /** 多选：批量删除与批量导出。 */
   const [multi, setMulti] = useState(false);
@@ -722,12 +850,19 @@ export function GroupsPage({
   const [selectedChannels, setSelectedChannels] = useState<{ gid: string; cid: string }[]>([]);
   /** 已展开的分组 id。默认空数组＝全部分组收起，不写回配置。 */
   const [expanded, setExpanded] = useState<string[]>(readExpandedGroups);
-  /** 搜索期间临时收起的分组。不持久化。 */
+  /** 查询期间临时收起的分组。不持久化。 */
   const [searchCollapsed, setSearchCollapsed] = useState<string[]>([]);
-  /** 搜索是否生效。 */
-  const searchActive = keyword.trim() !== '';
-  const isExpanded = (gid: string) =>
-    searchActive ? !searchCollapsed.includes(gid) : expanded.includes(gid);
+  /** 浏览模式每组的频道缓存。 */
+  const [channelCache, setChannelCache] = useState<Record<string, GroupChannelState>>({});
+  const cacheRef = useRef<Record<string, GroupChannelState>>({});
+  const cacheEpochRef = useRef(0);
+  const inFlightRef = useRef<Map<string, number>>(new Map());
+  const fetchSeqRef = useRef(0);
+  /** 服务端跨分组查询结果。 */
+  const [query, setQuery] = useState<QueryResultState | null>(null);
+  const [queryReload, setQueryReload] = useState(0);
+  const querySeqRef = useRef(0);
+  const baselineSeqRef = useRef(0);
   /** 正在拖动的分组 id。为空表示没有拖动。 */
   const [dragging, setDragging] = useState('');
   /** 正在拖动的频道。只允许在同一分组内排序。 */
@@ -743,15 +878,45 @@ export function GroupsPage({
   const [scripts, setScripts] = useState<string[]>([]);
   /** 解析脚本管理弹窗。从频道表单打开，不离开当前编辑。 */
   const [scriptManagerOpen, setScriptManagerOpen] = useState(false);
-  /** 当前账号的播放凭证。复制播放地址时附上，否则在开启凭证校验时是死链。 */
-  const [playToken, setPlayToken] = useState('');
-  /** 来源 id → 源名称。分组与频道徽章用。 */
-  const [sourceNames, setSourceNames] = useState<Record<string, string>>({});
+
+  /** 来源 id → 源名称。来自分组页自己的读接口。 */
+  const sourceNames = useMemo(
+    () =>
+      Object.fromEntries(
+        (meta?.sources ?? []).map((source) => [source.id, source.name || source.id]),
+      ),
+    [meta],
+  );
+  const qualityEnabled = meta ? meta.quality_enabled : null;
+  const healthEnabled = meta?.health_enabled ?? false;
+  const qualityLastRunId = meta?.last_quality_run_id ?? '';
+  const keywordTrimmed = keyword.trim();
+  const channelLevelFiltering =
+    settledKeyword !== '' || stateFilter !== '' || sourceFilter !== '';
+  const queryMode = channelLevelFiltering;
+  const sortLockedByFilter =
+    keywordTrimmed !== '' ||
+    stateFilter !== '' ||
+    sourceFilter !== '' ||
+    groupFilter !== '' ||
+    accessFilter !== '';
+  const isExpanded = (gid: string) =>
+    queryMode ? !searchCollapsed.includes(gid) : expanded.includes(gid);
 
   useEffect(() => {
-    // 新关键字重新展开命中的分组，只清临时状态，不动持久化状态。
-    setSearchCollapsed((current) => (current.length > 0 ? [] : current));
+    const next = keyword.trim();
+    if (next === '') {
+      setSettledKeyword('');
+      return;
+    }
+    const timer = window.setTimeout(() => setSettledKeyword(next), 250);
+    return () => window.clearTimeout(timer);
   }, [keyword]);
+
+  // 筛选条件变化后，重新从默认展开状态开始。
+  useEffect(() => {
+    setSearchCollapsed([]);
+  }, [settledKeyword, stateFilter, sourceFilter, groupFilter, accessFilter]);
 
   // 展开状态只影响本页显示，按浏览器记住。
   useEffect(() => {
@@ -777,171 +942,348 @@ export function GroupsPage({
     );
   }, [groupFilter]);
 
+  const loadBaseline = useCallback(
+    async (silent = false): Promise<boolean> => {
+      const seq = ++baselineSeqRef.current;
+      try {
+        const body = await api<GroupsResponse>('GET', '/groups');
+        if (seq !== baselineSeqRef.current) return false;
+        setGroups(body.items);
+        setMeta(body.meta);
+        const live = new Set(body.items.map((group) => group.id));
+        const keepLive = (current: string[]) => {
+          const next = current.filter((id) => live.has(id));
+          return next.length === current.length ? current : next;
+        };
+        setExpanded(keepLive);
+        setSearchCollapsed(keepLive);
+        for (const gid of Array.from(inFlightRef.current.keys())) {
+          if (!live.has(gid)) inFlightRef.current.delete(gid);
+        }
+        const nextCache: Record<string, GroupChannelState> = {};
+        for (const [gid, state] of Object.entries(cacheRef.current)) {
+          if (live.has(gid)) nextCache[gid] = state;
+        }
+        cacheRef.current = nextCache;
+        setChannelCache(nextCache);
+        return true;
+      } catch (error) {
+        if (seq === baselineSeqRef.current && !silent) {
+          err(error instanceof Error ? error.message : String(error));
+        }
+        return false;
+      } finally {
+        if (seq === baselineSeqRef.current) setLoading(false);
+      }
+    },
+    [err],
+  );
+
   useEffect(() => {
-    void api<{ token?: string }>('GET', '/me')
-      .then((body) => setPlayToken(body.token ?? ''))
-      .catch(() => setPlayToken(''));
+    void loadBaseline();
+  }, [loadBaseline]);
+
+  const putGroupCache = useCallback((gid: string, state: GroupChannelState) => {
+    const next = { ...cacheRef.current, [gid]: state };
+    cacheRef.current = next;
+    setChannelCache(next);
   }, []);
 
-  const load = useCallback(async (silent = false): Promise<boolean> => {
-    try {
-      const list = await api<Group[]>('GET', '/groups/export');
-      setGroups(list);
-      // 只保留仍存在的分组 id。加载失败时不清理，避免误删记忆。
-      const live = new Set(list.map((group) => group.id));
-      const keepLive = (current: string[]) => {
-        const next = current.filter((id) => live.has(id));
-        return next.length === current.length ? current : next;
-      };
-      setExpanded(keepLive);
-      setSearchCollapsed(keepLive);
-      // 逐频道探测结果；未启用探测时为空对象。
-      const body = await api<{ enabled?: boolean; entries?: Record<string, HealthEntry> }>(
-        'GET',
-        '/health',
-      );
-      setHealthEnabled(body.enabled !== false);
-      setHealth(body.entries ?? {});
-      const playlist = await api<{ sources?: { id: string; name: string }[] }>(
-        'GET',
-        '/playlist',
-      ).catch(() => ({ sources: [] }));
-      setSourceNames(
-        Object.fromEntries(
-          (playlist.sources ?? []).map((source) => [source.id, source.name || source.id]),
-        ),
-      );
-      return true;
-    } catch (error) {
-      if (!silent) err(error instanceof Error ? error.message : String(error));
-      return false;
-    } finally {
-      setLoading(false);
-    }
-  }, [err]);
+  const deleteGroupCache = useCallback((gid: string) => {
+    inFlightRef.current.delete(gid);
+    if (!(gid in cacheRef.current)) return;
+    const next = { ...cacheRef.current };
+    delete next[gid];
+    cacheRef.current = next;
+    setChannelCache(next);
+  }, []);
 
+  const resetAllCaches = useCallback(() => {
+    cacheEpochRef.current += 1;
+    inFlightRef.current.clear();
+    cacheRef.current = {};
+    setChannelCache({});
+  }, []);
+
+  /** 加载一个分组的频道。首次加载或“加载更多”。 */
+  const loadGroupChannels = useCallback(
+    async (gid: string, opts?: { append?: boolean; force?: boolean }) => {
+      const current = cacheRef.current[gid];
+      if (opts?.append) {
+        if (!current || !current.ready || current.loadingMore || current.loading) return;
+        if (current.items.length >= current.total) return;
+      } else if (!opts?.force) {
+        if (current && (current.ready || current.loading || current.error !== '')) return;
+      }
+      const token = ++fetchSeqRef.current;
+      const epoch = cacheEpochRef.current;
+      inFlightRef.current.set(gid, token);
+      const offset = opts?.append ? current?.items.length ?? 0 : 0;
+      const baseState: GroupChannelState = opts?.append && current
+        ? { ...current, loadingMore: true, error: '' }
+        : {
+            items: opts?.force ? current?.items ?? [] : [],
+            total: current?.total ?? 0,
+            ready: false,
+            loading: true,
+            loadingMore: false,
+            error: '',
+          };
+      putGroupCache(gid, baseState);
+      try {
+        const page = await fetchChannelPage({
+          gid,
+          offset,
+          limit: CHANNEL_PAGE_SIZE,
+        });
+        if (epoch !== cacheEpochRef.current || inFlightRef.current.get(gid) !== token) return;
+        const latest = cacheRef.current[gid] ?? baseState;
+        const items = opts?.append ? [...latest.items, ...page.items] : page.items;
+        putGroupCache(gid, {
+          items,
+          total: page.total,
+          ready: true,
+          loading: false,
+          loadingMore: false,
+          error: '',
+        });
+      } catch (error) {
+        if (epoch !== cacheEpochRef.current || inFlightRef.current.get(gid) !== token) return;
+        const latest = cacheRef.current[gid] ?? baseState;
+        putGroupCache(gid, {
+          ...latest,
+          ready: false,
+          loading: false,
+          loadingMore: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        if (inFlightRef.current.get(gid) === token) inFlightRef.current.delete(gid);
+      }
+    },
+    [putGroupCache],
+  );
+
+  // 浏览模式：展开的分组按需加载第一页，并发受限。
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (loading || queryMode) return;
+    const visibleIds = groups
+      .filter(
+        (group) =>
+          (groupFilter === '' || group.id === groupFilter) &&
+          (accessFilter === '' || group.access === accessFilter),
+      )
+      .map((group) => group.id);
+    const pending = visibleIds.filter((gid) => {
+      if (!expanded.includes(gid) || inFlightRef.current.has(gid)) return false;
+      const state = cacheRef.current[gid];
+      return !state || (!state.ready && !state.loading && state.error === '');
+    });
+    let slots = CHANNEL_LOAD_CONCURRENCY - inFlightRef.current.size;
+    for (const gid of pending) {
+      if (slots <= 0) break;
+      void loadGroupChannels(gid);
+      slots -= 1;
+    }
+  }, [
+    groups,
+    expanded,
+    groupFilter,
+    accessFilter,
+    queryMode,
+    loading,
+    channelCache,
+    loadGroupChannels,
+  ]);
 
-  /** 页头刷新：重读列表、探测与来源，并更新质量徽章。 */
+  const queryFilterKey = JSON.stringify([
+    settledKeyword,
+    stateFilter,
+    sourceFilter,
+    groupFilter,
+    accessFilter,
+  ]);
+
+  // 频道级筛选：一次服务端跨分组查询，不分组建循环请求。
+  useEffect(() => {
+    if (!queryMode) {
+      querySeqRef.current += 1;
+      setQuery(null);
+      return;
+    }
+    const token = ++querySeqRef.current;
+    let active = true;
+    setQuery((previous) =>
+      previous
+        ? { ...previous, loading: true, loadingMore: false, error: '' }
+        : {
+            key: queryFilterKey,
+            items: [],
+            total: 0,
+            hasMore: false,
+            loading: true,
+            loadingMore: false,
+            error: '',
+            facets: { groups: [], total_groups: 0 },
+          },
+    );
+    void fetchChannelPage({
+      q: settledKeyword,
+      probe: stateFilter,
+      source_id: sourceFilter,
+      gid: groupFilter,
+      access: accessFilter,
+      offset: 0,
+      limit: CHANNEL_PAGE_SIZE,
+    })
+      .then((page) => {
+        if (!active || token !== querySeqRef.current) return;
+        setQuery({
+          key: queryFilterKey,
+          items: page.items,
+          total: page.total,
+          hasMore: page.has_more,
+          loading: false,
+          loadingMore: false,
+          error: '',
+          facets: page.facets,
+        });
+      })
+      .catch((error) => {
+        if (!active || token !== querySeqRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setQuery((previous) => ({
+          key: queryFilterKey,
+          items: previous && previous.key === queryFilterKey ? previous.items : [],
+          total: previous && previous.key === queryFilterKey ? previous.total : 0,
+          hasMore: previous && previous.key === queryFilterKey ? previous.hasMore : false,
+          loading: false,
+          loadingMore: false,
+          error: message,
+          facets:
+            previous && previous.key === queryFilterKey
+              ? previous.facets
+              : { groups: [], total_groups: 0 },
+        }));
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    queryMode,
+    queryFilterKey,
+    queryReload,
+    settledKeyword,
+    stateFilter,
+    sourceFilter,
+    groupFilter,
+    accessFilter,
+  ]);
+
+  const loadMoreQuery = useCallback(async () => {
+    const current = query;
+    if (!current || current.loading || current.loadingMore || !current.hasMore) return;
+    const key = queryFilterKey;
+    const token = ++querySeqRef.current;
+    setQuery({ ...current, loadingMore: true, error: '' });
+    try {
+      const page = await fetchChannelPage({
+        q: settledKeyword,
+        probe: stateFilter,
+        source_id: sourceFilter,
+        gid: groupFilter,
+        access: accessFilter,
+        offset: current.items.length,
+        limit: CHANNEL_PAGE_SIZE,
+      });
+      if (token !== querySeqRef.current) return;
+      setQuery((previous) => {
+        if (!previous || previous.key !== key) return previous;
+        return {
+          ...previous,
+          items: [...previous.items, ...page.items],
+          total: page.total,
+          hasMore: page.has_more,
+          loadingMore: false,
+          error: '',
+          facets: page.facets,
+        };
+      });
+    } catch (error) {
+      if (token !== querySeqRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      setQuery((previous) =>
+        previous && previous.key === key
+          ? { ...previous, loadingMore: false, error: message }
+          : previous,
+      );
+    }
+  }, [
+    query,
+    queryFilterKey,
+    settledKeyword,
+    stateFilter,
+    sourceFilter,
+    groupFilter,
+    accessFilter,
+  ]);
+
+  const reloadAll = useCallback(
+    async (silent = false): Promise<boolean> => {
+      const okBase = await loadBaseline(silent);
+      if (!okBase) return false;
+      resetAllCaches();
+      setQueryReload((value) => value + 1);
+      return true;
+    },
+    [loadBaseline, resetAllCaches],
+  );
+
+  const refreshGroup = useCallback(
+    async (gid?: string) => {
+      const okBase = await loadBaseline(true);
+      if (!okBase) return;
+      if (gid) deleteGroupCache(gid);
+      if (queryMode) setQueryReload((value) => value + 1);
+    },
+    [loadBaseline, deleteGroupCache, queryMode],
+  );
+
+  /** 页头刷新：保留筛选、展开与选择，只重读当前需要的数据。 */
   const refresh = async () => {
     setRefreshing(true);
     try {
-      await load();
-      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
+      await reloadAll();
     } finally {
       setRefreshing(false);
     }
   };
 
-  // 质量结果单独读取。接口关闭或失败时不提示，分组页照常可用。
-  // 质量页改变结果后广播事件，这里重新拉取徽章数据。
+  // 质量结果变化后，刷新分组汇总与当前加载中的频道状态。
   useEffect(() => {
-    let active = true;
-    const loadQuality = () => {
-      fetchQualityResults({ limit: 500 })
-        .then((body) => {
-          if (!active) return;
-          setQualityLastRunId(body.last_run_id ?? '');
-          setQuality(
-            Object.fromEntries(
-              (body.items ?? []).map((item) => [`${item.gid}/${item.cid}`, item]),
-            ),
-          );
-        })
-        .catch(() => {
-          if (active) {
-            setQuality({});
-            setQualityLastRunId('');
-          }
-        });
+    const onQualityChanged = () => {
+      void reloadAll(true);
     };
-    loadQuality();
-    window.addEventListener('tv-buddy:quality-changed', loadQuality);
-    return () => {
-      active = false;
-      window.removeEventListener('tv-buddy:quality-changed', loadQuality);
-    };
-  }, []);
+    window.addEventListener('tv-buddy:quality-changed', onQualityChanged);
+    return () => window.removeEventListener('tv-buddy:quality-changed', onQualityChanged);
+  }, [reloadAll]);
 
-  // 全局质量开关决定显示哪条检测状态。读取失败时保持 null。
-  useEffect(() => {
-    let active = true;
-    const loadStatus = () => {
-      const seq = ++statusSeq.current;
-      fetchQualityStatus()
-        .then((status) => {
-          if (active && statusSeq.current === seq) setQualityEnabled(status.enabled);
-        })
-        .catch(() => {
-          if (active && statusSeq.current === seq) setQualityEnabled(null);
-        });
-    };
-    loadStatus();
-    window.addEventListener('tv-buddy:quality-changed', loadStatus);
-    return () => {
-      active = false;
-      window.removeEventListener('tv-buddy:quality-changed', loadStatus);
-    };
-  }, []);
-
-  // 免检频道列表。失败时保留最后一次成功数据；下次广播或刷新重试。
-  useEffect(() => {
-    let active = true;
-    const loadExemptions = () => {
-      fetchQualityExemptions()
-        .then((body) => {
-          if (!active) return;
-          setExemptions(
-            Object.fromEntries(
-              (body.items ?? []).map((item) => [`${item.gid}/${item.cid}`, item.layer]),
-            ),
-          );
-          setExemptionsReady(true);
-        })
-        .catch(() => {
-          // 保留旧数据给徽章用；摘要不再以「当前」口吻显示旧值。
-          if (active) setExemptionsReady(false);
-        });
-    };
-    loadExemptions();
-    window.addEventListener('tv-buddy:quality-changed', loadExemptions);
-    return () => {
-      active = false;
-      window.removeEventListener('tv-buddy:quality-changed', loadExemptions);
-    };
-  }, []);
-
-  /** 每个分组的免检频道数。从 `gid/cid` 键聚合。 */
-  const exemptByGroup = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const key of Object.keys(exemptions)) {
-      const index = key.indexOf('/');
-      if (index <= 0) continue;
-      const gid = key.slice(0, index);
-      map.set(gid, (map.get(gid) ?? 0) + 1);
-    }
-    return map;
-  }, [exemptions]);
-
-  /** 分组弹窗的生效提示。 */
+  /** 分组弹窗的生效提示。来自分组汇总，不依赖加载全部频道。 */
   const groupEffectiveHint = (() => {
-    if (!exemptionsReady) return '';
     if (!groupForm || groupForm.isNew) return '';
     const group = groups.find((item) => item.id === groupForm.form.id);
     if (!group || group.access === 'archived') return '';
-    const channels = group.channels ?? [];
-    if (channels.length === 0) return '';
-    const layers = channels
-      .map((channel) => exemptions[`${group.id}/${channel.id}`])
-      .filter((layer): layer is string => Boolean(layer));
-    if (layers.length === 0) return `当前：组内 0 / ${channels.length} 个频道免检。`;
-    const unique = [...new Set(layers)];
-    const source = unique.length === 1 ? `（来源：${exemptLayerLabel(unique[0])}）` : '';
-    return layers.length === channels.length
-      ? `当前：组内 ${channels.length} 个频道全部免检${source}。`
-      : `当前：组内 ${layers.length} / ${channels.length} 个频道免检${source}。`;
+    const total = group.channel_total;
+    if (total === 0) return '';
+    const summary = group.quality_summary;
+    if (summary.exempt === 0) return `当前：组内 0 / ${total} 个频道免检。`;
+    const layers = Object.entries(summary.exempt_layers)
+      .filter(([, count]) => count > 0)
+      .map(([layer]) => layer);
+    const source = layers.length === 1 ? `（来源：${exemptLayerLabel(layers[0])}）` : '';
+    return summary.exempt === total
+      ? `当前：组内 ${total} 个频道全部免检${source}。`
+      : `当前：组内 ${summary.exempt} / ${total} 个频道免检${source}。`;
   })();
 
   /** 频道弹窗标题旁的生效状态。与列表徽章一致。 */
@@ -954,39 +1296,15 @@ export function GroupsPage({
       )
     : null;
 
-  /** 读取弹窗对象的生效设置。用请求序号丢弃过期响应。 */
-  const loadEffective = (params: { gid?: string; cid?: string }, key: string) => {
-    if (!params.gid) {
-      setEffective(null);
-      return;
-    }
-    const seq = ++effectiveSeq.current;
-    setEffective({ key, loading: true, error: false, data: null });
-    fetchQualityEffective(params)
-      .then((data) => {
-        if (effectiveSeq.current !== seq) return;
-        setEffective({ key, loading: false, error: false, data });
-      })
-      .catch(() => {
-        if (effectiveSeq.current !== seq) return;
-        setEffective({ key, loading: false, error: true, data: null });
-      });
-  };
-
-  /** 打开确认框前刷新全局质量开关，避免用旧值描述操作后果。 */
-  const openQualityConfirm = async (gid: string, cid: string, label: string) => {
-    const seq = ++statusSeq.current;
-    let measureOnly: boolean | null = null;
-    try {
-      const status = await fetchQualityStatus();
-      measureOnly = !status.enabled;
-      if (statusSeq.current === seq) setQualityEnabled(status.enabled);
-    } catch {
-      if (statusSeq.current === seq) setQualityEnabled(null);
-    }
-    // 读取失败时保持 neutral（null），不承诺「只测量」。
+  /** 打开确认框前读取当前列表的全局质量开关。 */
+  const openQualityConfirm = (gid: string, cid: string, label: string) => {
     setQualityIgnoreCache(true);
-    setQualityConfirm({ gid, cid, label, measureOnly });
+    setQualityConfirm({
+      gid,
+      cid,
+      label,
+      measureOnly: meta ? !meta.quality_enabled : null,
+    });
   };
 
   const checkQuality = async (gid: string, cid: string, ignoreCache: boolean) => {
@@ -1003,21 +1321,11 @@ export function GroupsPage({
     }
   };
 
-  // 分组或频道被单独删除后，清掉已失效的选中项。
+  // 分组被删除后，清掉失效的分组选中项。
   useEffect(() => {
     const groupIds = new Set(groups.map((group) => group.id));
-    const channelIds = new Map(
-      groups.map((group) => [
-        group.id,
-        new Set((group.channels ?? []).map((channel) => channel.id)),
-      ]),
-    );
     setSelected((current) => {
       const next = current.filter((gid) => groupIds.has(gid));
-      return next.length === current.length ? current : next;
-    });
-    setSelectedChannels((current) => {
-      const next = current.filter((item) => channelIds.get(item.gid)?.has(item.cid) ?? false);
       return next.length === current.length ? current : next;
     });
   }, [groups]);
@@ -1061,8 +1369,7 @@ export function GroupsPage({
       }
       setGroupForm(null);
       ok(isNew ? '分组已创建' : '分组已保存');
-      await load();
-      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
+      await refreshGroup(isNew ? undefined : form.id);
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1108,8 +1415,7 @@ export function GroupsPage({
       }
       setChannelForm(null);
       ok(isNew ? '频道已创建' : '频道已保存');
-      await load();
-      window.dispatchEvent(new Event('tv-buddy:quality-changed'));
+      await refreshGroup(gid);
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1122,12 +1428,21 @@ export function GroupsPage({
       if (kind === 'group') {
         await api('DELETE', `/groups/${gid}`);
         ok('分组已删除');
+        setSelected((current) => current.filter((item) => item !== gid));
+        setSelectedChannels((current) => current.filter((item) => item.gid !== gid));
+        setExpanded((current) => current.filter((item) => item !== gid));
+        setSearchCollapsed((current) => current.filter((item) => item !== gid));
+        setRemoving(null);
+        await refreshGroup(undefined);
       } else {
         await api('DELETE', `/groups/${gid}/channels/${cid}`);
         ok('频道已删除');
+        setSelectedChannels((current) =>
+          current.filter((item) => !(item.gid === gid && item.cid === cid)),
+        );
+        setRemoving(null);
+        await refreshGroup(gid);
       }
-      setRemoving(null);
-      await load();
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1142,7 +1457,7 @@ export function GroupsPage({
           : `/groups/${gid}/channels/${cid}/detach`,
       );
       ok(kind === 'group' ? '分组已断开订阅' : '频道已断开订阅');
-      await load();
+      await refreshGroup(gid);
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1154,94 +1469,135 @@ export function GroupsPage({
     else err('复制失败，请手动选取');
   };
 
-  /**
-   * 重排后整份回写。
-   *
-   * 目标没有单独的排序端点：它在前端改数组顺序后 `PUT /api/panel/config` 全量保存，
-   * 本实现与之一致。播放列表按 `[[groups]]` / `[[groups.channels]]` 的数组顺序输出
-   * （`playlist::render_total`），所以顺序即订阅里的顺序。
-   */
-  const reorder = async (mutate: (list: Group[]) => boolean) => {
+  /** 按 id 和动作在本地数组中算出新顺序。无变化时返回 null。 */
+  const reorderLocal = <T extends { id: string }>(
+    items: T[],
+    id: string,
+    action: OrderAction,
+    anchor?: string,
+  ): T[] | null => {
+    const from = items.findIndex((item) => item.id === id);
+    if (from < 0) return null;
+    if (action === 'top') {
+      if (from === 0) return null;
+      const next = [...items];
+      const [moved] = next.splice(from, 1);
+      next.unshift(moved);
+      return next;
+    }
+    if (action === 'up') {
+      if (from === 0) return null;
+      const next = [...items];
+      [next[from - 1], next[from]] = [next[from], next[from - 1]];
+      return next;
+    }
+    if (action === 'down') {
+      if (from + 1 >= items.length) return null;
+      const next = [...items];
+      [next[from], next[from + 1]] = [next[from + 1], next[from]];
+      return next;
+    }
+    if (!anchor) return null;
+    const target = items.findIndex((item) => item.id === anchor);
+    if (target < 0 || target === from) return null;
+    const next = [...items];
+    const [moved] = next.splice(from, 1);
+    const targetIndex = next.findIndex((item) => item.id === anchor);
+    if (targetIndex < 0) return null;
+    const insertAt = targetIndex + (action === 'after' ? 1 : 0);
+    if (insertAt === from) return null;
+    next.splice(insertAt, 0, moved);
+    return next;
+  };
+
+  /** 调整分组顺序：只调专用顺序接口，不再整份读写配置。 */
+  const moveGroupOrder = async (gid: string, action: OrderAction, anchor?: string) => {
+    const next = reorderLocal(groups, gid, action, anchor);
+    if (!next) return;
+    setGroups(next);
     try {
-      const config = await api<{ groups?: Group[] } & Record<string, unknown>>('GET', '/config');
-      const list = config.groups ?? [];
-      if (!mutate(list)) return;
-      await putConfig({ ...config, groups: list });
-      // 顺序只影响分组列表；直接更新本地状态，不必重拉探测与播放列表。
-      setGroups(list);
+      await api('POST', `/groups/${gid}/order`, {
+        action,
+        ...(anchor ? { anchor } : {}),
+      });
       ok('顺序已保存');
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
-      // 保存冲突或失败时刷新，避免继续拿旧快照操作。
-      await load();
+      await loadBaseline(true);
     }
   };
 
-  /** 按 id 上移或下移分组，避免使用渲染快照里的下标。 */
-  const moveGroup = (gid: string, delta: number) =>
-    reorder((list) => {
-      const from = list.findIndex((item) => item.id === gid);
-      if (from < 0) return false;
-      const to = from + delta;
-      if (to < 0 || to >= list.length) return false;
-      const [moved] = list.splice(from, 1);
-      list.splice(to, 0, moved);
-      return true;
-    });
+  /** 按 id 上移或下移分组。 */
+  const moveGroup = (gid: string, delta: number) => {
+    void moveGroupOrder(gid, delta < 0 ? 'up' : 'down');
+  };
 
   /** 拖动或置顶排序：`targetGid` 为空表示把分组移到第一位。 */
-  const moveGroupTo = (gid: string, targetGid: string | null, after = false) =>
-    reorder((list) => {
-      const from = list.findIndex((item) => item.id === gid);
-      if (from < 0) return false;
-      if (targetGid === null) {
-        if (from === 0) return false;
-        const [moved] = list.splice(from, 1);
-        list.unshift(moved);
-        return true;
-      }
-      const to = list.findIndex((item) => item.id === targetGid);
-      if (to < 0 || from === to) return false;
-      const [moved] = list.splice(from, 1);
-      const at = to > from ? to - 1 : to;
-      list.splice(at + (after ? 1 : 0), 0, moved);
-      return true;
-    });
+  const moveGroupTo = (gid: string, targetGid: string | null, after = false) => {
+    void moveGroupOrder(
+      gid,
+      targetGid === null ? 'top' : after ? 'after' : 'before',
+      targetGid ?? undefined,
+    );
+  };
 
-  /** 在最新配置里按 id 找频道，避免使用渲染快照里的下标。 */
-  const moveChannel = (gid: string, cid: string, delta: number) =>
-    reorder((list) => {
-      const channels = list.find((item) => item.id === gid)?.channels;
-      if (!channels) return false;
-      const from = channels.findIndex((item) => item.id === cid);
-      if (from < 0) return false;
-      const to = from + delta;
-      if (to < 0 || to >= channels.length) return false;
-      const [moved] = channels.splice(from, 1);
-      channels.splice(to, 0, moved);
-      return true;
-    });
+  /** 调整频道基础顺序：只提交动作与锚点，位置由服务端在完整列表中算。 */
+  const moveChannelOrder = async (
+    gid: string,
+    cid: string,
+    action: OrderAction,
+    anchor?: string,
+  ) => {
+    const state = cacheRef.current[gid];
+    if (!state) return;
+    const from = state.items.findIndex((item) => item.id === cid);
+    if (from < 0) return;
+    const boundaryDown =
+      action === 'down' &&
+      from === state.items.length - 1 &&
+      state.items.length < state.total;
+    if (!boundaryDown) {
+      const next = reorderLocal(state.items, cid, action, anchor);
+      if (!next) return;
+      putGroupCache(gid, { ...state, items: next });
+    }
+    try {
+      await api('POST', `/groups/${gid}/channels/${cid}/order`, {
+        action,
+        ...(anchor ? { anchor } : {}),
+      });
+      ok('顺序已保存');
+      if (boundaryDown) {
+        // 目标在未加载页时重读第一页，保持与服务端完整顺序一致。
+        putGroupCache(gid, state);
+        await loadGroupChannels(gid, { force: true });
+      }
+    } catch (error) {
+      err(error instanceof Error ? error.message : String(error));
+      putGroupCache(gid, state);
+      await refreshGroup(gid);
+    }
+  };
+
+  /** 在缓存里按 id 上移或下移频道。 */
+  const moveChannel = (gid: string, cid: string, delta: number) => {
+    void moveChannelOrder(gid, cid, delta < 0 ? 'up' : 'down');
+  };
 
   /** 把频道插到目标频道的前面或后面；`targetCid` 为空表示移到第一位。 */
-  const moveChannelTo = (gid: string, cid: string, targetCid: string | null, after = false) =>
-    reorder((list) => {
-      const channels = list.find((item) => item.id === gid)?.channels;
-      if (!channels) return false;
-      const from = channels.findIndex((item) => item.id === cid);
-      if (from < 0) return false;
-      if (targetCid === null) {
-        if (from === 0) return false;
-        const [moved] = channels.splice(from, 1);
-        channels.unshift(moved);
-        return true;
-      }
-      const to = channels.findIndex((item) => item.id === targetCid);
-      if (to < 0 || from === to) return false;
-      const [moved] = channels.splice(from, 1);
-      const at = to > from ? to - 1 : to;
-      channels.splice(at + (after ? 1 : 0), 0, moved);
-      return true;
-    });
+  const moveChannelTo = (
+    gid: string,
+    cid: string,
+    targetCid: string | null,
+    after = false,
+  ) => {
+    void moveChannelOrder(
+      gid,
+      cid,
+      targetCid === null ? 'top' : after ? 'after' : 'before',
+      targetCid ?? undefined,
+    );
+  };
 
   const submitImport = async () => {
     if (!importing) return;
@@ -1283,7 +1639,7 @@ export function GroupsPage({
       }
       setImporting(null);
       setImportText('');
-      await load();
+      await reloadAll();
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
@@ -1295,7 +1651,8 @@ export function GroupsPage({
   };
 
   /** 复制该分组的 M3U 订阅链接。链接里带当前账号的播放凭证。 */
-  const copyGroupPlaylist = async (group: Group) => {
+  const copyGroupPlaylist = async (group: { id: string; name?: string }) => {
+    const playToken = meta?.play_token ?? '';
     if (playToken === '') {
       err('播放凭证未就绪，请刷新页面后再试');
       return;
@@ -1351,7 +1708,7 @@ export function GroupsPage({
   const toggleCollapsed = (gid: string) => {
     const toggle = (current: string[]) =>
       current.includes(gid) ? current.filter((item) => item !== gid) : [...current, gid];
-    if (searchActive) setSearchCollapsed(toggle);
+    if (queryMode) setSearchCollapsed(toggle);
     else setExpanded(toggle);
   };
 
@@ -1396,13 +1753,13 @@ export function GroupsPage({
       setSelected([]);
       setSelectedChannels([]);
       setMulti(false);
-      await load();
+      await reloadAll();
     } catch (error) {
       err(error instanceof Error ? error.message : String(error));
     }
   };
 
-  const openGroup = (group?: Group) => {
+  const openGroup = (group?: Group | GroupSummary) => {
     setGroupForm({
       form: group
         ? {
@@ -1435,85 +1792,142 @@ export function GroupsPage({
     setEffective(null);
   };
 
-  const openChannel = (gid: string, channel?: Channel) => {
+  const openChannel = async (gid: string, cid?: string) => {
     setScriptManagerOpen(false);
-    void loadScripts();
-    const script = channel ? text(channel, 'resolver_script') : '';
-    setChannelForm({
-      gid,
-      form: channel
-        ? {
-            id: channel.id,
-            name: channel.name,
-            url: channel.url,
-            logo: text(channel, 'logo') || text(channel, 'tvg_logo'),
-            tvgId: text(channel, 'tvg_id'),
-            tvgName: text(channel, 'tvg_name'),
-            mode: channel.mode ?? '',
-            originalMode: channel.mode ?? '',
-            modeFromSource: text(channel, 'mode_source').startsWith('sync:'),
-            upstream: script === '' ? 'static' : 'script',
-            script,
-            scriptArg: text(channel, 'resolver_arg'),
-            scriptTtl: String(channel.resolver_ttl ?? 30),
-            livestream: channel.livestream === true,
-            timeshiftHours: String(channel.timeshift_hours ?? 4),
-            timeshiftMaxGb: String(channel.timeshift_max_gb ?? 0),
-            offlineOnFail:
-              channel.offline_on_fail === true
-                ? 'on'
-                : channel.offline_on_fail === false
-                  ? 'off'
-                  : '',
-            qualityMode: qualityModeOf(channel.quality),
-            quality: channel.quality ?? null,
-            headers: headersToText(channel.headers),
-            proxy: proxyForm(channel.proxy),
-            sourceId: channel.source_id ?? '',
-            syncFollow: channel.sync_follow !== false,
-            originalFollow: channel.sync_follow !== false,
-          }
-        : {
-            id: '',
-            name: '',
-            url: '',
-            logo: '',
-            tvgId: '',
-            tvgName: '',
-            mode: '',
-            originalMode: '',
-            modeFromSource: false,
-            upstream: 'static',
-            script: '',
-            scriptArg: '',
-            scriptTtl: '30',
-            livestream: false,
-            timeshiftHours: '4',
-            timeshiftMaxGb: '0',
-            offlineOnFail: '',
-            qualityMode: '',
-            quality: null,
-            headers: '',
-            proxy: emptyProxy(),
-            sourceId: '',
-            syncFollow: true,
-            originalFollow: true,
-          },
-      prefetch: prefetchForm(channel?.prefetch),
-      isNew: !channel,
-    });
-    if (channel) loadEffective({ gid, cid: channel.id }, `${gid}/${channel.id}`);
-    else setEffective(null);
+    if (!cid) {
+      void loadScripts();
+      setChannelForm({
+        gid,
+        form: {
+          id: '',
+          name: '',
+          url: '',
+          logo: '',
+          tvgId: '',
+          tvgName: '',
+          mode: '',
+          originalMode: '',
+          modeFromSource: false,
+          upstream: 'static',
+          script: '',
+          scriptArg: '',
+          scriptTtl: '30',
+          livestream: false,
+          timeshiftHours: '4',
+          timeshiftMaxGb: '0',
+          offlineOnFail: '',
+          qualityMode: '',
+          quality: null,
+          headers: '',
+          proxy: emptyProxy(),
+          sourceId: '',
+          syncFollow: true,
+          originalFollow: true,
+        },
+        prefetch: prefetchForm(null),
+        isNew: true,
+      });
+      setEffective(null);
+      return;
+    }
+    const key = `${gid}/${cid}`;
+    setOpeningChannel(key);
+    try {
+      const detail = await api<{ channel: Channel; effective: QualityEffective }>(
+        'GET',
+        `/groups/${gid}/channels/${cid}`,
+      );
+      void loadScripts();
+      const channel = detail.channel;
+      const script = text(channel, 'resolver_script');
+      setChannelForm({
+        gid,
+        form: {
+          id: channel.id,
+          name: channel.name,
+          url: channel.url,
+          logo: text(channel, 'logo') || text(channel, 'tvg_logo'),
+          tvgId: text(channel, 'tvg_id'),
+          tvgName: text(channel, 'tvg_name'),
+          mode: channel.mode ?? '',
+          originalMode: channel.mode ?? '',
+          modeFromSource: text(channel, 'mode_source').startsWith('sync:'),
+          upstream: script === '' ? 'static' : 'script',
+          script,
+          scriptArg: text(channel, 'resolver_arg'),
+          scriptTtl: String(channel.resolver_ttl ?? 30),
+          livestream: channel.livestream === true,
+          timeshiftHours: String(channel.timeshift_hours ?? 4),
+          timeshiftMaxGb: String(channel.timeshift_max_gb ?? 0),
+          offlineOnFail:
+            channel.offline_on_fail === true
+              ? 'on'
+              : channel.offline_on_fail === false
+                ? 'off'
+                : '',
+          qualityMode: qualityModeOf(channel.quality),
+          quality: channel.quality ?? null,
+          headers: headersToText(channel.headers),
+          proxy: proxyForm(channel.proxy),
+          sourceId: channel.source_id ?? '',
+          syncFollow: channel.sync_follow !== false,
+          originalFollow: channel.sync_follow !== false,
+        },
+        prefetch: prefetchForm(channel.prefetch),
+        isNew: false,
+      });
+      setEffective({ key, loading: false, error: false, data: detail.effective });
+    } catch (error) {
+      err(error instanceof Error ? error.message : String(error));
+    } finally {
+      setOpeningChannel('');
+    }
   };
 
-  const needle = keyword.trim().toLowerCase();
-  /** 任一项筛选生效。空状态文案与「清除筛选」按钮共用。 */
-  const filtering = needle !== '' || groupFilter !== '' || accessFilter !== '';
-  /** 频道命中搜索：ID、名称、源地址任一包含关键字。 */
-  const matchesChannel = (channel: Channel) => {
-    if (needle === '') return true;
-    return `${channel.id} ${channel.name} ${channel.url}`.toLowerCase().includes(needle);
+  /** 打开排序视图前读取该组完整基础频道；弹窗需要全部频道才能派生顺序。 */
+  const openSortView = async (group: GroupSummary) => {
+    if (loadingSortView !== '') return;
+    setLoadingSortView(group.id);
+    try {
+      let channels: Channel[] = [];
+      let offset = 0;
+      let total = Number.POSITIVE_INFINITY;
+      while (channels.length < total) {
+        const page = await fetchChannelPage({
+          gid: group.id,
+          order: 'base',
+          offset,
+          limit: 500,
+        });
+        total = page.total;
+        if (page.items.length === 0) break;
+        channels = [...channels, ...(page.items as unknown as Channel[])];
+        offset = channels.length;
+        if (!page.has_more) break;
+      }
+      setSortViewGroup({
+        id: group.id,
+        name: group.name,
+        mode: group.mode,
+        access: group.access,
+        format: group.format,
+        sort_view: group.sort_view ?? null,
+        channels,
+      });
+    } catch (error) {
+      err(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingSortView('');
+    }
   };
+
+  /** 任一项筛选生效。空状态文案与「清除筛选」按钮共用。 */
+  const filtering =
+    keywordTrimmed !== '' ||
+    stateFilter !== '' ||
+    sourceFilter !== '' ||
+    groupFilter !== '' ||
+    accessFilter !== '';
   const groupOptions = [
     { value: '', label: '全部分组' },
     ...groups.map((group) => ({
@@ -1526,70 +1940,63 @@ export function GroupsPage({
     { value: '', label: '全部访问范围' },
     ...ACCESS.map((item) => ({ value: item.value, label: item.label })),
   ];
-  /** 每个分组按排序视图派生出的显示顺序、角色与数量。输入始终是基础频道。 */
-  const derivedViews = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        channels: Channel[];
-        roles: Map<string, 'top' | 'bottom' | 'remainder'>;
-        hasView: boolean;
-        summary: {
-          matchedChannels: number;
-          remainderChannels: number;
-          unmatchedItems: number;
-          totalChannels: number;
-          itemCount: number;
-        } | null;
-      }
-    >();
-    for (const group of groups) {
-      const raw = group.channels ?? [];
-      const view = activeView(group);
-      if (!view) {
-        map.set(group.id, { channels: raw, roles: new Map(), hasView: false, summary: null });
-        continue;
-      }
-      const projection = projectChannels(raw, view);
-      const roles = new Map<string, 'top' | 'bottom' | 'remainder'>();
-      for (const entry of projection.ordered) {
-        roles.set(entry.channel.id, entry.role);
-      }
-      const summary = summarizeView(raw, view);
-      map.set(group.id, {
-        channels: projection.ordered.map((entry) => entry.channel),
-        roles,
-        hasView: true,
-        summary: {
-          matchedChannels: summary.matchedChannels,
-          remainderChannels: summary.remainderChannels,
-          unmatchedItems: summary.unmatchedItems,
-          totalChannels: summary.totalChannels,
-          itemCount: summary.items.length,
-        },
-      });
+  const stateOptions = [
+    { value: '', label: '全部状态' },
+    { value: 'ok', label: '正常' },
+    { value: 'error', label: '异常' },
+    { value: 'exempt', label: '免检' },
+    { value: 'none', label: '暂无结果' },
+  ];
+  const sourceOptions = [
+    { value: '', label: '全部来源' },
+    ...(meta?.sources ?? []).map((source) => ({
+      value: source.id,
+      label: source.name || source.id,
+    })),
+  ];
+
+  /** 查询模式按命中频道反推要显示的分组卡；只显示已有加载行的分组。 */
+  const queryChannelsByGroup = useMemo(() => {
+    const map = new Map<string, ChannelItem[]>();
+    for (const item of query?.items ?? []) {
+      const list = map.get(item.gid);
+      if (list) list.push(item);
+      else map.set(item.gid, [item]);
     }
     return map;
-  }, [groups]);
+  }, [query?.items]);
 
-  /** 先按分组与访问范围过滤分组，再按关键字过滤组内频道。
-   *
-   * 关键字生效时，组内只保留命中的频道；没有命中频道的分组不显示。
-   */
+  const queryFacets = useMemo(
+    () =>
+      new Map((query?.facets.groups ?? []).map((item) => [item.id, item.matched])),
+    [query?.facets],
+  );
+
   const visible = groups
-    .filter((group) => groupFilter === '' || group.id === groupFilter)
-    .filter((group) => accessFilter === '' || group.access === accessFilter)
+    .filter((group) => {
+      if (queryMode) {
+        if (!queryChannelsByGroup.has(group.id)) return false;
+        if (groupFilter !== '' && group.id !== groupFilter) return false;
+        if (accessFilter !== '' && group.access !== accessFilter) return false;
+        return true;
+      }
+      if (groupFilter !== '' && group.id !== groupFilter) return false;
+      if (accessFilter !== '' && group.access !== accessFilter) return false;
+      return true;
+    })
     .map((group) => ({
       group,
-      channels: (derivedViews.get(group.id)?.channels ?? group.channels ?? []).filter(
-        matchesChannel,
-      ),
-    }))
-    .filter((item) => needle === '' || item.channels.length > 0);
-  /** 全部频道数，含折叠与未匹配项。筛选条常驻显示。 */
-  const totalChannels = groups.reduce((sum, group) => sum + (group.channels?.length ?? 0), 0);
-  /** 当前可见的频道数。筛选时只算命中的频道。 */
-  const shownChannels = visible.reduce((sum, item) => sum + item.channels.length, 0);
+      channels: queryMode
+        ? queryChannelsByGroup.get(group.id) ?? []
+        : channelCache[group.id]?.items ?? [],
+    }));
+
+  /** 全部频道数，含折叠与未加载项。 */
+  const totalChannels = groups.reduce((sum, group) => sum + group.channel_total, 0);
+  /** 当前可见范围内的频道数。查询模式用服务端匹配总数。 */
+  const shownChannels = queryMode
+    ? query?.total ?? 0
+    : visible.reduce((sum, item) => sum + item.group.channel_total, 0);
   /** 当前可见分组里已展开的数量。 */
   const expandedVisible = visible.filter((item) => isExpanded(item.group.id)).length;
   const allVisibleExpanded = visible.length > 0 && expandedVisible === visible.length;
@@ -1598,7 +2005,7 @@ export function GroupsPage({
   /** 只作用于当前可见（搜索或筛选结果）的分组。 */
   const setVisibleExpanded = (open: boolean) => {
     const ids = visible.map((item) => item.group.id);
-    if (searchActive) {
+    if (queryMode) {
       setSearchCollapsed(open ? [] : ids);
       return;
     }
@@ -1617,8 +2024,12 @@ export function GroupsPage({
 
   const clearFilters = () => {
     setKeyword('');
+    setSettledKeyword('');
+    setStateFilter('');
+    setSourceFilter('');
     setGroupFilter('');
     setAccessFilter('');
+    setSearchCollapsed([]);
   };
   const selectedLooseChannels = selectedChannels.filter((item) => !selected.includes(item.gid));
   const selectionText = [
@@ -1714,7 +2125,7 @@ export function GroupsPage({
     <>
       {head}
 
-      <div className="filter-bar">
+      <div className="filter-bar" aria-busy={queryMode && query?.loading ? true : undefined}>
         <input
           className="search"
           aria-label="搜索频道"
@@ -1741,6 +2152,24 @@ export function GroupsPage({
           onChange={setAccessFilter}
           width={160}
         />
+        <Select
+          ariaLabel="按质量状态筛选"
+          title="按频道检测状态筛选"
+          value={stateFilter}
+          options={stateOptions}
+          onChange={setStateFilter}
+          width={150}
+        />
+        {sourceOptions.length > 2 && (
+          <Select
+            ariaLabel="按来源筛选"
+            title="按订阅来源筛选"
+            value={sourceFilter}
+            options={sourceOptions}
+            onChange={setSourceFilter}
+            width={170}
+          />
+        )}
         {filtering && (
           <button className="ghost" title="清除全部筛选条件" onClick={clearFilters}>
             <Icon name="close" size={14} />
@@ -1769,65 +2198,100 @@ export function GroupsPage({
             </button>
           </div>
         )}
+        {queryMode && query?.loading && visible.length > 0 && (
+          <span className="muted">筛选中…</span>
+        )}
         {groups.length > 0 && (
           <span className="muted filter-count" aria-live="polite">
-            {filtering
-              ? `显示 ${visible.length} / ${groups.length} 个分组 · ${shownChannels} 个频道 · 已展开 ${expandedVisible} 组`
-              : `共 ${groups.length} 个分组 · ${totalChannels} 个频道 · 已展开 ${expandedVisible} 组`}
+            {queryMode
+              ? query
+                ? `匹配 ${query.facets.total_groups} 个分组 · ${query.total} 个频道${
+                    query.items.length < query.total ? ` · 已加载 ${query.items.length}` : ''
+                  }`
+                : '筛选中…'
+              : filtering
+                ? `显示 ${visible.length} / ${groups.length} 个分组 · ${shownChannels} 个频道 · 已展开 ${expandedVisible} 组`
+                : `共 ${groups.length} 个分组 · ${totalChannels} 个频道 · 已展开 ${expandedVisible} 组`}
           </span>
         )}
       </div>
 
-      {visible.length === 0 && (
+      {queryMode && query?.loading && query.items.length === 0 && (
         <Card>
-          <Empty
-            icon="groups"
-            text={
-              groups.length === 0
-                ? '还没有分组。点「新建分组」创建，或用 M3U 导入现有清单。'
-                : '没有匹配的分组或频道。'
-            }
-            action={
-              groups.length === 0 ? (
-                <div className="row">
-                  <button
-                    className="ghost"
-                    onClick={() => {
-                      setImporting({ kind: 'm3u', force: false });
-                      setImportText('');
-                    }}
-                  >
-                    <Icon name="upload" size={14} />
-                    M3U 导入
-                  </button>
-                  <button onClick={() => openGroup()}>
-                    <Icon name="plus" size={14} />
-                    新建分组
-                  </button>
-                </div>
-              ) : (
-                <button className="ghost" onClick={clearFilters}>
-                  <Icon name="close" size={14} />
-                  清除筛选
-                </button>
-              )
-            }
-          />
+          <Loading compact text="正在筛选频道…" />
         </Card>
       )}
 
-      {visible.map(({ group, channels: shown }) => {
-        const rawChannels = group.channels ?? [];
-        const viewInfo = derivedViews.get(group.id);
-        const hasView = viewInfo?.hasView === true;
-        const channels = hasView ? viewInfo!.channels : rawChannels;
-        const channelIndexMap = new Map(channels.map((item, index) => [item.id, index]));
-        // 排序按 `groups` 的绝对下标；搜索过滤时也不会错位。
+      {visible.length === 0 &&
+        !(queryMode && query?.loading && query.items.length === 0) && (
+          <Card>
+            <Empty
+              icon="groups"
+              text={
+                groups.length === 0
+                  ? '还没有分组。点「新建分组」创建，或用 M3U 导入现有清单。'
+                  : queryMode && query?.error
+                    ? `筛选失败：${query.error}`
+                    : '没有匹配的分组或频道。'
+              }
+              action={
+                groups.length === 0 ? (
+                  <div className="row">
+                    <button
+                      className="ghost"
+                      onClick={() => {
+                        setImporting({ kind: 'm3u', force: false });
+                        setImportText('');
+                      }}
+                    >
+                      <Icon name="upload" size={14} />
+                      M3U 导入
+                    </button>
+                    <button onClick={() => openGroup()}>
+                      <Icon name="plus" size={14} />
+                      新建分组
+                    </button>
+                  </div>
+                ) : queryMode && query?.error ? (
+                  <button
+                    className="ghost"
+                    onClick={() => setQueryReload((value) => value + 1)}
+                  >
+                    <Icon name="refresh" size={14} />
+                    重试
+                  </button>
+                ) : (
+                  <button className="ghost" onClick={clearFilters}>
+                    <Icon name="close" size={14} />
+                    清除筛选
+                  </button>
+                )
+              }
+            />
+          </Card>
+        )}
+
+      {visible.map(({ group, channels }) => {
+        const hasView = group.view_summary.has_view;
+        const viewSummary = group.view_summary;
+        const queryMatched = queryMode ? queryFacets.get(group.id) ?? channels.length : null;
+        const cache = queryMode ? null : channelCache[group.id];
+        const groupError = queryMode ? query?.error ?? '' : cache?.error ?? '';
+        const groupLoading = queryMode
+          ? Boolean(query?.loading && channels.length === 0)
+          : !cache || (!cache.ready && cache.error === '');
+        const loadingMore = queryMode
+          ? Boolean(query?.loadingMore)
+          : Boolean(cache?.loadingMore);
+        const groupTotal = queryMode
+          ? queryMatched ?? group.channel_total
+          : cache?.total ?? group.channel_total;
         const groupIndex = groups.indexOf(group);
         const isExpandedGroup = isExpanded(group.id);
         const panelId = `group-channels-${encodeURIComponent(group.id)}`;
-        const counts = qualityCounts(channels, quality, group.id);
-        const exemptInGroup = exemptByGroup.get(group.id) ?? 0;
+        const qualitySummary = group.quality_summary;
+        const counts = { tested: qualitySummary.tested, valid: qualitySummary.valid };
+        const exemptInGroup = qualitySummary.exempt;
         return (
           <div
             className={`card flush group-card${isExpandedGroup ? '' : ' collapsed'}${
@@ -1835,7 +2299,7 @@ export function GroupsPage({
             }${multi && selected.includes(group.id) ? ' selected' : ''}`}
             key={group.id}
             onDragOver={(event) => {
-              if (dragging === '') return;
+              if (sortLockedByFilter || dragging === '') return;
               event.preventDefault();
               if (dragging === group.id) {
                 markDrop(groupDropRef, null);
@@ -1853,8 +2317,12 @@ export function GroupsPage({
             }}
             onDrop={(event) => {
               event.preventDefault();
-              if (dragging !== '' && dragging !== group.id) {
-                void moveGroupTo(dragging, group.id, afterMidpoint(event));
+              if (
+                !sortLockedByFilter &&
+                dragging !== '' &&
+                dragging !== group.id
+              ) {
+                moveGroupTo(dragging, group.id, afterMidpoint(event));
               }
               setDragging('');
               markDrop(groupDropRef, null);
@@ -1877,10 +2345,14 @@ export function GroupsPage({
               }}
             >
               <span
-                className="grip"
-                draggable
-                title="拖动排序"
+                className={`grip${sortLockedByFilter ? ' locked' : ''}`}
+                draggable={!sortLockedByFilter}
+                title={sortLockedByFilter ? '先清除筛选再调整顺序' : '拖动排序'}
                 onDragStart={(event) => {
+                  if (sortLockedByFilter) {
+                    event.preventDefault();
+                    return;
+                  }
                   setDragging(group.id);
                   event.dataTransfer.effectAllowed = 'move';
                   // Firefox 需要写入数据才会开始拖动。
@@ -1950,18 +2422,20 @@ export function GroupsPage({
                 <span
                   className="count"
                   title={
-                    needle !== ''
-                      ? `匹配 ${shown.length} 个频道，共 ${channels.length} 个`
+                    queryMode
+                      ? `匹配 ${queryMatched ?? 0} 个频道，共 ${group.channel_total} 个`
                       : undefined
                   }
                 >
-                  {needle !== ''
-                    ? `${shown.length} / ${channels.length} 频道`
-                    : `${channels.length} 频道`}
+                  {queryMode
+                    ? `匹配 ${queryMatched ?? 0} / 共 ${group.channel_total} 频道`
+                    : `${group.channel_total} 频道`}
                 </span>
-                {viewInfo?.summary && viewInfo.summary.unmatchedItems > 0 ? (
-                  <HoverTip text={`排序视图有 ${viewInfo.summary.unmatchedItems} 个名称项未匹配频道；点「排序视图」查看。`}>
-                    <Badge tone="warn">视图未匹配 {viewInfo.summary.unmatchedItems} 项</Badge>
+                {viewSummary.has_view && viewSummary.unmatched_items > 0 ? (
+                  <HoverTip
+                    text={`排序视图有 ${viewSummary.unmatched_items} 个名称项未匹配频道；点「排序视图」查看。`}
+                  >
+                    <Badge tone="warn">视图未匹配 {viewSummary.unmatched_items} 项</Badge>
                   </HoverTip>
                 ) : null}
               </div>
@@ -1971,28 +2445,30 @@ export function GroupsPage({
                     <div className="sort-group" role="group" aria-label="调整分组顺序">
                       <button
                         className="icon-btn"
-                        disabled={groupIndex === 0}
-                        title="置顶分组"
+                        disabled={sortLockedByFilter || groupIndex === 0}
+                        title={sortLockedByFilter ? '先清除筛选再调整顺序' : '置顶分组'}
                         aria-label="置顶分组"
-                        onClick={() => void moveGroupTo(group.id, null)}
+                        onClick={() => moveGroupTo(group.id, null)}
                       >
                         <Icon name="pin" size={12} />
                       </button>
                       <button
                         className="icon-btn"
-                        disabled={groupIndex <= 0}
-                        title="上移分组"
+                        disabled={sortLockedByFilter || groupIndex <= 0}
+                        title={sortLockedByFilter ? '先清除筛选再调整顺序' : '上移分组'}
                         aria-label="上移分组"
-                        onClick={() => void moveGroup(group.id, -1)}
+                        onClick={() => moveGroup(group.id, -1)}
                       >
                         <Icon name="up" size={12} />
                       </button>
                       <button
                         className="icon-btn"
-                        disabled={groupIndex >= groups.length - 1}
-                        title="下移分组"
+                        disabled={
+                          sortLockedByFilter || groupIndex < 0 || groupIndex >= groups.length - 1
+                        }
+                        title={sortLockedByFilter ? '先清除筛选再调整顺序' : '下移分组'}
                         aria-label="下移分组"
-                        onClick={() => void moveGroup(group.id, 1)}
+                        onClick={() => moveGroup(group.id, 1)}
                       >
                         <Icon name="down" size={12} />
                       </button>
@@ -2024,15 +2500,16 @@ export function GroupsPage({
                     <button
                       className="chip"
                       title={
-                        viewInfo?.hasView && viewInfo.summary
-                          ? `排序视图：置顶/置底共 ${viewInfo.summary.itemCount} 项，显式排序 ${viewInfo.summary.matchedChannels} 个频道，其余 ${viewInfo.summary.remainderChannels} 个自动顺延`
+                        viewSummary.has_view
+                          ? `排序视图：置顶/置底共 ${viewSummary.item_count} 项，显式排序 ${viewSummary.matched_channels} 个频道，其余 ${viewSummary.remainder_channels} 个自动顺延`
                           : '按频道名称设置分组的显示顺序'
                       }
                       aria-label={`编辑排序视图 ${group.name || group.id}`}
-                      onClick={() => setSortViewGroup(group)}
+                      disabled={loadingSortView === group.id}
+                      onClick={() => void openSortView(group)}
                     >
                       <Icon name="grip" size={12} />
-                      排序视图
+                      {loadingSortView === group.id ? '读取中…' : '排序视图'}
                     </button>
                     {group.source_id && (
                       <button
@@ -2047,7 +2524,7 @@ export function GroupsPage({
                     <button
                       className="chip primary"
                       aria-label="新增频道"
-                      onClick={() => openChannel(group.id)}
+                      onClick={() => void openChannel(group.id)}
                     >
                       <Icon name="plus" size={13} />
                       频道
@@ -2083,318 +2560,395 @@ export function GroupsPage({
             </div>
 
             {isExpandedGroup && (
-              <div className="group-channels" id={panelId}>
-                {shown.map((channel) => {
-              // 排序按钮按完整列表的下标判断边界，搜索过滤不影响排序。
-              const channelIndex = channelIndexMap.get(channel.id) ?? 0;
-              const viewRole = viewInfo?.roles.get(channel.id);
-              const menuKey = `${group.id}/${channel.id}`;
-              const state = health[menuKey];
-              const qualityResult = quality[menuKey];
-              const exemptLayer = exemptions[menuKey];
-              const offlineOnFail =
-                channel.offline_on_fail ?? (group.offline_on_fail === true);
-              const offline = healthEnabled && offlineOnFail && state?.ok === false;
-              const probe = channelProbeStatus(
-                exemptLayer,
-                qualityEnabled,
-                qualityResult,
-                healthEnabled,
-                state,
-                offline,
-              );
-              const logo = text(channel, 'logo') || text(channel, 'tvg_logo');
-              const tvgId = text(channel, 'tvg_id');
-              const effectiveMode = channel.mode ?? group.mode;
-              const modeDiff = effectiveMode !== group.mode;
-              const allTracks =
-                effectiveMode === 'dash' && (channel.selected_tracks ?? []).length === 0;
-              const local =
-                effectiveMode === 'passthrough'
-                  ? channel.url
-                  : playUrl(group, channel, playToken);
-              return (
-                <div
-                  className={`ch-row${multi ? ' selectable' : ''}${
-                    isChannelSelected(group.id, channel.id) ? ' selected' : ''
-                  }${
-                    !hasView &&
-                    draggingChannel?.gid === group.id &&
-                    draggingChannel.cid === channel.id
-                      ? ' dragging'
-                      : ''
-                  }`}
-                  key={channel.id}
-                  onClickCapture={(event) => {
-                    if (!multi) return;
-                    if (hitsChannelControl(event.target)) return;
-                    toggleChannelSelected(group.id, channel.id);
-                  }}
-                  onDragOver={(event) => {
-                    if (hasView || draggingChannel?.gid !== group.id) return;
-                    if (draggingChannel.cid === channel.id) {
-                      markDrop(channelDropRef, null);
-                      return;
-                    }
-                    event.preventDefault();
-                    markDrop(channelDropRef, event.currentTarget, afterMidpoint(event));
-                  }}
-                  onDragLeave={(event) => {
-                    if (hasView) return;
-                    if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      return;
-                    }
-                    if (channelDropRef.current?.el === event.currentTarget) {
-                      markDrop(channelDropRef, null);
-                    }
-                  }}
-                  onDrop={(event) => {
-                    // 分组拖动交给外层分组卡处理；这里只接频道拖动。
-                    if (hasView || !draggingChannel) return;
-                    event.preventDefault();
-                    if (draggingChannel.gid === group.id) {
-                      void moveChannelTo(
-                        group.id,
-                        draggingChannel.cid,
-                        channel.id,
-                        afterMidpoint(event),
-                      );
-                    }
-                    setDraggingChannel(null);
-                    markDrop(channelDropRef, null);
-                  }}
-                >
-                  {hasView ? (
-                    <span
-                      className="grip locked"
-                      title={
-                        viewRole === 'remainder'
-                          ? '由排序视图管理：未列入视图的频道自动顺延，保持基础顺序'
-                          : '由排序视图管理：在排序视图里调整'
-                      }
-                    >
-                      <Icon name="grip" size={13} />
-                    </span>
-                  ) : (
-                    <span
-                      className="grip"
-                      draggable
-                      title="拖动排序"
-                      onDragStart={(event) => {
-                        setDraggingChannel({ gid: group.id, cid: channel.id });
-                        markDrop(channelDropRef, null);
-                        event.dataTransfer.effectAllowed = 'move';
-                        // Firefox 需要写入数据才会开始拖动。
-                        event.dataTransfer.setData('text/plain', channel.id);
-                        dragGhost(event, channel.name || channel.id, `[${channel.id}]`);
+              <div
+                className="group-channels"
+                id={panelId}
+                aria-busy={groupLoading || loadingMore ? true : undefined}
+              >
+                {groupLoading && channels.length === 0 && (
+                  <Loading compact text="正在读取频道…" />
+                )}
+                {!groupLoading && groupError !== '' && channels.length === 0 && (
+                  <div className="ch-empty">
+                    读取失败：{groupError}{' '}
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={() => {
+                        if (queryMode) setQueryReload((value) => value + 1);
+                        else void loadGroupChannels(group.id, { force: true });
                       }}
-                      onDragEnd={() => {
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+                {channels.map((channel, channelIndex) => {
+                  const viewRole = channel.view_role ?? undefined;
+                  const menuKey = `${group.id}/${channel.id}`;
+                  const exemptLayer = channel.probe.exempt_layer ?? undefined;
+                  const qualityResult = channel.probe.quality ?? undefined;
+                  const healthEntry = channel.probe.health ?? undefined;
+                  const probe = channelProbeStatus(
+                    exemptLayer,
+                    qualityEnabled,
+                    qualityResult,
+                    healthEnabled,
+                    healthEntry,
+                    channel.probe.offline,
+                  );
+                  const effectiveMode = channel.effective_mode;
+                  const modeDiff = channel.mode_differs;
+                  const allTracks = channel.all_tracks;
+                  const local = channel.play_url;
+                  const canOrder = !hasView && !sortLockedByFilter;
+                  const atLast = channelIndex >= channels.length - 1;
+                  const lastOverall = atLast && channels.length >= groupTotal;
+                  return (
+                    <div
+                      className={`ch-row${multi ? ' selectable' : ''}${
+                        isChannelSelected(group.id, channel.id) ? ' selected' : ''
+                      }${
+                        canOrder &&
+                        draggingChannel?.gid === group.id &&
+                        draggingChannel.cid === channel.id
+                          ? ' dragging'
+                          : ''
+                      }`}
+                      key={channel.id}
+                      onClickCapture={(event) => {
+                        if (!multi) return;
+                        if (hitsChannelControl(event.target)) return;
+                        toggleChannelSelected(group.id, channel.id);
+                      }}
+                      onDragOver={(event) => {
+                        if (!canOrder || draggingChannel?.gid !== group.id) return;
+                        if (draggingChannel.cid === channel.id) {
+                          markDrop(channelDropRef, null);
+                          return;
+                        }
+                        event.preventDefault();
+                        markDrop(channelDropRef, event.currentTarget, afterMidpoint(event));
+                      }}
+                      onDragLeave={(event) => {
+                        if (!canOrder) return;
+                        if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                          return;
+                        }
+                        if (channelDropRef.current?.el === event.currentTarget) {
+                          markDrop(channelDropRef, null);
+                        }
+                      }}
+                      onDrop={(event) => {
+                        // 分组拖动交给外层分组卡处理；这里只接频道拖动。
+                        if (!canOrder || !draggingChannel) return;
+                        event.preventDefault();
+                        if (draggingChannel.gid === group.id) {
+                          moveChannelTo(
+                            group.id,
+                            draggingChannel.cid,
+                            channel.id,
+                            afterMidpoint(event),
+                          );
+                        }
                         setDraggingChannel(null);
                         markDrop(channelDropRef, null);
                       }}
                     >
-                      <Icon name="grip" size={13} />
-                    </span>
-                  )}
-                  {multi && (
-                    <input
-                      className="ch-select"
-                      type="checkbox"
-                      title="选择频道"
-                      aria-label={`选择频道 ${channel.name || channel.id}`}
-                      checked={isChannelSelected(group.id, channel.id)}
-                      onChange={() => toggleChannelSelected(group.id, channel.id)}
-                    />
-                  )}
-                  <span
-                    className={`dot ${probe.dot}`}
-                    role="img"
-                    aria-label={probe.tip}
-                    title={probe.tip}
-                  />
-                  <div className="ch-main">
-                    <div className="ch-name">
-                      <span>{channel.name || channel.id}</span>
-                      <span className="cid">[{channel.id}]</span>
-                      {channel.livestream === true && <Badge tone="info">回看</Badge>}
-                      {allTracks && <Badge tone="muted">全部轨道</Badge>}
-                    </div>
-                    <div className="ch-url">{channel.url}</div>
-                    <div className="ch-url local">
-                      {local}
-                      {effectiveMode === 'passthrough' && (
-                        <Badge tone="warn">直通</Badge>
-                      )}
-                    </div>
-                    <div className="ch-badges">
-                      {hasView && (viewRole === 'top' || viewRole === 'bottom') && (
-                        <HoverTip
-                          text={
-                            viewRole === 'top'
-                              ? '由排序视图排在其余频道之前。'
-                              : '由排序视图排在其余频道之后。'
+                      {hasView ? (
+                        <span
+                          className="grip locked"
+                          title={
+                            viewRole
+                              ? '由排序视图管理：在排序视图里调整'
+                              : '由排序视图管理：未列入视图的频道自动顺延，保持基础顺序'
                           }
                         >
-                          <Badge tone="info">视图排序</Badge>
-                        </HoverTip>
-                      )}
-                      {channel.source_id ? (
-                        <HoverTip
-                          text={
-                            channel.sync_follow === false
-                              ? FIXED_HINT
-                              : `正在跟随来源。${FOLLOW_HINT}`
-                          }
-                        >
-                          <Badge tone={channel.sync_follow === false ? 'warn' : 'info'}>
-                            来源：{sourceNames[channel.source_id] ?? channel.source_id}
-                            {channel.sync_follow === false ? ' · 固定' : ' · 跟随'}
-                          </Badge>
-                        </HoverTip>
+                          <Icon name="grip" size={13} />
+                        </span>
+                      ) : sortLockedByFilter ? (
+                        <span className="grip locked" title="先清除筛选再调整顺序">
+                          <Icon name="grip" size={13} />
+                        </span>
                       ) : (
-                        <Badge tone="muted">本地</Badge>
+                        <span
+                          className="grip"
+                          draggable
+                          title="拖动排序"
+                          onDragStart={(event) => {
+                            setDraggingChannel({ gid: group.id, cid: channel.id });
+                            markDrop(channelDropRef, null);
+                            event.dataTransfer.effectAllowed = 'move';
+                            // Firefox 需要写入数据才会开始拖动。
+                            event.dataTransfer.setData('text/plain', channel.id);
+                            dragGhost(event, channel.name || channel.id, `[${channel.id}]`);
+                          }}
+                          onDragEnd={() => {
+                            setDraggingChannel(null);
+                            markDrop(channelDropRef, null);
+                          }}
+                        >
+                          <Icon name="grip" size={13} />
+                        </span>
                       )}
-                      {modeDiff && effectiveMode !== 'passthrough' && (
-                        <HoverTip text={modeTip(effectiveMode)}>
-                          <Badge tone="muted">{modeCode(effectiveMode)}</Badge>
-                        </HoverTip>
-                      )}
-                      {tvgId !== '' && <Badge tone="muted">tvg-id</Badge>}
-                      {logo !== '' && <Badge tone="muted">台标</Badge>}
-                      <PrefetchBadge raw={channel.prefetch} />
-                      {qualityEnabled !== false && !exemptLayer ? (
-                        <QualityBadges
-                          result={qualityResult}
-                          latestRunId={qualityLastRunId}
-                          onClick={
-                            multi
-                              ? undefined
-                              : () => {
-                                  window.location.hash = `#/quality/results?gid=${encodeURIComponent(
-                                    group.id,
-                                  )}&cid=${encodeURIComponent(channel.id)}`;
-                                }
-                          }
+                      {multi && (
+                        <input
+                          className="ch-select"
+                          type="checkbox"
+                          title="选择频道"
+                          aria-label={`选择频道 ${channel.name || channel.id}`}
+                          checked={isChannelSelected(group.id, channel.id)}
+                          onChange={() => toggleChannelSelected(group.id, channel.id)}
                         />
-                      ) : null}
-                    </div>
-                  </div>
-                  {!multi && (
-                    <div className="ch-ops">
-                      {!hasView && (
-                        <div className="sort-group" role="group" aria-label="调整频道顺序">
+                      )}
+                      <span
+                        className={`dot ${probe.dot}`}
+                        role="img"
+                        aria-label={probe.tip}
+                        title={probe.tip}
+                      />
+                      <div className="ch-main">
+                        <div className="ch-name">
+                          <span>{channel.name || channel.id}</span>
+                          <span className="cid">[{channel.id}]</span>
+                          {channel.livestream === true && <Badge tone="info">回看</Badge>}
+                          {allTracks && <Badge tone="muted">全部轨道</Badge>}
+                        </div>
+                        <div className="ch-url">{channel.url}</div>
+                        <div className="ch-url local">
+                          {local}
+                          {effectiveMode === 'passthrough' && <Badge tone="warn">直通</Badge>}
+                        </div>
+                        <div className="ch-badges">
+                          {hasView && (viewRole === 'top' || viewRole === 'bottom') && (
+                            <HoverTip
+                              text={
+                                viewRole === 'top'
+                                  ? '由排序视图排在其余频道之前。'
+                                  : '由排序视图排在其余频道之后。'
+                              }
+                            >
+                              <Badge tone="info">视图排序</Badge>
+                            </HoverTip>
+                          )}
+                          {channel.source_id ? (
+                            <HoverTip
+                              text={
+                                channel.sync_follow === false
+                                  ? FIXED_HINT
+                                  : `正在跟随来源。${FOLLOW_HINT}`
+                              }
+                            >
+                              <Badge tone={channel.sync_follow === false ? 'warn' : 'info'}>
+                                来源：{sourceNames[channel.source_id] ?? channel.source_id}
+                                {channel.sync_follow === false ? ' · 固定' : ' · 跟随'}
+                              </Badge>
+                            </HoverTip>
+                          ) : (
+                            <Badge tone="muted">本地</Badge>
+                          )}
+                          {modeDiff && effectiveMode !== 'passthrough' && (
+                            <HoverTip text={modeTip(effectiveMode)}>
+                              <Badge tone="muted">{modeCode(effectiveMode)}</Badge>
+                            </HoverTip>
+                          )}
+                          {channel.has_tvg_id && <Badge tone="muted">tvg-id</Badge>}
+                          {channel.has_logo && <Badge tone="muted">台标</Badge>}
+                          <PrefetchBadge raw={channel.prefetch} />
+                          {qualityEnabled !== false && !exemptLayer ? (
+                            <QualityBadges
+                              result={qualityResult}
+                              latestRunId={qualityLastRunId}
+                              onClick={
+                                multi
+                                  ? undefined
+                                  : () => {
+                                      window.location.hash = `#/quality/results?gid=${encodeURIComponent(
+                                        group.id,
+                                      )}&cid=${encodeURIComponent(channel.id)}`;
+                                    }
+                              }
+                            />
+                          ) : null}
+                        </div>
+                      </div>
+                      {!multi && (
+                        <div className="ch-ops">
+                          {!hasView && (
+                            <div className="sort-group" role="group" aria-label="调整频道顺序">
+                              <button
+                                className="icon-btn"
+                                disabled={!canOrder || channelIndex === 0}
+                                title={!canOrder ? '先清除筛选再调整顺序' : '置顶频道'}
+                                aria-label="置顶频道"
+                                onClick={() => moveChannelTo(group.id, channel.id, null)}
+                              >
+                                <Icon name="pin" size={12} />
+                              </button>
+                              <button
+                                className="icon-btn"
+                                disabled={!canOrder || channelIndex === 0}
+                                title={!canOrder ? '先清除筛选再调整顺序' : '上移频道'}
+                                aria-label="上移频道"
+                                onClick={() => moveChannel(group.id, channel.id, -1)}
+                              >
+                                <Icon name="up" size={12} />
+                              </button>
+                              <button
+                                className="icon-btn"
+                                disabled={!canOrder || lastOverall}
+                                title={!canOrder ? '先清除筛选再调整顺序' : '下移频道'}
+                                aria-label="下移频道"
+                                onClick={() => moveChannel(group.id, channel.id, 1)}
+                              >
+                                <Icon name="down" size={12} />
+                              </button>
+                            </div>
+                          )}
                           <button
-                            className="icon-btn"
-                            disabled={channelIndex === 0}
-                            title="置顶频道"
-                            aria-label="置顶频道"
-                            onClick={() => void moveChannelTo(group.id, channel.id, null)}
+                            className="chip icon-only"
+                            title="复制播放地址"
+                            aria-label="复制播放地址"
+                            onClick={() => void copy(local, '播放地址')}
                           >
-                            <Icon name="pin" size={12} />
+                            <Icon name="copy" size={13} />
                           </button>
+                          {!exemptLayer ? (
+                            <button
+                              className="chip"
+                              title="立即校验这个频道。使用已保存的质量规则。"
+                              disabled={checkingQuality === menuKey}
+                              onClick={() =>
+                                openQualityConfirm(
+                                  group.id,
+                                  channel.id,
+                                  channel.name || channel.id,
+                                )
+                              }
+                            >
+                              {checkingQuality === menuKey ? '已排入…' : '校验'}
+                            </button>
+                          ) : null}
                           <button
-                            className="icon-btn"
-                            disabled={channelIndex === 0}
-                            title="上移频道"
-                            aria-label="上移频道"
-                            onClick={() => void moveChannel(group.id, channel.id, -1)}
+                            className="chip"
+                            aria-label="编辑频道"
+                            disabled={openingChannel === menuKey}
+                            onClick={() => void openChannel(group.id, channel.id)}
                           >
-                            <Icon name="up" size={12} />
+                            {openingChannel === menuKey ? '读取中…' : '编辑'}
                           </button>
+                          {channel.source_id && (
+                            <button
+                              className="chip"
+                              title="断开来源关系，内容保留"
+                              onClick={() => void detach('channel', group.id, channel.id)}
+                            >
+                              <Icon name="link" size={12} />
+                              断开订阅
+                            </button>
+                          )}
+                          {effectiveMode === 'dash' && (
+                            <button
+                              className="chip"
+                              title="查看轨道"
+                              aria-label="查看 DASH 轨道"
+                              onClick={() => void showTracks(group.id, channel.id)}
+                            >
+                              <Icon name="search" size={12} />
+                              轨道
+                            </button>
+                          )}
                           <button
-                            className="icon-btn"
-                            disabled={channelIndex >= channels.length - 1}
-                            title="下移频道"
-                            aria-label="下移频道"
-                            onClick={() => void moveChannel(group.id, channel.id, 1)}
+                            className="chip danger-text"
+                            title="删除这个频道"
+                            aria-label={`删除频道 ${channel.name || channel.id}`}
+                            onClick={() =>
+                              setRemoving({
+                                kind: 'channel',
+                                gid: group.id,
+                                cid: channel.id,
+                                label: channel.name || channel.id,
+                                synced: Boolean(channel.source_id),
+                              })
+                            }
                           >
-                            <Icon name="down" size={12} />
+                            <Icon name="trash" size={12} />
+                            删除
                           </button>
                         </div>
                       )}
-                      <button
-                        className="chip icon-only"
-                        title="复制播放地址"
-                        aria-label="复制播放地址"
-                        onClick={() => void copy(local, '播放地址')}
-                      >
-                        <Icon name="copy" size={13} />
-                      </button>
-                      {!exemptLayer ? (
-                        <button
-                          className="chip"
-                          title="立即校验这个频道。使用已保存的质量规则。"
-                          disabled={checkingQuality === menuKey}
-                          onClick={() => {
-                            void openQualityConfirm(
-                              group.id,
-                              channel.id,
-                              channel.name || channel.id,
-                            );
-                          }}
-                        >
-                          {checkingQuality === menuKey ? '已排入…' : '校验'}
-                        </button>
-                      ) : null}
-                      <button
-                        className="chip"
-                        aria-label="编辑频道"
-                        onClick={() => openChannel(group.id, channel)}
-                      >
-                        编辑
-                      </button>
-                      {channel.source_id && (
-                        <button
-                          className="chip"
-                          title="断开来源关系，内容保留"
-                          onClick={() => void detach('channel', group.id, channel.id)}
-                        >
-                          <Icon name="link" size={12} />
-                          断开订阅
-                        </button>
-                      )}
-                      {effectiveMode === 'dash' && (
-                        <button
-                          className="chip"
-                          title="查看轨道"
-                          aria-label="查看 DASH 轨道"
-                          onClick={() => void showTracks(group.id, channel.id)}
-                        >
-                          <Icon name="search" size={12} />
-                          轨道
-                        </button>
-                      )}
-                      <button
-                        className="chip danger-text"
-                        title="删除这个频道"
-                        aria-label={`删除频道 ${channel.name || channel.id}`}
-                        onClick={() =>
-                          setRemoving({
-                            kind: 'channel',
-                            gid: group.id,
-                            cid: channel.id,
-                            label: channel.name || channel.id,
-                            synced: Boolean(channel.source_id),
-                          })
-                        }
-                      >
-                        <Icon name="trash" size={12} />
-                        删除
-                      </button>
                     </div>
-                  )}
-                </div>
-              );
+                  );
                 })}
 
-                {channels.length === 0 && (
-                  <div className="ch-empty">这个分组还没有频道。</div>
+                {!queryMode &&
+                  cache?.ready &&
+                  channels.length === 0 &&
+                  groupTotal === 0 && (
+                    <div className="ch-empty">这个分组还没有频道。</div>
+                  )}
+                {!queryMode && channels.length > 0 && channels.length < groupTotal && (
+                  <div className="ch-empty">
+                    <span className="muted">
+                      已显示 {channels.length} / {groupTotal} 个频道
+                    </span>{' '}
+                    {cache?.error ? (
+                      <>
+                        <span className="muted">加载失败：{cache.error}</span>{' '}
+                        <button
+                          className="ghost"
+                          type="button"
+                          onClick={() => void loadGroupChannels(group.id, { append: true })}
+                        >
+                          重试
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        className="ghost"
+                        type="button"
+                        disabled={loadingMore}
+                        onClick={() => void loadGroupChannels(group.id, { append: true })}
+                      >
+                        {loadingMore ? '加载中…' : '加载更多'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
           </div>
         );
       })}
+
+      {queryMode && query && query.items.length > 0 && (query.hasMore || query.error) && (
+        <div className="ch-empty">
+          <span className="muted">
+            已加载 {query.items.length} / {query.total} 个匹配频道
+          </span>{' '}
+          {query.error ? (
+            <>
+              <span className="muted">加载失败：{query.error}</span>{' '}
+              <button
+                className="ghost"
+                type="button"
+                onClick={() => setQueryReload((value) => value + 1)}
+              >
+                重试
+              </button>
+            </>
+          ) : (
+            <button
+              className="ghost"
+              type="button"
+              disabled={Boolean(query.loadingMore)}
+              onClick={() => void loadMoreQuery()}
+            >
+              {query.loadingMore ? '加载中…' : '加载更多'}
+            </button>
+          )}
+        </div>
+      )}
 
       {multi && (selected.length > 0 || selectedChannels.length > 0) && (
         <div className="batch-bar" role="region" aria-label="批量操作">
@@ -2507,14 +3061,10 @@ export function GroupsPage({
           </div>
           {(() => {
             const current = groups.find((group) => group.id === groupForm.form.id);
-            const explicit = (current?.channels ?? []).filter((channel) => channel.mode).length;
-            const unsafeChannels = (current?.channels ?? []).filter(
-              (channel) => channel.source_id && !channel.mode,
-            );
-            const unsafeManual = unsafeChannels.filter(
-              (channel) => channel.mode_source === 'manual',
-            ).length;
-            const unsafeBackfill = unsafeChannels.length - unsafeManual;
+            const explicit = current?.mode_summary.explicit ?? 0;
+            const unsafeChannels = current?.mode_summary.unsafe_channels ?? 0;
+            const unsafeManual = current?.mode_summary.unsafe_manual ?? 0;
+            const unsafeBackfill = current?.mode_summary.unsafe_backfill ?? 0;
             return (
               <>
                 {explicit > 0 && (
@@ -2522,9 +3072,9 @@ export function GroupsPage({
                     {explicit} 个频道使用单独设置的模式，不受分组修改影响。
                   </p>
                 )}
-                {groupForm.form.mode === 'passthrough' && unsafeChannels.length > 0 && (
+                {groupForm.form.mode === 'passthrough' && unsafeChannels > 0 && (
                   <p className="msg warn">
-                    组内有 {unsafeChannels.length} 个同步频道未设置工作模式，直通会绕过凭证。
+                    组内有 {unsafeChannels} 个同步频道未设置工作模式，直通会绕过凭证。
                     {unsafeBackfill > 0 && ` 其中 ${unsafeBackfill} 个可按源默认回填。`}
                     {unsafeManual > 0 &&
                       ` 另有 ${unsafeManual} 个已选择跟随分组，请为它们设置非直通的显式模式。`}
@@ -3165,11 +3715,11 @@ export function GroupsPage({
 
       {sortViewGroup && (
         <SortViewDialog
-          group={groups.find((item) => item.id === sortViewGroup.id) ?? sortViewGroup}
+          group={sortViewGroup}
           sourceNames={sourceNames}
           onClose={() => setSortViewGroup(null)}
           onSaved={async (message) => {
-            const reloaded = await load(true);
+            const reloaded = await reloadAll(true);
             setSortViewGroup(null);
             if (reloaded) ok(message);
             else err(`${message}，但列表刷新失败，请手动刷新`);

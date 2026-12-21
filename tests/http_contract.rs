@@ -11577,3 +11577,402 @@ async fn sort_view_persists_base_order_and_changes_only_playback_order() {
     let imported_body = playlist("playlist.m3u").await;
     assert_order(&imported_body, &["i1", "i2"], "svi");
 }
+
+/// 分组页读模型：分组汇总不携带频道数组，频道列表只返回精简字段。
+#[tokio::test]
+async fn panel_group_read_model_separates_summary_channels_and_order() {
+    let fixture = fixture_with_extra(r#"{"quality":{"enabled":true}}"#).await;
+    let session = login(&fixture).await;
+    // 夹具里的手工频道默认关闭失败隐藏（硬免检）；打开后参与质量检测。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/pg",
+        Some(json!({ "offline_on_fail": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 分组头列表：不带 channels，带汇总字段。
+    let (status, body) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let meta = &body["meta"];
+    assert_eq!(meta["quality_enabled"], json!(true));
+    assert!(
+        meta["play_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "分组页读模型返回可复制订阅链接的播放凭证: {meta}"
+    );
+    assert!(meta["sources"].is_array(), "{meta}");
+    let groups = body["items"].as_array().expect("分组数组");
+    assert_eq!(groups.len(), 7);
+    let pg = groups
+        .iter()
+        .find(|group| group["id"] == "pg")
+        .expect("pg 分组");
+    assert!(pg.get("channels").is_none(), "分组头不应携带频道数组: {pg}");
+    assert_eq!(pg["channel_total"], json!(1));
+    assert_eq!(pg["quality_summary"]["tested"], json!(0));
+    assert_eq!(pg["quality_summary"]["valid"], json!(0));
+    assert_eq!(pg["quality_summary"]["exempt"], json!(0));
+    assert_eq!(pg["view_summary"]["has_view"], json!(false));
+
+    // 频道列表：精简字段与展示状态。
+    let (status, page) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?gid=pg",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], json!(1));
+    assert_eq!(page["has_more"], json!(false));
+    assert_eq!(page["facets"]["total_groups"], json!(1));
+    let item = &page["items"][0];
+    assert_eq!(item["cid"], json!("c1"));
+    assert_eq!(item["gid"], json!("pg"));
+    assert!(item.get("headers").is_none(), "列表不返回完整配置: {item}");
+    assert!(
+        item["play_url"]
+            .as_str()
+            .is_some_and(|url| url.contains("/api/play") && url.contains("/pg/c1.m3u8")),
+        "列表返回可复制的播放地址: {item}"
+    );
+    assert_eq!(item["probe"]["source"], json!("quality"));
+    assert_eq!(item["probe"]["state"], json!("none"));
+    assert!(item["probe"]["quality"].is_null());
+
+    // 关键字筛选在服务端完成，并返回命中分组计数。
+    let (status, filtered) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?q=%E4%B8%BB%E6%B8%85%E5%8D%95",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], json!(1));
+    assert_eq!(filtered["items"][0]["gid"], json!("pm"));
+
+    // 非法筛选与非法分页参数返回 400。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?probe=bad",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?access=private",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?limit=abc",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?gid=ghost",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 频道详情只在按需打开时读取完整配置与生效设置。
+    let (status, detail) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/pg/channels/c1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["channel"]["id"], json!("c1"));
+    assert!(detail["channel"]["url"].is_string());
+    assert!(detail["effective"]["exempt"].is_null());
+    assert_eq!(detail["effective"]["source_layer"], json!("global"));
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/pg/channels/ghost",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 大列表分页不会被候选失败记录挤占：新增两个频道后分页可翻完。
+    let live = format!("{}/live.m3u8", fixture.upstream);
+    for (cid, name) in [("c2", "第二个频道"), ("c3", "第三个频道")] {
+        let (status, _) = panel_call(
+            &fixture,
+            &session,
+            reqwest::Method::POST,
+            "/api/panel/groups/pg/channels",
+            Some(json!({ "id": cid, "name": name, "url": live })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, first) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?gid=pg&limit=2&offset=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["total"], json!(3));
+    assert_eq!(first["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(first["has_more"], json!(true));
+    let (status, second) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?gid=pg&limit=2&offset=2",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second["has_more"], json!(false));
+
+    // 专用排序接口只改顺序；不再读写整份配置。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/pg/order",
+        Some(json!({ "action": "after", "anchor": "pm" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = body["items"]
+        .as_array()
+        .expect("分组数组")
+        .iter()
+        .filter_map(|group| group["id"].as_str())
+        .collect();
+    assert_eq!(ids[0], "pm");
+    assert_eq!(ids[1], "pg");
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/pg/channels/c3/order",
+        Some(json!({ "action": "top" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, ordered) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?gid=pg&order=base",
+        None,
+    )
+    .await;
+    let cids: Vec<&str> = ordered["items"]
+        .as_array()
+        .expect("频道数组")
+        .iter()
+        .filter_map(|item| item["cid"].as_str())
+        .collect();
+    assert_eq!(cids, vec!["c3", "c1", "c2"]);
+
+    // 有排序视图时拒绝行内排序。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/pg/sort-view",
+        Some(json!({ "items": [{ "key": "第二个频道", "name": "第二个频道" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/pg/channels/c3/order",
+        Some(json!({ "action": "down" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/pg/channels/c3/order",
+        Some(json!({ "action": "before" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups/pg/order",
+        Some(json!({ "action": "before", "anchor": "ghost" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// 频道列表状态筛选与分组汇总使用同一份质量结果。
+#[tokio::test]
+async fn panel_channel_list_filters_by_probe_state() {
+    let fixture = fixture_with_extra(r#"{"quality":{"enabled":true}}"#).await;
+    let session = login(&fixture).await;
+    for gid in ["pg", "pm", "op"] {
+        let (status, _) = panel_call(
+            &fixture,
+            &session,
+            reqwest::Method::PUT,
+            &format!("/api/panel/groups/{gid}"),
+            Some(json!({ "offline_on_fail": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let seed = |gid: &str, cid: &str, name: &str, ok: bool, action: &str, reason: &str| {
+        let item = tv_buddy::quality::store::QualityResult {
+            key: format!("channel:{gid}/{cid}"),
+            scope: "manual".into(),
+            source_id: String::new(),
+            source_key: String::new(),
+            gid: gid.into(),
+            cid: cid.into(),
+            name: name.into(),
+            target_group: String::new(),
+            url_hash: "hash".into(),
+            url: "http://upstream/x.m3u8".into(),
+            action: action.into(),
+            reason: reason.into(),
+            ok,
+            delay_ms: Some(35),
+            speed_kib: Some(800),
+            checked_at: 100,
+            next_check_at: 200,
+            measured_at: 100,
+            updated_at_ms: 100,
+            ..Default::default()
+        };
+        fixture
+            .state
+            .quality_store
+            .upsert(&item)
+            .expect("写质量结果");
+    };
+    seed("pg", "c1", "媒体清单频道", false, "removed", "unreachable");
+    seed("pm", "c1", "主清单频道", true, "admitted", "pass");
+
+    let (status, ok_only) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?probe=ok",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_only}");
+    assert_eq!(ok_only["total"], json!(1));
+    assert_eq!(ok_only["items"][0]["gid"], json!("pm"));
+    assert_eq!(ok_only["items"][0]["probe"]["state"], json!("ok"));
+    assert_eq!(
+        ok_only["items"][0]["probe"]["quality"]["action"],
+        json!("admitted")
+    );
+
+    let (status, error_only) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?probe=error",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{error_only}");
+    assert_eq!(error_only["total"], json!(1));
+    assert_eq!(error_only["items"][0]["gid"], json!("pg"));
+
+    let (status, none_only) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?probe=none",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none_only}");
+    assert_eq!(none_only["total"], json!(1));
+    assert_eq!(none_only["items"][0]["gid"], json!("op"));
+
+    let (status, exempt_only) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/channels?probe=exempt",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exempt_only}");
+    assert_eq!(exempt_only["total"], json!(4));
+
+    // 分组头汇总包含这些结果。
+    let (status, groups) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = groups["items"].as_array().expect("分组数组");
+    let pg = items.iter().find(|group| group["id"] == "pg").expect("pg");
+    assert_eq!(pg["quality_summary"]["tested"], json!(1));
+    assert_eq!(pg["quality_summary"]["valid"], json!(0));
+    let pm = items.iter().find(|group| group["id"] == "pm").expect("pm");
+    assert_eq!(pm["quality_summary"]["tested"], json!(1));
+    assert_eq!(pm["quality_summary"]["valid"], json!(1));
+}

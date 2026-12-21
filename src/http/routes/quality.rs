@@ -483,7 +483,7 @@ impl ResultsQuery {
     }
 }
 
-fn result_json(item: &QualityResult) -> Value {
+pub(crate) fn result_json(item: &QualityResult) -> Value {
     let resolution = match (item.width, item.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => format!("{width}x{height}"),
         _ => String::new(),
@@ -595,8 +595,20 @@ pub async fn effective(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.snapshot();
-    let gid = query.get("gid").map(String::as_str);
-    let cid = query.get("cid").map(String::as_str);
+    let value = effective_value(
+        &config,
+        query.get("gid").map(String::as_str),
+        query.get("cid").map(String::as_str),
+    );
+    Ok(Json(value))
+}
+
+/// 生效质量设置 JSON。供 `/quality/effective` 与频道详情共用。
+pub(crate) fn effective_value(
+    config: &crate::config::Config,
+    gid: Option<&str>,
+    cid: Option<&str>,
+) -> Value {
     let group = gid.and_then(|gid| config.group(gid));
     let channel = group.and_then(|group| {
         cid.and_then(|cid| group.channels.iter().find(|channel| channel.id == cid))
@@ -606,7 +618,7 @@ pub async fn effective(
         (Some(group), Some(channel)) => (
             group,
             channel.clone(),
-            crate::quality::exempt::channel(&config, group, channel).map(|layer| layer.as_str()),
+            crate::quality::exempt::channel(config, group, channel).map(|layer| layer.as_str()),
         ),
         (Some(group), None) => {
             let source_id = if group.source_id.is_empty() {
@@ -632,8 +644,8 @@ pub async fn effective(
             None,
         ),
     };
-    let mut rules = effective_rules(&config, group, &channel);
-    let mut layer = source_layer(&config, group, &channel);
+    let mut rules = effective_rules(config, group, &channel);
+    let mut layer = source_layer(config, group, &channel);
     // 只有 gid 时只报告分组层结论。合成频道不能套用源级免检，
     // 否则会把「组继承源免检」说成组本身的结论。
     if gid.is_some() && cid.is_none() {
@@ -651,7 +663,7 @@ pub async fn effective(
             };
         }
     }
-    Ok(Json(json!({
+    json!({
         "rules": {
             "enabled": rules.enabled,
             "min_speed_mib": rules.min_speed_mib,
@@ -664,7 +676,7 @@ pub async fn effective(
         "source_layer": layer,
         "exempt": exempt.map(|_| true),
         "exempt_layer": exempt,
-    })))
+    })
 }
 
 /// 免检频道的统计口径与 `exemptions` 一致：跳过归档组。

@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod backup;
 pub mod cdn;
+pub mod channels;
 pub mod dash;
 pub mod epg;
 pub mod groups;
