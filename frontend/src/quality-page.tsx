@@ -246,6 +246,21 @@ function resultActionTone(item: QualityResult): string {
   }
 }
 
+/** 结果对应频道是否仍在分组或待决队列中，可手动重新校验。 */
+function canRerunResult(item: QualityResult): boolean {
+  switch (item.action) {
+    case 'admitted':
+    case 'kept':
+    case 'hidden':
+    case 'held':
+    case 'removal_paused':
+    case 'skipped':
+      return true;
+    default:
+      return false;
+  }
+}
+
 /** 截断原因的中文说明。 */
 function truncateReasonText(reason: string): string {
   switch (reason) {
@@ -3020,7 +3035,7 @@ function ResultsTab({
                           <button className="chip" onClick={() => setDetail(item)}>
                             详情
                           </button>
-                          {item.action === 'admitted' ? (
+                          {canRerunResult(item) ? (
                             <button
                               className="chip"
                               disabled={isExempt(item)}
@@ -3084,7 +3099,7 @@ function ResultsTab({
               <button className="ghost" onClick={() => setDetail(null)}>
                 关闭
               </button>
-              {detail.action === 'admitted' ? (
+              {canRerunResult(detail) ? (
                 <button
                   className="ghost"
                   disabled={isExempt(detail)}
@@ -3165,8 +3180,8 @@ function ResultsTab({
             <dt>规则哈希</dt>
             <dd className="mono">{detail.rule_hash || '—'}</dd>
           </dl>
-          {detail.action === 'removed' || detail.action === 'source_removed' ? (
-            <p className="hint">需要重新同步源才能再次准入。</p>
+          {!canRerunResult(detail) ? (
+            <p className="hint">频道已不在当前分组，需要重新同步源才能再次准入。</p>
           ) : null}
         </Modal>
       ) : null}
@@ -3174,7 +3189,11 @@ function ResultsTab({
         <Confirm
           title="重新校验这个频道？"
           text={`将校验「${rerun.name || rerun.cid}」。${
-            enabled ? '失败会立即从分组移出。' : '质量已关闭，本次只测量。'
+            enabled
+              ? rerun.scope !== 'manual' && rerun.action === 'admitted'
+                ? '失败会立即从分组移出。'
+                : '将重新测量并按当前规则更新结果。'
+              : '质量已关闭，本次只测量。'
           }`}
           confirmText="开始校验"
           onCancel={() => setRerun(null)}
