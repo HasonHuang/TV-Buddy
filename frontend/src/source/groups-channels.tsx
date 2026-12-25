@@ -14,6 +14,8 @@ import {
   setQualityToggle,
   targetModeOf,
   unlistedModeOf,
+  MAX_CHANNEL_OVERRIDES,
+  overrideCount,
   type EditableSource,
   type ExistingGroupOption,
 } from './model';
@@ -159,6 +161,12 @@ export function GroupsChannels({
     return item.mode === 'existing' ? item.name : `${targetPrefix}${item.name}`;
   };
   const selectedTargets = selectedGroup?.channel_targets ?? 0;
+  const targetSummaryTitle =
+    selectedTargetGroups.length > 3
+      ? `单独改派：${selectedTargetGroups
+          .map((item) => `${targetGroupName(item)} ${item.count} 条`)
+          .join(' · ')}`
+      : undefined;
   const selectedAllTargeted =
     Boolean(selectedGroup) &&
     selectedGroup!.total > 0 &&
@@ -324,7 +332,7 @@ export function GroupsChannels({
           <p className="msg warn">
             当前设置会丢弃所有没有单独目标的分组频道。
             {totalChannelTargets > 0
-              ? `已有 ${totalChannelTargets} 条频道单独改派，仍会导入。`
+              ? `已有 ${totalChannelTargets} 条频道设置了单独目标（仍受源级与全局过滤影响）。`
               : '不会导入任何频道。'}
             请检查分组方式、映射表与「映射外分组」。
           </p>
@@ -560,7 +568,7 @@ export function GroupsChannels({
               </p>
               {selectedTargets > 0 ? (
                 <div className="group-target-summary">
-                  <span>
+                  <span title={targetSummaryTitle}>
                     单独改派 {selectedTargets} 条：
                     {selectedTargetGroups.slice(0, 3).map((item, index) => (
                       <span key={`${item.name}-${item.mode}-${item.inherit ? '1' : '0'}`}>
@@ -577,7 +585,7 @@ export function GroupsChannels({
                   ) : null}
                   {selectedDisplay === null ? (
                     <p className="msg warn">
-                      分组默认丢弃；{selectedTargets} 条频道单独改派，仍会导入。
+                      分组默认丢弃；{selectedTargets} 条频道设置了单独目标（仍受源级与全局过滤影响）。
                     </p>
                   ) : null}
                 </div>
@@ -647,18 +655,10 @@ export function GroupsChannels({
               disabled={disabled}
               onChange={onOverrides}
               onWhitelist={(patterns, keepKeys) => {
-                if (!selected) return;
-                const next = { ...draft.group_include };
-                if (patterns.length > 0) next[selected] = patterns;
-                else delete next[selected];
-                const patch: Partial<EditableSource> = { group_include: next };
-                if (patterns.length > 0 && displayGroups.get(selected) === null) {
-                  // 「组内只保留」可直接把被丢弃的分组保留下来；不切换全局分组方式。
-                  patch.group_map = { ...draft.group_map, [selected]: selected };
-                }
-                onDraft(patch);
+                if (!selected) return false;
+                let nextOverrides = overrides;
                 if (keepKeys.length > 0) {
-                  let nextOverrides = { ...overrides };
+                  nextOverrides = { ...overrides };
                   for (const key of keepKeys) {
                     const row = rows.find((item) => item.key === key);
                     if (row) {
@@ -669,8 +669,24 @@ export function GroupsChannels({
                       };
                     }
                   }
-                  onOverrides(nextOverrides);
+                  if (overrideCount(nextOverrides) > MAX_CHANNEL_OVERRIDES) {
+                    onNotice(
+                      `频道覆盖将超过 ${MAX_CHANNEL_OVERRIDES} 条上限，已取消。请减少选择后重试。`,
+                    );
+                    return false;
+                  }
                 }
+                const next = { ...draft.group_include };
+                if (patterns.length > 0) next[selected] = patterns;
+                else delete next[selected];
+                const patch: Partial<EditableSource> = { group_include: next };
+                if (patterns.length > 0 && displayGroups.get(selected) === null) {
+                  // 「组内只保留」可直接把被丢弃的分组保留下来；不切换全局分组方式。
+                  patch.group_map = { ...draft.group_map, [selected]: selected };
+                }
+                onDraft(patch);
+                if (keepKeys.length > 0) onOverrides(nextOverrides);
+                return true;
               }}
               onNotice={onNotice}
               qualityChannels={qualityChannels}

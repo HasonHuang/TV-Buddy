@@ -1840,6 +1840,11 @@ pub struct PlaylistSource {
     pub extra: Extra,
 }
 
+/// 只裁普通空白，保留控制字符交给校验拒绝。
+fn trim_target_whitespace(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch.is_whitespace() && !ch.is_control())
+}
+
 impl PlaylistSource {
     /// 分组是否被本源显式目标引用。
     ///
@@ -1932,9 +1937,9 @@ impl PlaylistSource {
                 }
             }
             if let Some(target) = item.target_group.take() {
-                // 保留控制字符交给校验拒绝，不静默删除。
-                let mode = target.mode.trim().to_lowercase();
-                let value = target.value.trim().to_string();
+                // 保留控制字符交给校验拒绝，不静默删除；只裁普通空白。
+                let mode = trim_target_whitespace(&target.mode).to_lowercase();
+                let value = trim_target_whitespace(&target.value).to_string();
                 if !mode.is_empty() || !value.is_empty() {
                     item.target_group = Some(ChannelGroupTarget { mode, value });
                 }
@@ -3069,6 +3074,39 @@ mod tests {
         assert_eq!(decoded.quality_groups.len(), 1);
         assert_eq!(decoded.quality_channels.len(), 2);
         assert_eq!(decoded.quality_channels.get(&url_key), Some(&true));
+    }
+
+    #[test]
+    fn channel_target_keeps_control_whitespace_for_validation() {
+        let mut source = PlaylistSource {
+            id: "s".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        };
+        source.channel_overrides.insert(
+            "id:a#0123abcd".into(),
+            ChannelOverride {
+                url_hash: "a".repeat(64),
+                target_group: Some(ChannelGroupTarget {
+                    mode: " map\n".into(),
+                    value: " 体育\n".into(),
+                }),
+                ..ChannelOverride::default()
+            },
+        );
+        source.normalize();
+        let item = source
+            .channel_overrides
+            .get("id:a#0123abcd")
+            .expect("含控制字符的目标项应保留给校验");
+        assert_eq!(
+            item.target_group,
+            Some(ChannelGroupTarget {
+                mode: "map\n".into(),
+                value: "体育\n".into(),
+            }),
+            "只裁普通空白，控制字符不得静默删除"
+        );
     }
 
     #[test]

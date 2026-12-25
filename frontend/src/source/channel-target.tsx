@@ -44,7 +44,9 @@ export function validateTargetDraft(draft: TargetDraft, sync: boolean): string {
   if (draft.mode === 'map' && !value) return '目标分组名不能为空';
   if (draft.mode === 'new' && !value) return '新组名不能为空';
   if (draft.mode === 'existing' && !value) return '请选择已有分组';
-  if (/[\u0000-\u001f\u007f]/.test(draft.value)) return '目标分组不能包含控制字符';
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(draft.value)) {
+    return '目标分组不能包含控制字符';
+  }
   if (new TextEncoder().encode(value).length > 512) {
     return draft.mode === 'new' ? '新组名超过 512 字节' : '目标分组名超过 512 字节';
   }
@@ -100,15 +102,17 @@ export function TargetFields({
   const resolveExisting = (id: string) =>
     existingGroups.find((group) => group.id === id)?.name ?? '（目标分组已删除）';
   const preview: string | null = target
-    ? row
-      ? channelTargetDisplayInGroup(
-          source,
-          row.original_group,
-          target,
-          resolveExisting,
-          unlistedModeOf(source) === 'drop',
-        )
-      : channelTargetDisplay(source, target, resolveExisting)
+    ? target.value.trim()
+      ? row
+        ? channelTargetDisplayInGroup(
+            source,
+            row.original_group,
+            target,
+            resolveExisting,
+            unlistedModeOf(source) === 'drop',
+          )
+        : channelTargetDisplay(source, target, resolveExisting)
+      : null
     : inheritDisplay === undefined
       ? null
       : inheritDisplay === null
@@ -126,6 +130,10 @@ export function TargetFields({
     return list;
   }, [existingGroups, draft.value]);
 
+  const actionNow =
+    override !== undefined
+      ? String(override.action ?? '').trim().toLowerCase()
+      : String(row?.action ?? '').trim().toLowerCase();
   const hints: string[] = [];
   if (
     draft.mode === 'existing' &&
@@ -140,14 +148,17 @@ export function TargetFields({
     } else if (row.base_state === 'group_not_in_include') {
       hints.push('原分组白名单未保留此频道；设置单独目标后不再受组内白名单影响。');
     }
-    if (row.base_state === 'not_in_include' || row.base_state === 'source_excluded') {
+    if (
+      (row.base_state === 'not_in_include' || row.base_state === 'source_excluded') &&
+      actionNow !== 'keep'
+    ) {
       hints.push('源级过滤仍生效；需要导入时请同时在行内设为「保留」。');
     }
     if (row.fixed) {
       hints.push('固定频道不会随同步移动分组；恢复跟随后生效。');
     }
   }
-  if (override?.action === 'exclude') {
+  if (actionNow === 'exclude') {
     hints.push('频道当前标记为排除；改派不会取消排除。');
   }
 
@@ -387,7 +398,7 @@ export function ChannelTargetPopover({
       >
         <p className="hint">
           频道：{row.raw_name || row.tvg_id || row.key} · 原分组：
-          {row.original_group || '（无分组）'}
+          {row.original_group || '（无分组）'} · 分组目标：{inheritDisplay ?? '丢弃'}
         </p>
         <TargetFields
           source={source}
@@ -418,7 +429,10 @@ export function ChannelTargetPopover({
     >
       <div className="channel-target-head">
         <strong>设置频道分组目标</strong>
-        <span className="muted">频道：{row.raw_name || row.tvg_id || row.key}</span>
+        <span className="muted">
+          频道：{row.raw_name || row.tvg_id || row.key} · 原分组：
+          {row.original_group || '（无分组）'} · 分组目标：{inheritDisplay ?? '丢弃'}
+        </span>
       </div>
       <TargetFields
         source={source}

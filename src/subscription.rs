@@ -671,6 +671,55 @@ fn is_removable_empty_sync_group(
     true
 }
 
+/// 配对到固定频道的计划频道键。创建目标组与预检差异共用。
+fn fixed_planned_keys(groups: &[Group], source: &PlaylistSource, plan: &Plan) -> HashSet<String> {
+    let mut refs: Vec<ExistingRef<'_>> = Vec::new();
+    let mut fixed: Vec<bool> = Vec::new();
+    for group in groups {
+        for channel in &group.channels {
+            if channel.source_id != source.id || channel.source_key.is_empty() {
+                continue;
+            }
+            refs.push(ExistingRef {
+                key: &channel.source_key,
+                name: &channel.name,
+                url: &channel.url,
+            });
+            fixed.push(!channel.sync_follow);
+        }
+    }
+    let pairs = pair_channels(&refs, plan);
+    let mut keys = HashSet::new();
+    for (slot, pair) in pairs.iter().enumerate() {
+        if !fixed[slot] {
+            continue;
+        }
+        if let Some(index) = pair {
+            keys.insert(plan.channels[*index].key.clone());
+        }
+    }
+    keys
+}
+
+/// 当前分组是否已是计划目标分组。
+fn group_matches_planned_target(
+    group: &Group,
+    source: &PlaylistSource,
+    planned: &PlannedGroup,
+) -> bool {
+    if !planned.merge_id.is_empty() {
+        return group.id == planned.merge_id;
+    }
+    let marker = sync_marker(group, SYNC_TARGET_KEY);
+    if !marker.is_empty() {
+        return marker == planned.target;
+    }
+    planned.target.starts_with("group:")
+        && group.origin == "sync"
+        && group.source_id == source.id
+        && group.source_group == planned.original
+}
+
 /// 应用计划。一次改写 `config.groups`。
 ///
 /// 调用方必须在配置写锁内调用。计划与当前源不一致时应先中止。
@@ -684,6 +733,9 @@ pub fn apply(
     let mut stats = ApplyStats::default();
     let mut groups = std::mem::take(&mut config.groups);
 
+    // 配对到固定频道的计划频道不会被移动，不能触发目标组创建。
+    let fixed_planned_keys = fixed_planned_keys(&groups, source, plan);
+
     // 阶段一：解析或创建目标分组。记录分组 id，不记索引，避免插入后错位。
     // 合并组的多个上游分组共用同一身份，只建一次。
     let mut target_ids: HashMap<String, String> = HashMap::new();
@@ -692,18 +744,20 @@ pub fn apply(
             continue;
         }
         let existing = find_target_group(&groups, source, planned);
-        let has_immediate = plan
-            .channels
-            .iter()
-            .any(|channel| channel.target == planned.target && !hold.holds_planned(&channel.key));
-        // 只含 hold 候选且目标组不存在时不创建分组。
+        let is_immediate = |channel: &PlannedChannel| {
+            channel.target == planned.target
+                && !hold.holds_planned(&channel.key)
+                && !fixed_planned_keys.contains(&channel.key)
+        };
+        let has_immediate = plan.channels.iter().any(is_immediate);
+        // 只含 hold 或固定频道候选且目标组不存在时不创建分组。
         if existing.is_none() && !has_immediate {
             continue;
         }
         let sample = plan
             .channels
             .iter()
-            .find(|channel| channel.target == planned.target && !hold.holds_planned(&channel.key))
+            .find(|channel| is_immediate(channel))
             .or_else(|| {
                 plan.channels
                     .iter()
@@ -1659,6 +1713,12 @@ pub fn diff(config: &Config, source: &PlaylistSource, plan: &Plan) -> Diff {
         }
     }
     let pairs = pair_channels(&refs, plan);
+    let fixed = fixed_planned_keys(&config.groups, source, plan);
+    let planned_groups: HashMap<&str, &PlannedGroup> = plan
+        .groups
+        .iter()
+        .map(|planned| (planned.target.as_str(), planned))
+        .collect();
     let mut matched: HashSet<usize> = HashSet::new();
     let mut slot = 0;
     for group in &config.groups {
@@ -1669,8 +1729,17 @@ pub fn diff(config: &Config, source: &PlaylistSource, plan: &Plan) -> Diff {
             match pairs[slot] {
                 Some(idx) => {
                     matched.insert(idx);
-                    if channel.sync_follow && !same_upstream(channel, &plan.channels[idx]) {
-                        out.update += 1;
+                    if channel.sync_follow {
+                        let planned = &plan.channels[idx];
+                        let moved =
+                            planned_groups
+                                .get(planned.target.as_str())
+                                .is_some_and(|target| {
+                                    !group_matches_planned_target(group, source, target)
+                                });
+                        if !same_upstream(channel, planned) || moved {
+                            out.update += 1;
+                        }
                     }
                 }
                 None => {
@@ -1685,6 +1754,10 @@ pub fn diff(config: &Config, source: &PlaylistSource, plan: &Plan) -> Diff {
     out.add = plan.channels.len().saturating_sub(matched.len());
 
     for planned_group in &plan.groups {
+        let has_immediate = plan
+            .channels
+            .iter()
+            .any(|channel| channel.target == planned_group.target && !fixed.contains(&channel.key));
         let explicit = !planned_group.merge_id.is_empty();
         let existing = if explicit {
             let by_id = config
@@ -1713,7 +1786,12 @@ pub fn diff(config: &Config, source: &PlaylistSource, plan: &Plan) -> Diff {
             })
         };
         match existing {
-            None => out.groups_add += 1,
+            None => {
+                // 与 apply 一致：只含固定频道的目标组不创建。
+                if has_immediate {
+                    out.groups_add += 1;
+                }
+            }
             Some(idx) => {
                 // 与 apply 一致：显式已有组不改名。
                 if explicit {
@@ -7674,7 +7752,12 @@ mod tests {
         config.groups[0].channels[0].sync_follow = false;
         let mut moved = base.clone();
         set_channel_target(&mut moved, &entries[0], "新闻", "new", "新组");
-        run(&mut config, &moved, &entries);
+        let stats = run(&mut config, &moved, &entries);
+        assert_eq!(
+            (stats.groups_created, stats.groups_removed),
+            (0, 0),
+            "固定频道不触发空目标组建删"
+        );
         assert_eq!(config.groups.len(), 1);
         assert_eq!(config.groups[0].name, "新闻", "固定频道不移动");
         let ids: Vec<&str> = config.groups[0]
@@ -7738,6 +7821,51 @@ mod tests {
             mapped.channels[0].id, "a2",
             "映射为原分组名不能误并入已有组"
         );
+    }
+
+    #[test]
+    fn diff_reports_channel_target_move_as_update() {
+        let mut config = config_with_source();
+        config.groups.push(Group {
+            id: "g-sports".into(),
+            name: "体育".into(),
+            origin: "manual".into(),
+            ..Group::default()
+        });
+        let base = source();
+        let entries = urls(&[
+            ("c1", "新闻", "http://up/c1.m3u8"),
+            ("c2", "新闻", "http://up/c2.m3u8"),
+        ]);
+        run(&mut config, &base, &entries);
+        let mut moved = base.clone();
+        set_channel_target(&mut moved, &entries[1], "新闻", "existing", "g-sports");
+        let changed = plan(&config, &moved, &entries);
+        let diff = diff(&config, &moved, &changed);
+        assert_eq!(diff.update, 1, "频道目标变化应计入更新");
+        assert_eq!((diff.add, diff.remove, diff.groups_add), (0, 0, 0));
+    }
+
+    #[test]
+    fn diff_skips_target_group_created_only_for_fixed_channel() {
+        let mut config = config_with_source();
+        let base = source();
+        let entries = urls(&[
+            ("c1", "新闻", "http://up/c1.m3u8"),
+            ("c2", "新闻", "http://up/c2.m3u8"),
+        ]);
+        run(&mut config, &base, &entries);
+        config.groups[0].channels[0].sync_follow = false;
+        let mut moved = base.clone();
+        set_channel_target(&mut moved, &entries[0], "新闻", "new", "新组");
+        let changed = plan(&config, &moved, &entries);
+        let diff = diff(&config, &moved, &changed);
+        assert_eq!(diff.groups_add, 0, "只含固定频道的目标组不创建");
+        assert_eq!(diff.update, 0, "固定频道不移动");
+        let stats = run(&mut config, &moved, &entries);
+        assert_eq!((stats.groups_created, stats.groups_removed), (0, 0));
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.groups[0].name, "新闻");
     }
 
     #[test]

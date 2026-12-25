@@ -237,7 +237,7 @@ export function ChannelTable({
   groupKey: string | null;
   disabled?: boolean;
   onChange: (next: Record<string, ChannelOverride>) => void;
-  onWhitelist: (patterns: string[], keepKeys: string[]) => void;
+  onWhitelist: (patterns: string[], keepKeys: string[]) => boolean;
   onNotice: (message: string) => void;
   /** 地址键或旧规则键 → 参与 / 免检。缺键 = 继承。 */
   qualityChannels: Record<string, boolean>;
@@ -377,7 +377,14 @@ export function ChannelTable({
   };
 
   const atOverrideCap = (key: string) => {
-    const current = overrides[key];
+    const local = overrides[key];
+    const row = viewByKey.get(key)?.row;
+    const oldKey = row?.override_key;
+    const current =
+      local ??
+      (oldKey && oldKey !== key && Object.prototype.hasOwnProperty.call(overrides, oldKey)
+        ? overrides[oldKey]
+        : undefined);
     if (current && hasNameOrAction(current)) return false;
     return overrideCount(overrides) >= MAX_CHANNEL_OVERRIDES;
   };
@@ -416,7 +423,6 @@ export function ChannelTable({
     }
     const next = setChannelTarget(overrides, view, target);
     if (target && targetCount(next) > MAX_CHANNEL_TARGET_GROUPS) {
-      setTargetEdit(null);
       announce(`单独目标已达到 ${MAX_CHANNEL_TARGET_GROUPS} 条上限，请先清除部分目标。`);
       return;
     }
@@ -627,13 +633,14 @@ export function ChannelTable({
     const view = viewByKey.get(key);
     return view !== undefined && view.row.base_state !== 'global_excluded';
   });
-  const canBulkTarget = canWhitelist;
-  const bulkEligible = [...selected].filter(
-    (key) => viewByKey.get(key)?.row.base_state !== 'global_excluded',
-  );
+  const bulkEligible = [...selected].filter((key) => {
+    const view = viewByKey.get(key);
+    return view !== undefined && view.row.base_state !== 'global_excluded';
+  });
+  const canBulkTarget = bulkEligible.length > 0;
 
   return (
-    <div className="channel-table">
+    <div className={`channel-table${selected.size > 0 ? ' has-selection' : ''}`}>
       <div className="channel-summary" aria-live="polite">
         <span>
           {truncated
@@ -997,7 +1004,18 @@ export function ChannelTable({
             <button
               className="chip"
               disabled={disabled || !canBulkTarget}
-              onClick={() => setBulkTargetOpen(true)}
+              onClick={() => {
+                const additional = bulkEligible.filter(
+                  (key) => !viewByKey.get(key)?.target,
+                ).length;
+                if (targetCount(overrides) + additional > MAX_CHANNEL_TARGET_GROUPS) {
+                  announce(
+                    `单独目标将超过 ${MAX_CHANNEL_TARGET_GROUPS} 条上限，请减少选择或先清除部分目标。`,
+                  );
+                  return;
+                }
+                setBulkTargetOpen(true);
+              }}
             >
               改派分组…
             </button>
@@ -1064,11 +1082,12 @@ export function ChannelTable({
                 ? whitelistConfirm.selectedKeys
                 : whitelistConfirm.keepKeys
               : [];
-            onWhitelist(whitelistConfirm.patterns, keepKeys);
+            const accepted = onWhitelist(whitelistConfirm.patterns, keepKeys);
+            setWhitelistConfirm(null);
+            if (!accepted) return;
             setSelected(new Set());
             const dropped = whitelistConfirm.groupDropped;
             const keptCount = keepKeys.length;
-            setWhitelistConfirm(null);
             announce(
               `${dropped ? `已保留分组「${groupKey ?? ''}」` : '已设置组内白名单'}：${
                 whitelistConfirm.patterns.length
@@ -1127,10 +1146,11 @@ export function ChannelTable({
             if (!view) return null;
             return (
               <ChannelTargetPopover
+                key={targetEdit.key}
                 anchor={targetEdit.anchor}
                 source={source}
                 row={view.row}
-                override={overrides[view.row.key]}
+                override={view.override}
                 existingGroups={existingGroups}
                 inheritDisplay={displayGroups.get(view.row.original_group) ?? null}
                 disabled={disabled}

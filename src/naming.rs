@@ -640,6 +640,9 @@ fn validate_override(key: &str, item: &ChannelOverride, source_mode: &str) -> Re
         bail!("不支持的动作 {}", item.action);
     }
     if let Some(target) = &item.target_group {
+        if target.mode.chars().any(char::is_control) {
+            bail!("频道目标方式不能包含控制字符");
+        }
         let mode = target.mode.trim().to_lowercase();
         if !matches!(mode.as_str(), "map" | "existing" | "new") {
             bail!("频道目标方式不支持 {}", target.mode);
@@ -1545,6 +1548,13 @@ mod tests {
             .channel_overrides
             .insert("id:g#0123abcd".into(), target_override("map", "体育\u{7}"));
         let error = validate_source(&control_value).expect_err("控制字符应拒绝");
+        assert!(format!("{error:#}").contains("控制字符"), "{error:#}");
+
+        let mut control_whitespace = src.clone();
+        control_whitespace
+            .channel_overrides
+            .insert("id:h#0123abcd".into(), target_override("map\n", "体育\n"));
+        let error = validate_source(&control_whitespace).expect_err("空白控制字符应拒绝");
         assert!(format!("{error:#}").contains("控制字符"), "{error:#}");
 
         let mut aggregate_existing = src.clone();

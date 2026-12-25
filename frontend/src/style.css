@@ -7182,6 +7182,44 @@ textarea.multiline {
   color: var(--text);
 }
 
+/* 次要行内动作默认隐藏；悬停行或键盘聚焦时显示；触屏常显；多选时隐藏。
+ * 用透明度隐藏并保留布局占位，避免悬停时列宽跳动。 */
+.channel-table .channel-row-actions {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ease);
+}
+
+.channel-table tbody tr:hover .channel-row-actions,
+.channel-table tbody tr:focus-within .channel-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.channel-table.has-selection tbody tr .channel-row-actions,
+.channel-table.has-selection tbody tr:hover .channel-row-actions,
+.channel-table.has-selection tbody tr:focus-within .channel-row-actions {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .channel-table .channel-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .channel-table.has-selection tbody tr .channel-row-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .channel-table .channel-row-actions {
+    transition: none;
+  }
+}
+
 /* 频道名右侧的地址查看按钮。 */
 .channel-name .channel-url-btn {
   flex: none;

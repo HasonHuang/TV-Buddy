@@ -27,11 +27,23 @@ export function viewOf(
   row: PreviewChannel,
   overrides: Record<string, ChannelOverride>,
 ): RowView {
-  const override = overrides[row.key];
   const hasLocal = Object.prototype.hasOwnProperty.call(overrides, row.key);
-  const action = actionOf(override);
+  const fallbackKey = row.override_key;
+  const fallback =
+    !hasLocal && fallbackKey && fallbackKey !== row.key ? overrides[fallbackKey] : undefined;
+  const override = hasLocal ? overrides[row.key] : fallback;
+  const rowApplied = !hasLocal && override === undefined;
+  const action = override
+    ? actionOf(override)
+    : actionOf({ action: row.action } as ChannelOverride);
   const base = row.base_state;
-  const name = override?.new_name?.trim() ? override.new_name : row.base_name || row.raw_name;
+  const name = override?.new_name?.trim()
+    ? override.new_name
+    : rowApplied && row.final_name?.trim()
+      ? row.final_name
+      : row.base_name || row.raw_name;
+  const renamed =
+    Boolean(override?.new_name?.trim()) || (rowApplied && Boolean(row.name_from_channel));
   let state: RowState = 'visible';
   if (base === 'group_dropped' || base === 'global_excluded') {
     state = 'filtered';
@@ -50,8 +62,8 @@ export function viewOf(
     action,
     state,
     name,
-    renamed: Boolean(override?.new_name?.trim()),
-    target: hasLocal
+    renamed,
+    target: override
       ? channelTargetOf(override)
       : channelTargetFromRow(row.channel_target),
   };

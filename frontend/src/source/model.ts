@@ -31,7 +31,7 @@ export function channelTargetOf(override?: ChannelOverride): ChannelGroupTarget 
   if (!raw) return null;
   const mode = String(raw.mode ?? '').trim().toLowerCase();
   const clean = String(raw.value ?? '')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim();
   if (!clean || !['map', 'existing', 'new'].includes(mode)) return null;
   return { mode, value: clean };
@@ -44,7 +44,7 @@ export function channelTargetFromRow(
   if (!value) return null;
   const mode = String(value.mode ?? '').trim().toLowerCase();
   const clean = String(value.value ?? '')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim();
   if (!clean || !['map', 'existing', 'new'].includes(mode)) return null;
   return { mode, value: clean };
@@ -266,7 +266,7 @@ export function cleanSource(source: Source): Source {
   const mode = source.mode.trim() || 'aggregate';
   const sync = mode === 'sync';
   const overrides: [string, ChannelOverride][] = [];
-  const stripControls = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, '');
+  const stripControls = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
   for (const [rawKey, value] of Object.entries(source.channel_overrides ?? {})) {
     const key = rawKey.trim();
     if (!key) continue;
@@ -282,8 +282,14 @@ export function cleanSource(source: Source): Source {
     if (!next.action || next.action === 'default') delete next.action;
     const target = next.target_group;
     if (target) {
-      const mode = stripControls(String(target.mode ?? '')).trim().toLowerCase();
-      const value = stripControls(String(target.value ?? '')).trim();
+      const targetControls = /[\u0000-\u001f\u007f-\u009f]/g;
+      const mode = String(target.mode ?? '')
+        .replace(targetControls, '')
+        .trim()
+        .toLowerCase();
+      const value = String(target.value ?? '')
+        .replace(targetControls, '')
+        .trim();
       if (mode || value) next.target_group = { mode, value };
       else delete next.target_group;
     } else {
@@ -405,7 +411,7 @@ export function finalGroupOf(
 }
 
 export function prefixFor(value: string): string {
-  const prefix = value.replace(/[\u0000-\u001f\u007f]/g, '');
+  const prefix = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
   return prefix.trim() === '' ? '' : prefix;
 }
 

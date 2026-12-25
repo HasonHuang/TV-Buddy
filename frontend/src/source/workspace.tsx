@@ -386,7 +386,7 @@ export function SourceWorkspace({
         return `频道目标方式不支持 ${raw.mode}`;
       }
       if (!value) return '频道目标分组不能为空';
-      if (/[\u0000-\u001f\u007f]/.test(String(raw.value ?? ''))) {
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(String(raw.value ?? ''))) {
         return '频道目标分组不能包含控制字符';
       }
       if (new TextEncoder().encode(value).length > 512) {
