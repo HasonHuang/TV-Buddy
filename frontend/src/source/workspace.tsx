@@ -30,7 +30,12 @@ import {
   cleanSource,
   isDirty,
   lines,
+  MAX_CHANNEL_OVERRIDES,
+  MAX_CHANNEL_TARGET_GROUPS,
   migrateQualityKeysToUrl,
+  overrideCount,
+  stripAggregateTargets,
+  targetCount,
   newUid,
   qualityKeyOf,
   scopeKey,
@@ -366,6 +371,31 @@ export function SourceWorkspace({
     if (Object.keys(draft.quality_channels ?? {}).length > 5000) {
       return '源频道质量设置超过 5000 条';
     }
+    if (overrideCount(draft.channel_overrides ?? {}) > MAX_CHANNEL_OVERRIDES) {
+      return `频道覆盖超过 ${MAX_CHANNEL_OVERRIDES} 条`;
+    }
+    if (targetCount(draft.channel_overrides ?? {}) > MAX_CHANNEL_TARGET_GROUPS) {
+      return `频道单独目标超过 ${MAX_CHANNEL_TARGET_GROUPS} 条`;
+    }
+    for (const item of Object.values(draft.channel_overrides ?? {})) {
+      const raw = item.target_group;
+      if (!raw) continue;
+      const mode = String(raw.mode ?? '').trim().toLowerCase();
+      const value = String(raw.value ?? '').trim();
+      if (!['map', 'existing', 'new'].includes(mode)) {
+        return `频道目标方式不支持 ${raw.mode}`;
+      }
+      if (!value) return '频道目标分组不能为空';
+      if (/[\u0000-\u001f\u007f]/.test(String(raw.value ?? ''))) {
+        return '频道目标分组不能包含控制字符';
+      }
+      if (new TextEncoder().encode(value).length > 512) {
+        return '频道目标分组超过 512 字节';
+      }
+      if (draft.mode !== 'sync' && mode !== 'map') {
+        return '聚合源不能使用「并入已有组」或「新建组」频道目标';
+      }
+    }
     const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
     const ownTimes = draft.sync_daily_times ?? [];
     if (ownTimes.length > 24) return '每天时间最多 24 个';
@@ -458,7 +488,11 @@ export function SourceWorkspace({
 
   const modeChange = (next: string) => {
     if (next === draft.mode) return;
-    if (next !== 'sync' && (Object.keys(draft.merge_into).length > 0 || Object.keys(draft.merge_new).length > 0)) {
+    const clearsMerges =
+      Object.keys(draft.merge_into).length > 0 || Object.keys(draft.merge_new).length > 0;
+    const clearsTargets =
+      next !== 'sync' && stripAggregateTargets(draft.channel_overrides ?? {}).cleared > 0;
+    if (next !== 'sync' && (clearsMerges || clearsTargets)) {
       setPendingMode(next);
       return;
     }
@@ -756,11 +790,24 @@ export function SourceWorkspace({
       {pendingMode ? (
         <Confirm
           title="切换为聚合？"
-          text="切换后会忽略并清空「并入已有组」和「新建组」设置。保存时这些设置会丢失。"
+          text={(() => {
+            const stripped = stripAggregateTargets(draft.channel_overrides ?? {});
+            return `切换后会忽略并清空「并入已有组」和「新建组」设置${
+              stripped.cleared > 0
+                ? `，以及 ${stripped.cleared} 条频道目标中的「并入已有组」「新建组」设置`
+                : ''
+            }。保存时这些设置会丢失。`;
+          })()}
           confirmText="切换并清空"
           onCancel={() => setPendingMode(null)}
           onConfirm={() => {
-            patch({ ...modePatch(pendingMode), merge_into: {}, merge_new: {} });
+            const stripped = stripAggregateTargets(draft.channel_overrides ?? {});
+            patch({
+              ...modePatch(pendingMode),
+              merge_into: {},
+              merge_new: {},
+              ...(stripped.cleared > 0 ? { channel_overrides: stripped.next } : {}),
+            });
             setPendingMode(null);
           }}
         />

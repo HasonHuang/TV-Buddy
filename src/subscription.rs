@@ -243,7 +243,7 @@ pub struct SplitOutcome {
 }
 
 /// 由源配置生成预检参数。
-pub fn preview_source(source: &PlaylistSource) -> PreviewSource {
+pub fn preview_source(config: &Config, source: &PlaylistSource) -> PreviewSource {
     PreviewSource {
         group_map: source.group_map.clone(),
         group_mode: source.group_mode.clone(),
@@ -257,6 +257,11 @@ pub fn preview_source(source: &PlaylistSource) -> PreviewSource {
         name_rules: source.name_rules.clone(),
         global_name_rules: Vec::new(),
         channel_overrides: source.channel_overrides.clone(),
+        existing_groups: config
+            .groups
+            .iter()
+            .map(|group| (group.id.clone(), group.name.clone()))
+            .collect(),
     }
 }
 
@@ -307,7 +312,7 @@ fn clear_sync_markers(group: &mut Group) {
 pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan {
     let selection = subs::select_entries(
         entries,
-        &preview_source(source),
+        &preview_source(config, source),
         &config.playlist.global_exclude,
     );
     let resolver = crate::naming::Resolver::new(source, &config.playlist.name_rules);
@@ -386,14 +391,14 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
             key = format!("{base_key}#{}-{attempt}", key_suffix(&url));
         }
 
-        let merge_id = source
+        let group_merge_id = source
             .merge_into
             .get(&item.original)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_default();
         // 已有组优先。同一上游分组只认一个显式目标。
-        let merge_new = if merge_id.is_empty() {
+        let group_merge_new = if group_merge_id.is_empty() {
             source
                 .merge_new
                 .get(&item.original)
@@ -403,12 +408,36 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
         } else {
             String::new()
         };
-        let target = group_target(source, &item.original, &merge_id, &merge_new);
-        // `merge_new` 的新组名覆盖改名表的结果。前缀只影响显示名。
-        let display_group = if merge_new.is_empty() {
+        let group_identity =
+            group_target(source, &item.original, &group_merge_id, &group_merge_new);
+        let group_display = if group_merge_new.is_empty() {
             item.group.clone()
         } else {
-            merge_new.clone()
+            group_merge_new.clone()
+        };
+        let (merge_id, target, display_group) = match &item.channel_target {
+            Some(channel) if channel.mode == "existing" => {
+                let id = channel.value.clone();
+                let display = if channel.display == "（目标分组已删除）" {
+                    item.original.clone()
+                } else {
+                    channel.display.clone()
+                };
+                (id.clone(), format!("gid:{id}"), display)
+            }
+            Some(channel) if channel.mode == "new" => {
+                let name = channel.value.clone();
+                (String::new(), format!("new:{name}"), name)
+            }
+            Some(channel) if channel.mode == "map" && !channel.inherit_group_target => {
+                let name = channel.value.clone();
+                (
+                    String::new(),
+                    format!("cmap:{}\u{1f}{name}", item.original),
+                    name,
+                )
+            }
+            _ => (group_merge_id, group_identity, group_display),
         };
         let name = format!("{prefix}{display_group}");
         match groups.iter_mut().find(|group| group.target == target) {
@@ -896,8 +925,7 @@ fn replacement_group_key(
     source: &PlaylistSource,
     channel: &Channel,
 ) -> Option<String> {
-    let explicit =
-        !group.id.is_empty() && source.merge_into.values().any(|id| id.trim() == group.id);
+    let explicit = !group.id.is_empty() && source.references_group_id(&group.id);
     if explicit {
         return Some(format!("gid:{}", group.id));
     }
@@ -5213,6 +5241,7 @@ mod tests {
                 url_hash: crate::naming::url_hash(&entry.url),
                 new_name: new_name.map(str::to_string),
                 action: action.to_string(),
+                target_group: None,
             },
         );
     }
@@ -7464,5 +7493,272 @@ mod tests {
             "同步不得用 done 覆盖仍有任务的 gating"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn set_channel_target(
+        source: &mut PlaylistSource,
+        ent: &Entry,
+        group: &str,
+        mode: &str,
+        value: &str,
+    ) {
+        let key = crate::naming::rule_key(ent, group);
+        let item = source.channel_overrides.entry(key).or_insert_with(|| {
+            crate::config::model::ChannelOverride {
+                tvg_id: ent.tvg_id.clone().unwrap_or_default().to_lowercase(),
+                name: ent.name.clone(),
+                group: group.into(),
+                url_hash: crate::naming::url_hash(&ent.url),
+                ..crate::config::model::ChannelOverride::default()
+            }
+        });
+        item.target_group = Some(crate::config::model::ChannelGroupTarget {
+            mode: mode.into(),
+            value: value.into(),
+        });
+    }
+
+    fn group_by_name<'a>(config: &'a Config, name: &str) -> &'a Group {
+        config
+            .groups
+            .iter()
+            .find(|group| group.name == name)
+            .unwrap_or_else(|| panic!("缺少分组 {name}"))
+    }
+
+    #[test]
+    fn channel_targets_split_group_into_different_targets() {
+        let mut config = config_with_source();
+        config.groups.push(Group {
+            id: "g-sports".into(),
+            name: "体育".into(),
+            origin: "manual".into(),
+            mode: "dash".into(),
+            format: "mpd".into(),
+            ..Group::default()
+        });
+        let mut source = source();
+        let entries = urls(&[
+            ("c1", "新闻", "http://up/c1.m3u8"),
+            ("c2", "新闻", "http://up/c2.m3u8"),
+            ("c3", "新闻", "http://up/c3.m3u8"),
+            ("c4", "新闻", "http://up/c4.m3u8"),
+        ]);
+        set_channel_target(&mut source, &entries[0], "新闻", "existing", "g-sports");
+        set_channel_target(&mut source, &entries[1], "新闻", "new", "新组");
+        set_channel_target(&mut source, &entries[2], "新闻", "map", "映射组");
+        config.playlist.sources[0] = source.clone();
+
+        let stats = run(&mut config, &source, &entries);
+        assert_eq!(stats.added, 4);
+        assert_eq!(stats.groups_created, 3);
+        assert_eq!(config.groups.len(), 4);
+        let sports = group_by_name(&config, "体育");
+        assert_eq!(sports.id, "g-sports");
+        assert_eq!(sports.mode, "dash", "已有组设置保留");
+        assert_eq!(sports.channels[0].id, "c1");
+        let fresh = group_by_name(&config, "新组");
+        assert_eq!(sync_marker(fresh, SYNC_TARGET_KEY), "new:新组");
+        assert_eq!(fresh.channels[0].id, "c2");
+        let mapped = group_by_name(&config, "映射组");
+        assert_eq!(
+            sync_marker(mapped, SYNC_TARGET_KEY),
+            "cmap:新闻\u{1f}映射组"
+        );
+        assert_eq!(mapped.channels[0].id, "c3");
+        let news = group_by_name(&config, "新闻");
+        assert_eq!(news.channels[0].id, "c4");
+
+        let stats = run(&mut config, &source, &entries);
+        assert_eq!(
+            (stats.added, stats.updated, stats.groups_created),
+            (0, 0, 0)
+        );
+        assert_eq!(config.groups.len(), 4);
+    }
+
+    #[test]
+    fn channel_map_and_new_identity_rules() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.group_prefix = "源·".into();
+        let entries = urls(&[
+            ("a1", "新闻", "http://up/a1.m3u8"),
+            ("a2", "体育", "http://up/a2.m3u8"),
+            ("a3", "新闻", "http://up/a3.m3u8"),
+            ("a4", "体育", "http://up/a4.m3u8"),
+            ("a5", "新闻", "http://up/a5.m3u8"),
+        ]);
+        set_channel_target(&mut source, &entries[0], "新闻", "map", "同名");
+        set_channel_target(&mut source, &entries[1], "体育", "map", "同名");
+        set_channel_target(&mut source, &entries[2], "新闻", "new", "合并");
+        set_channel_target(&mut source, &entries[3], "体育", "new", "合并");
+        set_channel_target(&mut source, &entries[4], "新闻", "map", "新闻");
+        config.playlist.sources[0] = source.clone();
+
+        run(&mut config, &source, &entries);
+        assert_eq!(
+            config
+                .groups
+                .iter()
+                .filter(|group| group.name == "源·同名")
+                .count(),
+            2,
+            "映射为按原分组建立独立子组"
+        );
+        let merged = group_by_name(&config, "源·合并");
+        assert_eq!(sync_marker(merged, SYNC_TARGET_KEY), "new:合并");
+        assert_eq!(merged.channels.len(), 2, "新建组同名跨原分组合并");
+        let news = group_by_name(&config, "源·新闻");
+        assert_eq!(
+            sync_marker(news, SYNC_TARGET_KEY),
+            "group:新闻",
+            "映射为同名时沿用分组默认身份"
+        );
+        assert_eq!(news.channels.len(), 1);
+    }
+
+    #[test]
+    fn channel_target_bypasses_unlisted_drop_in_sync() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.group_mode = "map".into();
+        source.unlisted_groups = "drop".into();
+        source.group_map.insert("保留组".into(), "保留组".into());
+        let entries = urls(&[
+            ("a", "丢弃组", "http://up/a.m3u8"),
+            ("b", "丢弃组", "http://up/b.m3u8"),
+        ]);
+        set_channel_target(&mut source, &entries[0], "丢弃组", "map", "专题");
+        config.playlist.sources[0] = source.clone();
+        let stats = run(&mut config, &source, &entries);
+        assert_eq!(stats.added, 1);
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.groups[0].name, "专题");
+        assert_eq!(config.groups[0].channels[0].name, "a");
+    }
+
+    #[test]
+    fn clearing_channel_target_moves_channel_back_and_cleans_group() {
+        let mut config = config_with_source();
+        let base = source();
+        let entries = urls(&[
+            ("c1", "新闻", "http://up/c1.m3u8"),
+            ("c2", "新闻", "http://up/c2.m3u8"),
+        ]);
+        run(&mut config, &base, &entries);
+        let mut moved = base.clone();
+        set_channel_target(&mut moved, &entries[1], "新闻", "new", "新组");
+        run(&mut config, &moved, &entries);
+        assert_eq!(config.groups.len(), 2);
+        assert_eq!(group_by_name(&config, "新组").channels[0].id, "c2");
+        assert_eq!(group_by_name(&config, "新闻").channels[0].id, "c1");
+
+        let stats = run(&mut config, &base, &entries);
+        assert_eq!(stats.groups_removed, 1);
+        assert_eq!(config.groups.len(), 1);
+        let news = group_by_name(&config, "新闻");
+        let ids: Vec<&str> = news.channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2"], "移动保留原频道 id 并回到计划顺序");
+    }
+
+    #[test]
+    fn fixed_channel_is_not_moved_until_follow_restored() {
+        let mut config = config_with_source();
+        let base = source();
+        let entries = urls(&[
+            ("c1", "新闻", "http://up/c1.m3u8"),
+            ("c2", "新闻", "http://up/c2.m3u8"),
+        ]);
+        run(&mut config, &base, &entries);
+        config.groups[0].channels[0].sync_follow = false;
+        let mut moved = base.clone();
+        set_channel_target(&mut moved, &entries[0], "新闻", "new", "新组");
+        run(&mut config, &moved, &entries);
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.groups[0].name, "新闻", "固定频道不移动");
+        let ids: Vec<&str> = config.groups[0]
+            .channels
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c1", "c2"]);
+
+        config.groups[0].channels[0].sync_follow = true;
+        run(&mut config, &moved, &entries);
+        assert_eq!(config.groups.len(), 2);
+        assert_eq!(group_by_name(&config, "新组").channels[0].id, "c1");
+        assert_eq!(group_by_name(&config, "新闻").channels[0].id, "c2");
+    }
+
+    #[test]
+    fn channel_target_changes_plan_hash() {
+        let config = config_with_source();
+        let mut source = source();
+        let entries = urls(&[("c1", "新闻", "http://up/c1.m3u8")]);
+        let before = crate::quality::identity::plan_hash(&config, &source);
+        set_channel_target(&mut source, &entries[0], "新闻", "map", "专题");
+        let after = crate::quality::identity::plan_hash(&config, &source);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn channel_map_inherits_resolved_existing_group_target() {
+        let mut config = config_with_source();
+        config.groups.push(Group {
+            id: "g-sports".into(),
+            name: "体育".into(),
+            origin: "manual".into(),
+            mode: "dash".into(),
+            ..Group::default()
+        });
+        let mut source = source();
+        source.group_prefix = "源·".into();
+        source.merge_into.insert("新闻".into(), "g-sports".into());
+        let entries = urls(&[
+            ("a1", "新闻", "http://up/a1.m3u8"),
+            ("a2", "新闻", "http://up/a2.m3u8"),
+        ]);
+        set_channel_target(&mut source, &entries[0], "新闻", "map", "体育");
+        set_channel_target(&mut source, &entries[1], "新闻", "map", "新闻");
+        config.playlist.sources[0] = source.clone();
+
+        run(&mut config, &source, &entries);
+        assert_eq!(config.groups.len(), 2);
+        let sports = group_by_name(&config, "体育");
+        assert_eq!(sports.id, "g-sports");
+        assert_eq!(sports.mode, "dash");
+        assert_eq!(
+            sports.channels[0].id, "a1",
+            "映射为已有组名应沿用分组默认目标"
+        );
+        let mapped = group_by_name(&config, "源·新闻");
+        assert_eq!(sync_marker(mapped, SYNC_TARGET_KEY), "cmap:新闻\u{1f}新闻");
+        assert_eq!(
+            mapped.channels[0].id, "a2",
+            "映射为原分组名不能误并入已有组"
+        );
+    }
+
+    #[test]
+    fn replacement_group_key_recognizes_channel_existing_target() {
+        let mut source = source();
+        let entries = urls(&[("c1", "新闻", "http://up/c1.m3u8")]);
+        set_channel_target(&mut source, &entries[0], "新闻", "existing", "g-manual");
+        let group = Group {
+            id: "g-manual".into(),
+            name: "体育".into(),
+            origin: "manual".into(),
+            ..Group::default()
+        };
+        let channel = Channel {
+            source_id: "s1".into(),
+            source_key: "id:c1".into(),
+            ..Channel::default()
+        };
+        assert_eq!(
+            replacement_group_key(&group, &source, &channel).as_deref(),
+            Some("gid:g-manual")
+        );
     }
 }

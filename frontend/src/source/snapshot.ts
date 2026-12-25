@@ -1,7 +1,7 @@
 /** 预检快照的前端缓存与请求。一次读取，多处重算。 */
 
 import { api, ApiError, UNAUTHORIZED_EVENT } from '../api';
-import type { SubsPreview } from '../api';
+import type { ChannelOverride, SubsPreview } from '../api';
 import {
   ALL_SCOPE_KEY,
   cleanSource,
@@ -19,6 +19,21 @@ const SCOPE_MAX = 3;
 type CacheEntry = StoredSnapshot & { cachedAt: number };
 
 const cache = new Map<string, CacheEntry>();
+
+/** 行基础状态受频道目标影响，改名/动作由本地派生。 */
+function targetOverridesSignature(
+  overrides: Record<string, ChannelOverride> | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(overrides ?? {})) {
+    const target = item.target_group;
+    if (!target) continue;
+    const mode = String(target.mode ?? '').trim().toLowerCase();
+    const value = String(target.value ?? '').trim();
+    if (mode || value) out[key] = { mode, value };
+  }
+  return out;
+}
 
 function signatures(source: EditableSource) {
   const plain = cleanSource(toSource(source));
@@ -38,7 +53,11 @@ function signatures(source: EditableSource) {
     }),
     // 数据签名保留频道覆盖：改名、保留与排除都要触发预检重算。
     data: stableStringify(withoutQuality),
-    rows: stableStringify(withoutOverrides),
+    // 行签名只跟随单独目标：目标会改变分组过滤结果，改名与动作由本地派生。
+    rows: stableStringify({
+      ...withoutOverrides,
+      channel_targets: targetOverridesSignature(plain.channel_overrides),
+    }),
   };
 }
 

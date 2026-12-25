@@ -3,20 +3,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { copyText, type ChannelOverride, type PreviewChannel } from '../api';
+import {
+  copyText,
+  type ChannelGroupTarget,
+  type ChannelOverride,
+  type PreviewChannel,
+} from '../api';
 import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
 import {
   bulkAction,
+  bulkChannelTarget,
   bulkClearRename,
   canExclude,
   canKeep,
   canRename,
   clearRename,
   commitRename,
-  projectedOverrides,
   renameWouldStore,
   setAction,
+  setChannelTarget,
   stateLabel,
   stateTone,
   summarize,
@@ -24,11 +30,24 @@ import {
   type RowAction,
   type RowState,
 } from './channel-view';
-import { qualityKeyOf, setQualityToggle } from './model';
+import { BulkTargetModal, ChannelTargetPopover } from './channel-target';
+import {
+  channelFinalGroupOf,
+  channelTargetFromRow,
+  hasNameOrAction,
+  MAX_CHANNEL_OVERRIDES,
+  MAX_CHANNEL_TARGET_GROUPS,
+  overrideCount,
+  targetCount,
+  unlistedModeOf,
+  qualityKeyOf,
+  setQualityToggle,
+  type EditableSource,
+  type ExistingGroupOption,
+} from './model';
 
 const PAGE_SIZE = 200;
 const PREVIEW_LIMIT = 5000;
-const MAX_OVERRIDES = 5000;
 const MAX_QUALITY_CHANNELS = 5000;
 
 type StateFilter = 'all' | RowState;
@@ -186,6 +205,8 @@ function UrlView({
 }
 
 export function ChannelTable({
+  source,
+  existingGroups,
   rows,
   total,
   truncated,
@@ -202,11 +223,13 @@ export function ChannelTable({
   qualityReadOnly,
   onError,
 }: {
+  source: EditableSource;
+  existingGroups: ExistingGroupOption[];
   rows: PreviewChannel[];
   total: number;
   truncated: boolean;
   overrides: Record<string, ChannelOverride>;
-  /** 原分组 → 显示用最终分组；null 表示丢弃。 */
+  /** 原分组 → 分组默认显示目标；null 表示丢弃。 */
   displayGroups: Map<string, string | null>;
   /** 切换分组时清空选择。 */
   scopeKey: string;
@@ -227,6 +250,11 @@ export function ChannelTable({
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<StateFilter>('all');
   const [onlyRenamed, setOnlyRenamed] = useState(false);
+  const [onlyTargeted, setOnlyTargeted] = useState(false);
+  const [targetEdit, setTargetEdit] = useState<{ key: string; anchor: HTMLElement } | null>(
+    null,
+  );
+  const [bulkTargetOpen, setBulkTargetOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [editingKey, setEditingKey] = useState('');
@@ -240,6 +268,10 @@ export function ChannelTable({
     softCount: number;
     unselectedKeep: number;
     excludedSelected: number;
+    /** 所选频道中已单独改派的数量。 */
+    targetedSelected: number;
+    /** 当前分组已单独改派的总数量。 */
+    groupTargeted: number;
     /** 当前分组被丢弃；确认后会先加入映射表。 */
     groupDropped: boolean;
   } | null>(null);
@@ -254,22 +286,42 @@ export function ChannelTable({
     [views],
   );
   const counts = useMemo(() => summarize(views), [views]);
+  const resolveExisting = (id: string) =>
+    existingGroups.find((group) => group.id === id)?.name ?? '（目标分组已删除）';
+  const unlistedDrop = unlistedModeOf(source) === 'drop';
+  const finalGroupFor = (row: PreviewChannel, override?: ChannelOverride) =>
+    channelFinalGroupOf(
+      source,
+      row.original_group,
+      override,
+      resolveExisting,
+      unlistedDrop,
+      channelTargetFromRow(row.channel_target),
+    );
 
   const filtered = useMemo(() => {
     const needle = keyword.trim().toLowerCase();
     return views.filter((view) => {
       if (filter !== 'all' && view.state !== filter) return false;
       if (onlyRenamed && !view.renamed) return false;
+      if (onlyTargeted && !view.target) return false;
       if (!needle) return true;
       const { row } = view;
-      const target = displayGroups.get(row.original_group);
-      const finalGroup = target === null ? '丢弃' : target ?? row.group;
-      return [row.raw_name, view.name, finalGroup, row.group, row.tvg_id, row.current_name ?? '']
+      const finalGroup = finalGroupFor(row, view.override);
+      return [
+        row.raw_name,
+        view.name,
+        finalGroup ?? '丢弃',
+        row.group,
+        row.tvg_id,
+        row.current_name ?? '',
+      ]
         .join(' ')
         .toLowerCase()
         .includes(needle);
     });
-  }, [views, filter, onlyRenamed, keyword, displayGroups]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [views, filter, onlyRenamed, onlyTargeted, keyword, source, existingGroups, unlistedDrop]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
@@ -284,11 +336,13 @@ export function ChannelTable({
     setSelected(new Set());
     setPage(1);
     setEditingKey('');
+    setTargetEdit(null);
+    setBulkTargetOpen(false);
   }, [scopeKey]);
 
   useEffect(() => {
     setPage(1);
-  }, [keyword, filter, onlyRenamed]);
+  }, [keyword, filter, onlyRenamed, onlyTargeted]);
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -322,15 +376,17 @@ export function ChannelTable({
     onNotice(message);
   };
 
-  const atOverrideCap = (key: string) =>
-    !Object.prototype.hasOwnProperty.call(overrides, key) &&
-    Object.keys(overrides).length >= MAX_OVERRIDES;
+  const atOverrideCap = (key: string) => {
+    const current = overrides[key];
+    if (current && hasNameOrAction(current)) return false;
+    return overrideCount(overrides) >= MAX_CHANNEL_OVERRIDES;
+  };
 
   const setRowAction = (key: string, action: RowAction) => {
     const view = viewByKey.get(key);
     if (!view) return;
     if (action !== 'default' && atOverrideCap(key)) {
-      announce(`覆盖设置已达到 ${MAX_OVERRIDES} 条上限，请先清除部分设置。`);
+      announce(`频道覆盖已达到 ${MAX_CHANNEL_OVERRIDES} 条上限，请先清除部分设置。`);
       return;
     }
     onChange(setAction(overrides, view, action));
@@ -339,20 +395,69 @@ export function ChannelTable({
   };
 
   const applyBulk = (action: RowAction) => {
-    if (action !== 'default') {
-      const projected = projectedOverrides(overrides, selected);
-      if (projected > MAX_OVERRIDES) {
-        announce(`覆盖设置将超过 ${MAX_OVERRIDES} 条，已取消。请减少选择。`);
-        return;
-      }
-    }
     const result = bulkAction(overrides, viewByKey, selected, action);
+    if (action !== 'default' && overrideCount(result.next) > MAX_CHANNEL_OVERRIDES) {
+      announce(`频道覆盖将超过 ${MAX_CHANNEL_OVERRIDES} 条，已取消。请减少选择。`);
+      return;
+    }
     onChange(result.next);
     setSelected(new Set());
     const label = action === 'keep' ? '保留' : action === 'exclude' ? '排除' : '恢复默认动作';
     announce(
       `已${label} ${result.done} 条${result.skipped > 0 ? `，跳过 ${result.skipped} 条` : ''}`,
     );
+  };
+
+  const applyTarget = (key: string, target: ChannelGroupTarget | null) => {
+    const view = viewByKey.get(key);
+    if (!view) {
+      setTargetEdit(null);
+      return;
+    }
+    const next = setChannelTarget(overrides, view, target);
+    if (target && targetCount(next) > MAX_CHANNEL_TARGET_GROUPS) {
+      setTargetEdit(null);
+      announce(`单独目标已达到 ${MAX_CHANNEL_TARGET_GROUPS} 条上限，请先清除部分目标。`);
+      return;
+    }
+    onChange(next);
+    setTargetEdit(null);
+    const label = view.row.raw_name || view.row.key;
+    if (!target) {
+      announce(`已恢复跟随分组：${label}`);
+    } else {
+      const dest =
+        target.mode === 'existing' ? resolveExisting(target.value) : target.value;
+      announce(`已将 ${label} 改派到「${dest}」`);
+    }
+  };
+
+  const applyBulkTarget = (target: ChannelGroupTarget | null): string | null => {
+    const result = bulkChannelTarget(overrides, viewByKey, selected, target);
+    if (target && targetCount(result.next) > MAX_CHANNEL_TARGET_GROUPS) {
+      return `单独目标将达到 ${MAX_CHANNEL_TARGET_GROUPS} 条上限，请减少选择。`;
+    }
+    if (result.done === 0) {
+      return target ? '没有可改派的频道' : '所选频道没有单独目标可清除';
+    }
+    onChange(result.next);
+    setSelected(new Set());
+    if (!target) {
+      announce(
+        `已恢复 ${result.done} 条频道跟随分组目标${
+          result.skipped > 0 ? `，跳过 ${result.skipped} 条` : ''
+        }`,
+      );
+    } else {
+      const dest =
+        target.mode === 'existing' ? resolveExisting(target.value) : target.value;
+      announce(
+        `已改派 ${result.done} 条频道到「${dest}」${
+          result.skipped > 0 ? `，跳过 ${result.skipped} 条` : ''
+        }`,
+      );
+    }
+    return null;
   };
 
   const applyClearRename = () => {
@@ -486,6 +591,8 @@ export function ChannelTable({
       softCount: softKeys.length,
       unselectedKeep,
       excludedSelected,
+      targetedSelected: selectedViews.filter((view) => view.target !== null).length,
+      groupTargeted: views.filter((view) => view.target !== null).length,
       groupDropped,
     });
     setKeepSoft(softKeys.length > 0);
@@ -499,7 +606,7 @@ export function ChannelTable({
     }
     const name = editingName.trim();
     if (renameWouldStore(view, name) && atOverrideCap(key)) {
-      announce(`覆盖设置已达到 ${MAX_OVERRIDES} 条上限，请先清除部分设置。`);
+      announce(`频道覆盖已达到 ${MAX_CHANNEL_OVERRIDES} 条上限，请先清除部分设置。`);
       setEditingKey('');
       return;
     }
@@ -520,6 +627,10 @@ export function ChannelTable({
     const view = viewByKey.get(key);
     return view !== undefined && view.row.base_state !== 'global_excluded';
   });
+  const canBulkTarget = canWhitelist;
+  const bulkEligible = [...selected].filter(
+    (key) => viewByKey.get(key)?.row.base_state !== 'global_excluded',
+  );
 
   return (
     <div className="channel-table">
@@ -536,6 +647,7 @@ export function ChannelTable({
           <Badge tone="warn">组内未保留 {counts.groupFiltered}</Badge>
           <Badge tone="muted">被过滤 {counts.filtered}</Badge>
           <Badge tone="muted">频道改名 {counts.renamed}</Badge>
+          <Badge tone="info">单独改派 {counts.targeted}</Badge>
         </div>
       </div>
 
@@ -570,6 +682,14 @@ export function ChannelTable({
           />
           只看已改名
         </label>
+        <label className="check-line">
+          <input
+            type="checkbox"
+            checked={onlyTargeted}
+            onChange={(event) => setOnlyTargeted(event.target.checked)}
+          />
+          只看已改派
+        </label>
         <span className="muted">已选 {selected.size}</span>
       </div>
 
@@ -584,6 +704,7 @@ export function ChannelTable({
               setKeyword('');
               setFilter('all');
               setOnlyRenamed(false);
+              setOnlyTargeted(false);
             }}
           >
             清除搜索与筛选
@@ -619,7 +740,8 @@ export function ChannelTable({
               {pageRows.map((view) => {
                 const { row } = view;
                 const editing = editingKey === row.key;
-                const finalGroup = displayGroups.get(row.original_group);
+                const finalGroup = finalGroupFor(row, view.override);
+                const hasTarget = view.target !== null;
                 const quality = qualityOf(row);
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
@@ -694,6 +816,14 @@ export function ChannelTable({
                       ) : (
                         <span dir="auto">{finalGroup ?? row.group ?? '—'}</span>
                       )}
+                      {hasTarget ? (
+                        <span
+                          className="channel-target-flag"
+                          title="已单独设置目标分组，不随分组目标变化"
+                        >
+                          <Badge tone="info">改派</Badge>
+                        </span>
+                      ) : null}
                     </td>
                     <td className="channel-id-col mono" title={row.key}>
                       {row.tvg_id || '—'}
@@ -719,65 +849,83 @@ export function ChannelTable({
                       </Badge>
                     </td>
                     <td>
-                      {row.base_state === 'group_dropped' ||
-                      row.base_state === 'global_excluded' ? (
+                      {row.base_state === 'global_excluded' ? (
                         <span className="muted">—</span>
                       ) : (
                         <div className="channel-row-actions">
-                          {canKeep(view) ? (
-                            <button
-                              className="chip"
-                              aria-pressed={view.action === 'keep'}
-                              disabled={disabled}
-                              onClick={() => setRowAction(row.key, 'keep')}
-                            >
-                              保留
-                            </button>
+                          {row.base_state !== 'group_dropped' ? (
+                            <>
+                              {canKeep(view) ? (
+                                <button
+                                  className="chip"
+                                  aria-pressed={view.action === 'keep'}
+                                  disabled={disabled}
+                                  onClick={() => setRowAction(row.key, 'keep')}
+                                >
+                                  保留
+                                </button>
+                              ) : null}
+                              {canExclude(view) || view.action === 'exclude' ? (
+                                <button
+                                  className="chip"
+                                  aria-pressed={view.action === 'exclude'}
+                                  disabled={disabled || !canExclude(view)}
+                                  onClick={() => setRowAction(row.key, 'exclude')}
+                                >
+                                  排除
+                                </button>
+                              ) : null}
+                              {view.action !== 'default' ? (
+                                <button
+                                  className="chip"
+                                  disabled={disabled}
+                                  onClick={() => setRowAction(row.key, 'default')}
+                                >
+                                  恢复默认动作
+                                </button>
+                              ) : null}
+                              {canRename(view) ? (
+                                <button
+                                  className="chip"
+                                  disabled={disabled}
+                                  onClick={() => {
+                                    skipBlurRef.current = false;
+                                    setEditingKey(row.key);
+                                    setEditingName(view.name);
+                                  }}
+                                >
+                                  改名
+                                </button>
+                              ) : null}
+                              {view.renamed ? (
+                                <button
+                                  className="chip"
+                                  disabled={disabled}
+                                  onClick={() => {
+                                    onChange(clearRename(overrides, view));
+                                    announce(`已清除频道改名：${row.raw_name || row.key}`);
+                                  }}
+                                >
+                                  清除改名
+                                </button>
+                              ) : null}
+                            </>
                           ) : null}
-                          {canExclude(view) || view.action === 'exclude' ? (
-                            <button
-                              className="chip"
-                              aria-pressed={view.action === 'exclude'}
-                              disabled={disabled || !canExclude(view)}
-                              onClick={() => setRowAction(row.key, 'exclude')}
-                            >
-                              排除
-                            </button>
-                          ) : null}
-                          {view.action !== 'default' ? (
-                            <button
-                              className="chip"
-                              disabled={disabled}
-                              onClick={() => setRowAction(row.key, 'default')}
-                            >
-                              恢复默认动作
-                            </button>
-                          ) : null}
-                          {canRename(view) ? (
-                            <button
-                              className="chip"
-                              disabled={disabled}
-                              onClick={() => {
-                                skipBlurRef.current = false;
-                                setEditingKey(row.key);
-                                setEditingName(view.name);
-                              }}
-                            >
-                              改名
-                            </button>
-                          ) : null}
-                          {view.renamed ? (
-                            <button
-                              className="chip"
-                              disabled={disabled}
-                              onClick={() => {
-                                onChange(clearRename(overrides, view));
-                                announce(`已清除频道改名：${row.raw_name || row.key}`);
-                              }}
-                            >
-                              清除改名
-                            </button>
-                          ) : null}
+                          <button
+                            className="chip"
+                            disabled={disabled}
+                            title={`改派分组：${row.raw_name || row.key}`}
+                            aria-label={`改派分组：${
+                              row.raw_name || row.tvg_id || row.key
+                            }，最终分组：${finalGroup ?? '丢弃'}，${
+                              hasTarget ? '已单独改派' : '跟随分组目标'
+                            }`}
+                            onClick={(event) =>
+                              setTargetEdit({ key: row.key, anchor: event.currentTarget })
+                            }
+                          >
+                            改派分组…
+                          </button>
                         </div>
                       )}
                     </td>
@@ -845,6 +993,13 @@ export function ChannelTable({
           <div className="batch-row">
             <button className="chip" disabled={disabled || !canBulkKeep} onClick={() => applyBulk('keep')}>
               保留所选
+            </button>
+            <button
+              className="chip"
+              disabled={disabled || !canBulkTarget}
+              onClick={() => setBulkTargetOpen(true)}
+            >
+              改派分组…
             </button>
             {groupKey ? (
               <button
@@ -954,7 +1109,50 @@ export function ChannelTable({
               所选中有 {whitelistConfirm.excludedSelected} 条频道级「排除」，仍只隐藏输出，不会被白名单抵消。
             </p>
           ) : null}
+          {whitelistConfirm.targetedSelected > 0 ? (
+            <p className="hint">
+              所选中有 {whitelistConfirm.targetedSelected} 条已单独改派，不受组内白名单影响。
+            </p>
+          ) : whitelistConfirm.groupTargeted > 0 ? (
+            <p className="hint">
+              本组已有 {whitelistConfirm.groupTargeted} 条频道单独改派，不受组内白名单影响。
+            </p>
+          ) : null}
         </Confirm>
+      ) : null}
+
+      {targetEdit
+        ? (() => {
+            const view = viewByKey.get(targetEdit.key);
+            if (!view) return null;
+            return (
+              <ChannelTargetPopover
+                anchor={targetEdit.anchor}
+                source={source}
+                row={view.row}
+                override={overrides[view.row.key]}
+                existingGroups={existingGroups}
+                inheritDisplay={displayGroups.get(view.row.original_group) ?? null}
+                disabled={disabled}
+                onApply={(target) => applyTarget(view.row.key, target)}
+                onClose={() => setTargetEdit(null)}
+              />
+            );
+          })()
+        : null}
+
+      {bulkTargetOpen ? (
+        <BulkTargetModal
+          source={source}
+          existingGroups={existingGroups}
+          count={bulkEligible.length}
+          existingTargets={
+            bulkEligible.filter((key) => Boolean(viewByKey.get(key)?.target)).length
+          }
+          skipped={selected.size - bulkEligible.length}
+          onApply={applyBulkTarget}
+          onClose={() => setBulkTargetOpen(false)}
+        />
       ) : null}
 
       <span className="sr-only" aria-live="polite">
@@ -963,7 +1161,7 @@ export function ChannelTable({
 
       <p className="hint">
         排除只影响播放列表与 EPG。保留可越过源级/组内过滤，不能越过全局排除与分组丢弃；
-        被丢弃的分组用「组内只保留」先保留该组。
+        被丢弃的分组用「组内只保留」先保留该组，或给频道单独改派分组。
       </p>
     </div>
   );

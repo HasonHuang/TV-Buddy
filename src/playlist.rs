@@ -871,6 +871,7 @@ pub fn aggregate_seen(
     };
     let resolver = Resolver::new(source, global_name_rules);
     let rule_active = !resolver.is_empty();
+    let no_existing = BTreeMap::new();
     let mut out = String::new();
     let mut added = 0usize;
     let mut pending: Vec<&str> = Vec::new();
@@ -898,9 +899,7 @@ pub fn aggregate_seen(
         } else {
             meta.1.trim().to_string()
         };
-        let Some(group) = rules.target(&original) else {
-            continue;
-        };
+        let group_default = rules.target(&original);
         let parsed = crate::m3u::Entry {
             name: meta.0.clone(),
             tvg_id: (!meta.2.trim().is_empty()).then(|| meta.2.clone()),
@@ -909,6 +908,30 @@ pub fn aggregate_seen(
             ..crate::m3u::Entry::default()
         };
         let parts = RefParts::from_entry(&parsed, &original);
+        let matched = if rule_active {
+            resolver.matched_parts(&parts)
+        } else {
+            crate::naming::MatchedOverride {
+                action: crate::naming::Action::Default,
+                target: None,
+                key: None,
+                ambiguous: false,
+            }
+        };
+        let channel_target = matched
+            .target
+            .and_then(|target| {
+                crate::subs::resolve_channel_target(target, &no_existing, group_default.as_deref())
+            })
+            .filter(|target| target.mode == "map");
+        let group: Option<String> = if let Some(target) = &channel_target {
+            Some(target.display.clone())
+        } else {
+            group_default
+        };
+        let Some(group) = group else {
+            continue;
+        };
         let item = FilterItem {
             name: &parts.name,
             original: &original,
@@ -923,6 +946,7 @@ pub fn aggregate_seen(
             &source.group_include,
             global_exclude,
             &item,
+            channel_target.is_some(),
         );
         if decision.global {
             continue;
@@ -930,14 +954,13 @@ pub fn aggregate_seen(
         let group_ok = !decision.group_configured || decision.group_included;
         let base_kept = decision.included && !decision.excluded && group_ok;
         let (action, final_name) = if rule_active {
-            let (action, _, _) = resolver.action_parts(&parts);
             let resolved = resolver.resolve_parts(&parts, &meta.0);
             let name = if resolved.name.trim().is_empty() {
                 meta.0.clone()
             } else {
                 resolved.name
             };
-            (action, name)
+            (matched.action, name)
         } else {
             (crate::naming::Action::Default, meta.0.clone())
         };
@@ -1230,6 +1253,7 @@ mod aggregate_tests {
                 url_hash: crate::naming::url_hash(&entry.url),
                 new_name: new_name.map(str::to_string),
                 action: action.into(),
+                target_group: None,
             },
         );
     }
@@ -1274,5 +1298,37 @@ mod aggregate_tests {
         assert_eq!(added, 1);
         assert!(!seen.contains("http://a/1.m3u8"));
         assert!(seen.contains("http://a/5.m3u8"));
+    }
+
+    #[test]
+    fn channel_map_target_rewrites_group_and_bypasses_drop() {
+        let mut src = source(&[], &[]);
+        src.unlisted_groups = "drop".into();
+        src.group_mode = "map".into();
+        src.group_map.insert("体育".into(), "体育".into());
+        let target = named_entry("CCTV-1", "a", "新闻", "http://a/1.m3u8");
+        src.channel_overrides.insert(
+            crate::naming::rule_key(&target, "新闻"),
+            crate::config::model::ChannelOverride {
+                tvg_id: "a".into(),
+                name: "CCTV-1".into(),
+                group: "新闻".into(),
+                url_hash: crate::naming::url_hash(&target.url),
+                target_group: Some(crate::config::model::ChannelGroupTarget {
+                    mode: "map".into(),
+                    value: "专题".into(),
+                }),
+                ..crate::config::model::ChannelOverride::default()
+            },
+        );
+        let out = aggregate(&src, &[], BODY);
+        assert!(out.contains("CCTV-1"), "{out}");
+        assert!(out.contains("group-title=\"专题\""), "{out}");
+        assert!(out.contains("CCTV-5"), "{out}");
+
+        let mut filtered = src.clone();
+        filtered.include = vec!["CCTV-5".into()];
+        let out = aggregate(&filtered, &[], BODY);
+        assert!(!out.contains("CCTV-1"), "源级过滤仍生效: {out}");
     }
 }

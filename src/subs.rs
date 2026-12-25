@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::model::{ChannelOverride, NameRule};
+use crate::config::model::{ChannelGroupTarget, ChannelOverride, NameRule};
 use crate::m3u::Entry;
-use crate::naming::{Action, CompiledRules, RefParts, Resolver, RuleScope};
+use crate::naming::{Action, CompiledRules, MatchedOverride, RefParts, Resolver, RuleScope};
 
 /// 预检请求里的源参数。
 #[derive(Debug, Clone, Default)]
@@ -36,6 +36,8 @@ pub struct PreviewSource {
     pub global_name_rules: Vec<NameRule>,
     /// 频道级名称与输出动作。
     pub channel_overrides: BTreeMap<String, ChannelOverride>,
+    /// 已有分组 id → 名称。服务端填充，用于解析 `existing` 频道目标。
+    pub existing_groups: BTreeMap<String, String>,
 }
 
 impl PreviewSource {
@@ -299,6 +301,29 @@ pub struct PreviewRow {
     pub empty_name: bool,
     pub fixed: bool,
     pub current_name: Option<String>,
+    /// 生效的频道单独目标。跟随分组目标时为 `None`。
+    pub channel_target: Option<PreviewChannelTarget>,
+    /// 命中的覆盖键。回退匹配时与行键不同。
+    pub override_key: Option<String>,
+}
+
+/// 预检行上的频道单独目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewChannelTarget {
+    /// `map` / `existing` / `new`。
+    pub mode: String,
+    /// 目标组名或已有分组 id。
+    pub value: String,
+}
+
+/// 按目标分组的频道数汇总。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelTargetCount {
+    pub name: String,
+    pub mode: String,
+    /// `map` 目标沿用分组默认身份。
+    pub inherit: bool,
+    pub count: usize,
 }
 
 /// 预检的分组汇总。计数来自全量 `DetailedSelection.rows`，不受行截断影响。
@@ -323,6 +348,10 @@ pub struct GroupSummary {
     /// 未进入管理集的总数（`!member`）。
     pub filtered: usize,
     pub ambiguous: usize,
+    /// 生效的频道单独目标数。
+    pub channel_targets: usize,
+    /// 按目标显示名聚合的频道单独目标数。
+    pub channel_target_groups: Vec<ChannelTargetCount>,
 }
 
 /// 单条名称规则的命中样例。
@@ -626,6 +655,8 @@ pub fn preview_with_scope(
                 after_group_include: 0,
                 filtered: 0,
                 ambiguous: 0,
+                channel_targets: 0,
+                channel_target_groups: Vec::new(),
             }
         });
         summary.total += 1;
@@ -663,6 +694,23 @@ pub fn preview_with_scope(
         if row.ambiguous {
             summary.ambiguous += 1;
         }
+        if let Some(target) = &row.channel_target {
+            summary.channel_targets += 1;
+            if let Some(count) = summary.channel_target_groups.iter_mut().find(|count| {
+                count.name == target.display
+                    && count.mode == target.mode
+                    && count.inherit == target.inherit_group_target
+            }) {
+                count.count += 1;
+            } else {
+                summary.channel_target_groups.push(ChannelTargetCount {
+                    name: target.display.clone(),
+                    mode: target.mode.clone(),
+                    inherit: target.inherit_group_target,
+                    count: 1,
+                });
+            }
+        }
 
         if in_scope && row_limit > 0 && rows.len() < row_limit {
             rows.push(PreviewRow {
@@ -689,6 +737,14 @@ pub fn preview_with_scope(
                 empty_name: resolution.empty,
                 fixed: false,
                 current_name: None,
+                channel_target: row
+                    .channel_target
+                    .as_ref()
+                    .map(|target| PreviewChannelTarget {
+                        mode: target.mode.clone(),
+                        value: target.value.clone(),
+                    }),
+                override_key: row.matched_key.clone(),
             });
         }
     }
@@ -761,7 +817,7 @@ impl BaseState {
 pub struct Row<'a> {
     pub entry: &'a Entry,
     pub original: String,
-    /// 目标分组。分组被丢弃时为空。
+    /// 有效目标分组显示名。分组被丢弃时为空。
     pub group: Option<String>,
     pub base_state: BaseState,
     pub action: Action,
@@ -771,6 +827,65 @@ pub struct Row<'a> {
     pub matched_override: bool,
     pub matched_key: Option<String>,
     pub ambiguous: bool,
+    /// 生效的频道单独目标。
+    pub channel_target: Option<ResolvedChannelTarget>,
+}
+
+/// 生效的频道单独目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChannelTarget {
+    /// `map` / `existing` / `new`。
+    pub mode: String,
+    pub value: String,
+    /// 解析后的目标显示名，不含源前缀。
+    pub display: String,
+    /// `map` 目标名与分组默认目标相同，沿用分组目标身份。
+    pub inherit_group_target: bool,
+}
+
+/// 解析频道单独目标。空值或未知方式返回 `None`。
+///
+/// `group_default` 是分组默认目标解析已有分组后的显示名（不含前缀）。
+pub(crate) fn resolve_channel_target(
+    target: &ChannelGroupTarget,
+    existing_groups: &BTreeMap<String, String>,
+    group_default: Option<&str>,
+) -> Option<ResolvedChannelTarget> {
+    let mode = target.mode.trim().to_lowercase();
+    let value = target.value.trim().to_string();
+    if value.is_empty() {
+        return None;
+    }
+    match mode.as_str() {
+        "map" => {
+            let inherit = group_default.is_some_and(|default| default == value);
+            Some(ResolvedChannelTarget {
+                mode,
+                value: value.clone(),
+                display: value,
+                inherit_group_target: inherit,
+            })
+        }
+        "existing" => {
+            let display = existing_groups
+                .get(&value)
+                .cloned()
+                .unwrap_or_else(|| "（目标分组已删除）".to_string());
+            Some(ResolvedChannelTarget {
+                mode,
+                value,
+                display,
+                inherit_group_target: false,
+            })
+        }
+        "new" => Some(ResolvedChannelTarget {
+            mode,
+            value: value.clone(),
+            display: value,
+            inherit_group_target: false,
+        }),
+        _ => None,
+    }
 }
 
 impl Row<'_> {
@@ -874,24 +989,64 @@ pub fn select_detailed<'a>(
 
     for entry in entries {
         let original = group_of(entry);
-        let group = rules.target(&original);
+        let group_default = rules.target(&original);
+        let group_default_display = group_default.as_deref().map(|raw| {
+            let merge_id = source
+                .merge_into
+                .get(&original)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty());
+            match merge_id {
+                Some(id) => source
+                    .existing_groups
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| raw.to_string()),
+                None => raw.to_string(),
+            }
+        });
         let parts = RefParts::from_entry(entry, &original);
-        let (action, matched_key, is_ambiguous, row_ambiguous_keys) = if rule_active {
-            let (action, matched_key, ambiguous) = resolver.action_parts(&parts);
-            let keys = if ambiguous {
-                resolver.ambiguous_keys(&parts)
-            } else {
-                Vec::new()
-            };
-            (action, matched_key.map(str::to_string), ambiguous, keys)
+        let matched = if rule_active {
+            resolver.matched_parts(&parts)
         } else {
-            (Action::Default, None, false, Vec::new())
+            MatchedOverride {
+                action: Action::Default,
+                target: None,
+                key: None,
+                ambiguous: false,
+            }
+        };
+        let action = matched.action;
+        let matched_key = matched.key.map(str::to_string);
+        let is_ambiguous = matched.ambiguous;
+        let row_ambiguous_keys = if is_ambiguous {
+            resolver.ambiguous_keys(&parts)
+        } else {
+            Vec::new()
         };
         let rule_key = parts.key.clone();
         if is_ambiguous {
             ambiguous += 1;
             ambiguous_keys.extend(row_ambiguous_keys.into_iter().map(str::to_string));
         }
+        let channel_target = matched.target.and_then(|target| {
+            resolve_channel_target(
+                target,
+                &source.existing_groups,
+                group_default_display.as_deref(),
+            )
+        });
+        let has_channel_target = channel_target.is_some();
+        let group: Option<String> = if has_channel_target {
+            Some(
+                channel_target
+                    .as_ref()
+                    .map(|target| target.display.clone())
+                    .unwrap_or_default(),
+            )
+        } else {
+            group_default
+        };
 
         let Some(group) = group else {
             if !dropped_groups.contains(&original) {
@@ -909,6 +1064,7 @@ pub fn select_detailed<'a>(
                 matched_override: matched_key.is_some(),
                 matched_key,
                 ambiguous: is_ambiguous,
+                channel_target: None,
             });
             continue;
         };
@@ -928,6 +1084,7 @@ pub fn select_detailed<'a>(
             &source.group_include,
             global_exclude,
             &item,
+            has_channel_target,
         );
 
         if decision.global {
@@ -943,6 +1100,7 @@ pub fn select_detailed<'a>(
                 matched_override: matched_key.is_some(),
                 matched_key,
                 ambiguous: is_ambiguous,
+                channel_target: channel_target.clone(),
             });
             continue;
         }
@@ -989,6 +1147,7 @@ pub fn select_detailed<'a>(
                 rule_key: rule_key.clone(),
                 action,
                 output_hidden,
+                channel_target: channel_target.clone(),
             });
         }
         rows.push(Row {
@@ -1003,6 +1162,7 @@ pub fn select_detailed<'a>(
             matched_override: matched_key.is_some(),
             matched_key,
             ambiguous: is_ambiguous,
+            channel_target,
         });
     }
 
@@ -1036,6 +1196,8 @@ pub struct Selected<'a> {
     pub rule_key: String,
     pub action: Action,
     pub output_hidden: bool,
+    /// 生效的频道单独目标。
+    pub channel_target: Option<ResolvedChannelTarget>,
 }
 
 /// 过滤需要的频道字段。预检、托管同步与聚合共用。
@@ -1072,11 +1234,16 @@ pub(crate) fn filter_decision(
     group_include: &BTreeMap<String, Vec<String>>,
     global_exclude: &[String],
     item: &FilterItem<'_>,
+    skip_group_include: bool,
 ) -> FilterDecision {
     let global = matches_filter(global_exclude, item);
     let included = include.is_empty() || matches_filter(include, item);
     let excluded = matches_filter(exclude, item);
-    let group_patterns = group_include.get(item.original);
+    let group_patterns = if skip_group_include {
+        None
+    } else {
+        group_include.get(item.original)
+    };
     let group_configured = group_patterns.is_some_and(|patterns| !patterns.is_empty());
     let group_included = match group_patterns {
         Some(patterns) if !patterns.is_empty() => matches_filter(patterns, item),
@@ -1624,6 +1791,7 @@ mod tests {
                 url_hash: crate::naming::url_hash(&entry.url),
                 new_name: new_name.map(str::to_string),
                 action: action.to_string(),
+                target_group: None,
             },
         );
     }
@@ -2154,6 +2322,7 @@ mod tests {
                     url_hash: suffix.repeat(8),
                     new_name: None,
                     action: action.into(),
+                    target_group: None,
                 },
             );
         }
@@ -2165,5 +2334,217 @@ mod tests {
             .rows
             .iter()
             .all(|row| row.action == "default" && !row.name_from_channel));
+    }
+
+    fn set_target(source: &mut PreviewSource, ent: &Entry, group: &str, mode: &str, value: &str) {
+        let key = crate::naming::rule_key(ent, group);
+        let item = source
+            .channel_overrides
+            .entry(key)
+            .or_insert_with(|| ChannelOverride {
+                tvg_id: ent.tvg_id.clone().unwrap_or_default().to_lowercase(),
+                name: ent.name.clone(),
+                group: group.into(),
+                url_hash: crate::naming::url_hash(&ent.url),
+                ..ChannelOverride::default()
+            });
+        item.target_group = Some(ChannelGroupTarget {
+            mode: mode.into(),
+            value: value.into(),
+        });
+    }
+
+    #[test]
+    fn channel_targets_override_group_default_per_channel() {
+        let entries = vec![
+            entry("CCTV-1", "央视频道", "a"),
+            entry("CCTV-5", "央视频道", "b"),
+            entry("CCTV-9", "央视频道", "c"),
+        ];
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            group_mode: "map".into(),
+            ..PreviewSource::default()
+        };
+        source.group_map.insert("央视频道".into(), "央视".into());
+        source.existing_groups.insert("g1".into(), "纪录片".into());
+        set_target(&mut source, &entries[0], "央视频道", "map", "体育");
+        set_target(&mut source, &entries[1], "央视频道", "existing", "g1");
+        set_target(&mut source, &entries[2], "央视频道", "new", "新闻");
+        let result = preview_with_rows(&entries, &source, &[], 5, 10);
+        assert_eq!(result.visible, 3);
+        assert_eq!(result.rows[0].group, "体育");
+        assert_eq!(
+            result.rows[0]
+                .channel_target
+                .as_ref()
+                .map(|target| target.mode.as_str()),
+            Some("map")
+        );
+        assert_eq!(result.rows[1].group, "纪录片");
+        assert_eq!(result.rows[2].group, "新闻");
+        assert_eq!(
+            result.rows[2]
+                .channel_target
+                .as_ref()
+                .map(|t| t.value.as_str()),
+            Some("新闻")
+        );
+        let summary = &result.groups[0];
+        assert_eq!(summary.channel_targets, 3);
+        assert_eq!(summary.channel_target_groups.len(), 3);
+    }
+
+    #[test]
+    fn channel_target_bypasses_drop_and_group_whitelist() {
+        let entries = vec![
+            entry("A", "新闻", "a"),
+            entry("B", "新闻", "b"),
+            entry("C", "体育", "c"),
+        ];
+        let mut dropped = PreviewSource {
+            unlisted_groups: "drop".into(),
+            group_mode: "map".into(),
+            ..PreviewSource::default()
+        };
+        dropped.group_map.insert("体育".into(), "体育".into());
+        dropped
+            .group_include
+            .insert("新闻".into(), vec!["name:B".into()]);
+        set_target(&mut dropped, &entries[0], "新闻", "map", "专题");
+        let result = preview_with_rows(&entries, &dropped, &[], 5, 10);
+        assert_eq!(
+            result.rows[0].base_state, "kept",
+            "单独目标不受分组丢弃影响"
+        );
+        assert_eq!(result.rows[0].group, "专题");
+        assert_eq!(result.rows[1].base_state, "group_dropped");
+        assert_eq!(result.rows[2].base_state, "kept");
+        assert_eq!(result.dropped_groups, vec!["新闻"]);
+        let news = result
+            .groups
+            .iter()
+            .find(|group| group.original == "新闻")
+            .expect("存在新闻分组汇总");
+        assert_eq!(news.group_dropped, 1);
+        assert_eq!(news.channel_targets, 1);
+
+        let mut kept = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        kept.group_include
+            .insert("新闻".into(), vec!["name:B".into()]);
+        set_target(&mut kept, &entries[0], "新闻", "map", "专题");
+        let result = preview_with_rows(&entries[..2], &kept, &[], 5, 10);
+        assert_eq!(
+            result.rows[0].base_state, "kept",
+            "单独目标不受组内白名单影响"
+        );
+        assert_eq!(result.rows[1].base_state, "kept");
+    }
+
+    #[test]
+    fn channel_target_keeps_source_filters() {
+        let entries = vec![entry("A", "新闻", "a"), entry("B", "新闻", "b")];
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            include: vec!["B".into()],
+            ..PreviewSource::default()
+        };
+        set_target(&mut source, &entries[0], "新闻", "map", "专题");
+        let result = preview_with_rows(&entries, &source, &[], 5, 10);
+        assert_eq!(result.rows[0].base_state, "not_in_include");
+        assert_eq!(result.rows[0].state, "filtered");
+        assert_eq!(result.rows[0].group, "专题");
+
+        let key = crate::naming::rule_key(&entries[0], "新闻");
+        source.channel_overrides.get_mut(&key).expect("覆盖").action = "keep".into();
+        let result = preview_with_rows(&entries, &source, &[], 5, 10);
+        assert_eq!(result.rows[0].base_state, "not_in_include");
+        assert_eq!(result.rows[0].state, "kept", "保留仍可救回源级过滤");
+        assert_eq!(result.kept, 2);
+    }
+
+    #[test]
+    fn ambiguous_channel_target_is_ignored() {
+        let entries = vec![entry("同名频道", "重复", ""), entry("同名频道", "重复", "")];
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        for (suffix, value) in [("aaaaaaaa", "体育"), ("bbbbbbbb", "新闻")] {
+            source.channel_overrides.insert(
+                format!("name:重复\u{1f}同名频道#{suffix}"),
+                ChannelOverride {
+                    tvg_id: String::new(),
+                    name: "同名频道".into(),
+                    group: "重复".into(),
+                    url_hash: suffix.repeat(8),
+                    target_group: Some(ChannelGroupTarget {
+                        mode: "map".into(),
+                        value: value.into(),
+                    }),
+                    ..ChannelOverride::default()
+                },
+            );
+        }
+        let result = preview_with_rows(&entries, &source, &[], 5, 10);
+        assert_eq!(result.ambiguous, 2);
+        assert_eq!(result.orphan, 0);
+        assert!(result.rows.iter().all(|row| row.channel_target.is_none()));
+        assert!(result.rows.iter().all(|row| row.group == "重复"));
+    }
+
+    #[test]
+    fn target_only_override_counts_as_orphan_when_unmatched() {
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        let ghost = entry("已删除", "远端组", "gone");
+        set_target(&mut source, &ghost, "远端组", "map", "体育");
+        let result = preview(&sample_entries(), &source, &[], 5);
+        assert_eq!(result.orphan, 1);
+    }
+
+    #[test]
+    fn fallback_channel_target_reports_override_key() {
+        let ent = crate::m3u::Entry {
+            name: "CCTV-1".into(),
+            url: "http://up/new.m3u8".into(),
+            tvg_id: Some("cctv1".into()),
+            group_title: Some("央视".into()),
+            ..Entry::default()
+        };
+        let old_key = "id:cctv1#deadbeef";
+        let mut source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            ..PreviewSource::default()
+        };
+        source.channel_overrides.insert(
+            old_key.into(),
+            ChannelOverride {
+                tvg_id: "cctv1".into(),
+                name: "CCTV-1".into(),
+                group: "央视".into(),
+                url_hash: "a".repeat(64),
+                target_group: Some(ChannelGroupTarget {
+                    mode: "map".into(),
+                    value: "专题".into(),
+                }),
+                ..ChannelOverride::default()
+            },
+        );
+        let result = preview_with_rows(&[ent], &source, &[], 5, 10);
+        assert_eq!(result.rows[0].group, "专题");
+        assert_eq!(result.rows[0].override_key.as_deref(), Some(old_key));
+        assert_eq!(
+            result.rows[0]
+                .channel_target
+                .as_ref()
+                .map(|target| target.value.as_str()),
+            Some("专题")
+        );
     }
 }

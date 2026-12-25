@@ -5003,6 +5003,166 @@ async fn subs_preview_applies_global_name_rules_and_reports_scope() {
 }
 
 #[tokio::test]
+async fn subs_preview_applies_channel_target_and_reports_groups() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let entry = tv_buddy::m3u::Entry {
+        name: "远端频道".into(),
+        tvg_id: Some("keep".into()),
+        group_title: Some("远端组".into()),
+        url: "http://placeholder.test/remote.m3u8".into(),
+        ..Default::default()
+    };
+    let key = tv_buddy::naming::rule_key(&entry, "远端组");
+    let url_hash = tv_buddy::naming::url_hash(&entry.url);
+    let request = serde_json::json!({
+        "source": {
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "unlisted_groups": "keep",
+            "channel_overrides": {
+                key.clone(): {
+                    "tvg_id": "keep",
+                    "name": "远端频道",
+                    "group": "远端组",
+                    "url_hash": url_hash,
+                    "target_group": { "mode": "map", "value": "专题" }
+                }
+            }
+        },
+        "want_channels": true
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let row = body["channels"]
+        .as_array()
+        .expect("频道行")
+        .iter()
+        .find(|row| row["raw_name"] == "远端频道")
+        .expect("远端行");
+    assert_eq!(row["group"], "专题", "{body}");
+    assert_eq!(row["channel_target"]["mode"], "map");
+    assert_eq!(row["channel_target"]["value"], "专题");
+    let group = body["groups"]
+        .as_array()
+        .expect("分组汇总")
+        .iter()
+        .find(|item| item["original"] == "远端组")
+        .expect("远端组汇总");
+    assert_eq!(group["channel_targets"], 1, "{body}");
+    assert_eq!(group["channel_target_groups"][0]["name"], "专题");
+    assert_eq!(group["channel_target_groups"][0]["count"], 1);
+
+    let aggregate_existing = serde_json::json!({
+        "source": {
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "mode": "aggregate",
+            "channel_overrides": {
+                key: {
+                    "tvg_id": "keep",
+                    "name": "远端频道",
+                    "group": "远端组",
+                    "url_hash": url_hash,
+                    "target_group": { "mode": "existing", "value": "g1" }
+                }
+            }
+        }
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(aggregate_existing.to_string())
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn source_save_roundtrips_channel_target_only_override() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let key = format!("id:keep#{}", "0123abcd");
+    let request = serde_json::json!({
+        "name": "新源",
+        "url": format!("{}/extra.m3u8", fixture.upstream),
+        "enabled": false,
+        "mode": "sync",
+        "unlisted_groups": "keep",
+        "channel_overrides": {
+            key.clone(): {
+                "tvg_id": "keep",
+                "name": "远端频道",
+                "group": "远端组",
+                "url_hash": "a".repeat(64),
+                "target_group": { "mode": "new", "value": "新组" }
+            }
+        }
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/playlist/sources", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("保存源");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(
+        body["source"]["channel_overrides"][key.as_str()]["target_group"],
+        serde_json::json!({ "mode": "new", "value": "新组" })
+    );
+    assert!(
+        body["source"]["channel_overrides"][key.as_str()]
+            .get("action")
+            .is_none(),
+        "只有目标的覆盖项不写空动作"
+    );
+
+    let bad = serde_json::json!({
+        "name": "聚合源",
+        "url": format!("{}/extra.m3u8", fixture.upstream),
+        "enabled": false,
+        "mode": "aggregate",
+        "channel_overrides": {
+            key: {
+                "tvg_id": "keep",
+                "name": "远端频道",
+                "group": "远端组",
+                "url_hash": "a".repeat(64),
+                "target_group": { "mode": "existing", "value": "g1" }
+            }
+        }
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/playlist/sources", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(bad.to_string())
+        .send()
+        .await
+        .expect("保存源");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn source_save_roundtrips_group_include_and_daily_times() {
     let fixture = fixture().await;
     let session = login(&fixture).await;

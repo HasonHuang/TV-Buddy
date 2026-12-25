@@ -98,11 +98,13 @@
 | `merge_new` | 空 | 上游分组名 → 新组名。同名合并为一组 |
 | `group_include` | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
 | `name_rules` | 空 | 源级名称规则。按序首条命中。最多 64 条 |
-| `channel_overrides` | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
+| `channel_overrides` | 空 | 规则键 → 频道级名称、输出动作与单独目标。覆盖 5000 条、单独目标 5000 条，独立计数 |
 
 `merge_into` 优先于 `merge_new`。两者只在托管源（`mode=sync`）生效，聚合源忽略。`unlisted_groups` 默认 `keep`。见 `07` `D-007`。
 
-名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 不序列化，旧配置可直接读取。全局名称规则在源级未命中时生效。旧 `sync_daily_at` 不读取、不迁移，加载与保存时从 `extra` 移除；缺省全局时间为 `["03:30"]`。
+`channel_overrides` 项可带 `target_group: {mode, value}`。`mode` 为 `map`、`existing` 或 `new`；聚合源只允许 `map`。只有目标的项也保留。`existing` 的 `value` 不要求保存时存在。独立上限与频道目标判定见 [`11-subscription-sync.md`](11-subscription-sync.md)。
+
+名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 与缺省 `target_group` 不序列化，旧配置可直接读取。全局名称规则在源级未命中时生效。旧 `sync_daily_at` 不读取、不迁移，加载与保存时从 `extra` 移除；缺省全局时间为 `["03:30"]`。
 
 ### 1.3 分组与频道的来源字段
 

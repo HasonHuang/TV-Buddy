@@ -10,6 +10,7 @@ import {
   mapText,
   ownValue,
   parseMap,
+  prefixFor,
   setQualityToggle,
   targetModeOf,
   unlistedModeOf,
@@ -17,7 +18,7 @@ import {
   type ExistingGroupOption,
 } from './model';
 import { ChannelTable } from './channel-table';
-import { baseOverride } from './channel-view';
+import { baseOverride, migrateRowOverride } from './channel-view';
 import type { NameSuggestion } from './name-suggest';
 import { PatternListEditor } from '../pattern-list';
 
@@ -143,6 +144,25 @@ export function GroupsChannels({
   const dropAll =
     groups.length > 0 &&
     groups.every((group) => displayGroups.get(group.original) === null);
+  const totalChannelTargets = groups.reduce(
+    (sum, group) => sum + (group.channel_targets ?? 0),
+    0,
+  );
+  const selectedTargetGroups = selectedGroup
+    ? [...(selectedGroup.channel_target_groups ?? [])].sort(
+        (left, right) => right.count - left.count || left.name.localeCompare(right.name),
+      )
+    : [];
+  const targetPrefix = draft.mode === 'sync' ? prefixFor(draft.group_prefix) : '';
+  const targetGroupName = (item: { name: string; mode: string; inherit?: boolean }) => {
+    if (item.inherit) return selectedDisplay ?? item.name;
+    return item.mode === 'existing' ? item.name : `${targetPrefix}${item.name}`;
+  };
+  const selectedTargets = selectedGroup?.channel_targets ?? 0;
+  const selectedAllTargeted =
+    Boolean(selectedGroup) &&
+    selectedGroup!.total > 0 &&
+    selectedTargets >= selectedGroup!.total;
 
 
   const qualityOfGroup = (key: string): boolean | undefined =>
@@ -302,7 +322,11 @@ export function GroupsChannels({
         </details>
         {dropAll ? (
           <p className="msg warn">
-            当前设置会丢弃所有分组，不会导入任何频道。请检查分组方式、映射表与「映射外分组」。
+            当前设置会丢弃所有没有单独目标的分组频道。
+            {totalChannelTargets > 0
+              ? `已有 ${totalChannelTargets} 条频道单独改派，仍会导入。`
+              : '不会导入任何频道。'}
+            请检查分组方式、映射表与「映射外分组」。
           </p>
         ) : null}
       </details>
@@ -370,11 +394,16 @@ export function GroupsChannels({
             const primary = mapped ? targetLabel : label;
             const whitelist = draft.group_include[group.original]?.length ?? 0;
             const quality = qualityOfGroup(group.original);
-            const title = mapped
-              ? `${label} → ${targetLabel}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`
-              : target === null
-                ? `${label}（丢弃）`
-                : `${label}${whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''}`;
+            const targeted = group.channel_targets ?? 0;
+            const title = `${
+              mapped
+                ? `${label} → ${targetLabel}`
+                : target === null
+                  ? `${label}（丢弃）`
+                  : label
+            }${
+              whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''
+            }${targeted > 0 ? `（改派 ${targeted} 条）` : ''}`;
             return (
               <div
                 className={`group-row${selected === group.original ? ' active' : ''}`}
@@ -385,7 +414,7 @@ export function GroupsChannels({
                   aria-pressed={selected === group.original}
                   aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条${
                     whitelist > 0 ? `，组内白名单 ${whitelist} 条` : ''
-                  }`}
+                  }${targeted > 0 ? `，单独改派 ${targeted} 条` : ''}`}
                   onClick={() => onSelect(group.original)}
                 >
                   <span className="group-name" title={title} dir="auto">
@@ -395,6 +424,14 @@ export function GroupsChannels({
                     {whitelist > 0 ? (
                       <span className="group-flag" title={`组内白名单 ${whitelist} 条规则`}>
                         白
+                      </span>
+                    ) : null}
+                    {targeted > 0 ? (
+                      <span
+                        title={`本组 ${targeted} 条频道单独改派到其他分组`}
+                        className="group-target-badge"
+                      >
+                        <Badge tone="info">改派 {targeted}</Badge>
                       </span>
                     ) : null}
                     {target === null ? <Badge tone="warn">丢弃</Badge> : null}
@@ -518,6 +555,33 @@ export function GroupsChannels({
                   />
                 ) : null}
               </div>
+              <p className="hint">
+                分组内未单独设置的频道使用此目标。频道可在下方单独改派。
+              </p>
+              {selectedTargets > 0 ? (
+                <div className="group-target-summary">
+                  <span>
+                    单独改派 {selectedTargets} 条：
+                    {selectedTargetGroups.slice(0, 3).map((item, index) => (
+                      <span key={`${item.name}-${item.mode}-${item.inherit ? '1' : '0'}`}>
+                        {index > 0 ? ' · ' : ''}
+                        {targetGroupName(item)} {item.count} 条
+                      </span>
+                    ))}
+                    {selectedTargetGroups.length > 3
+                      ? ` · 等 ${selectedTargetGroups.length} 个分组`
+                      : ''}
+                  </span>
+                  {selectedAllTargeted ? (
+                    <p className="hint">本组全部频道已单独改派，分组目标暂不生效。</p>
+                  ) : null}
+                  {selectedDisplay === null ? (
+                    <p className="msg warn">
+                      分组默认丢弃；{selectedTargets} 条频道单独改派，仍会导入。
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="group-whitelist">
                 <div className="row between">
                   <strong>组内只保留</strong>
@@ -571,6 +635,8 @@ export function GroupsChannels({
             <Loading text="正在加载当前分组…" compact />
           ) : (
             <ChannelTable
+              source={draft}
+              existingGroups={existingGroups}
               rows={rows}
               total={total}
               truncated={truncated}
@@ -592,10 +658,11 @@ export function GroupsChannels({
                 }
                 onDraft(patch);
                 if (keepKeys.length > 0) {
-                  const nextOverrides = { ...overrides };
+                  let nextOverrides = { ...overrides };
                   for (const key of keepKeys) {
                     const row = rows.find((item) => item.key === key);
                     if (row) {
+                      nextOverrides = migrateRowOverride(nextOverrides, row);
                       nextOverrides[key] = {
                         ...baseOverride(row, nextOverrides[key]),
                         action: 'keep',
@@ -622,7 +689,7 @@ export function GroupsChannels({
             groupModeOf(draft) === 'merge' ? '全部并成一组' : '保留原名'
           }」。切换后，未映射的分组将按「映射外分组：${
             unlistedModeOf(draft) === 'drop' ? '丢弃' : '保留'
-          }」处理。影响 ${affected.length} 个其他分组、约 ${affectedChannels} 个频道。`}
+          }」处理。影响 ${affected.length} 个其他分组、约 ${affectedChannels} 个频道。频道单独改派不受影响。`}
           confirmText="切换并映射"
           tone="primary"
           onCancel={() => setPendingMap(null)}

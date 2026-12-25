@@ -197,6 +197,11 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
             name_rules: configured.name_rules.clone(),
             global_name_rules: Vec::new(),
             channel_overrides: configured.channel_overrides.clone(),
+            existing_groups: config
+                .groups
+                .iter()
+                .map(|group| (group.id.clone(), group.name.clone()))
+                .collect(),
         })
         .unwrap_or_else(|| PreviewSource {
             group_mode: "keep".into(),
@@ -319,6 +324,11 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
     source.name_rules = candidate.name_rules.clone();
     source.channel_overrides = candidate.channel_overrides.clone();
     source.group_include = candidate.group_include.clone();
+    source.existing_groups = config
+        .groups
+        .iter()
+        .map(|group| (group.id.clone(), group.name.clone()))
+        .collect();
     // 全局改名规则只认服务端配置；客户端字段被忽略。
     source.global_name_rules = config.playlist.name_rules.clone();
     if let Err(error) = crate::naming::validate_source(&candidate) {
@@ -443,6 +453,19 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "after_group_include": group.after_group_include,
                 "filtered": group.filtered,
                 "ambiguous": group.ambiguous,
+                "channel_targets": group.channel_targets,
+                "channel_target_groups": group
+                    .channel_target_groups
+                    .iter()
+                    .map(|target| {
+                        json!({
+                            "name": target.name,
+                            "mode": target.mode,
+                            "inherit": target.inherit,
+                            "count": target.count,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -537,6 +560,13 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "empty_name": row.empty_name,
                 "fixed": fixed,
                 "current_name": current_name,
+                "channel_target": row.channel_target.as_ref().map(|target| {
+                    json!({
+                        "mode": target.mode,
+                        "value": target.value,
+                    })
+                }),
+                "override_key": row.override_key,
             })
         })
         .collect();

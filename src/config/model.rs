@@ -1731,6 +1731,16 @@ impl NameRule {
     }
 }
 
+/// 频道单独目标分组。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ChannelGroupTarget {
+    /// `map` / `existing` / `new`。
+    pub mode: String,
+    /// `map` / `new`：目标组名。`existing`：已有分组 id。
+    pub value: String,
+}
+
 /// 频道级名称覆盖与输出动作。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
@@ -1753,6 +1763,9 @@ pub struct ChannelOverride {
     /// `default`、`keep` 或 `exclude`。空按 `default`。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub action: String,
+    /// 频道单独目标分组。缺省表示跟随分组目标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_group: Option<ChannelGroupTarget>,
 }
 
 /// `[[playlist.sources]]`——聚合源。
@@ -1828,6 +1841,22 @@ pub struct PlaylistSource {
 }
 
 impl PlaylistSource {
+    /// 分组是否被本源显式目标引用。
+    ///
+    /// 包括分组级 `merge_into` 与频道级 `existing` 目标。
+    pub fn references_group_id(&self, id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.merge_into.values().any(|value| value.trim() == id)
+            || self.channel_overrides.values().any(|item| {
+                item.target_group.as_ref().is_some_and(|target| {
+                    target.mode.trim().eq_ignore_ascii_case("existing") && target.value.trim() == id
+                })
+            })
+    }
+
     /// 补空值默认项。`Config::normalize` 与单源保存接口共用。
     pub fn normalize(&mut self) {
         if self.mode.trim().is_empty() {
@@ -1902,7 +1931,19 @@ impl PlaylistSource {
                     item.new_name = Some(name);
                 }
             }
-            if !key.is_empty() && (item.new_name.is_some() || !item.action.is_empty()) {
+            if let Some(target) = item.target_group.take() {
+                // 保留控制字符交给校验拒绝，不静默删除。
+                let mode = target.mode.trim().to_lowercase();
+                let value = target.value.trim().to_string();
+                if !mode.is_empty() || !value.is_empty() {
+                    item.target_group = Some(ChannelGroupTarget { mode, value });
+                }
+            }
+            if !key.is_empty()
+                && (item.new_name.is_some()
+                    || !item.action.is_empty()
+                    || item.target_group.is_some())
+            {
                 normalized.insert(key, item);
             }
         }
@@ -3028,5 +3069,79 @@ mod tests {
         assert_eq!(decoded.quality_groups.len(), 1);
         assert_eq!(decoded.quality_channels.len(), 2);
         assert_eq!(decoded.quality_channels.get(&url_key), Some(&true));
+    }
+
+    #[test]
+    fn channel_target_normalizes_and_round_trips() {
+        let mut source = PlaylistSource {
+            id: "s".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        };
+        source.channel_overrides.insert(
+            "id:a#0123abcd".into(),
+            ChannelOverride {
+                url_hash: "a".repeat(64),
+                target_group: Some(ChannelGroupTarget {
+                    mode: " MAP ".into(),
+                    value: " 体育 ".into(),
+                }),
+                ..ChannelOverride::default()
+            },
+        );
+        source.channel_overrides.insert(
+            "id:b#0123abcd".into(),
+            ChannelOverride {
+                url_hash: "b".repeat(64),
+                target_group: Some(ChannelGroupTarget {
+                    mode: " ".into(),
+                    value: "   ".into(),
+                }),
+                ..ChannelOverride::default()
+            },
+        );
+        source.normalize();
+        assert_eq!(source.channel_overrides.len(), 1, "空目标项应删除");
+        let item = source
+            .channel_overrides
+            .get("id:a#0123abcd")
+            .expect("只有目标的覆盖项应保留");
+        assert_eq!(
+            item.target_group,
+            Some(ChannelGroupTarget {
+                mode: "map".into(),
+                value: "体育".into(),
+            })
+        );
+        let json = serde_json::to_value(&source).expect("序列化");
+        assert_eq!(
+            json["channel_overrides"]["id:a#0123abcd"]["target_group"]["mode"],
+            "map"
+        );
+        assert_eq!(
+            json["channel_overrides"]["id:a#0123abcd"]["target_group"]["value"],
+            "体育"
+        );
+        let none = ChannelOverride {
+            url_hash: "c".repeat(64),
+            action: "keep".into(),
+            ..ChannelOverride::default()
+        };
+        assert!(serde_json::to_value(&none)
+            .expect("序列化")
+            .get("target_group")
+            .is_none());
+        let decoded: ChannelOverride = serde_json::from_value(serde_json::json!({
+            "url_hash": "d".repeat(64),
+            "target_group": { "mode": "new", "value": "合集" }
+        }))
+        .expect("旧配置缺字段可加载");
+        assert_eq!(
+            decoded.target_group,
+            Some(ChannelGroupTarget {
+                mode: "new".into(),
+                value: "合集".into(),
+            })
+        );
     }
 }

@@ -1,6 +1,6 @@
 /** 订阅源工作台的编辑模型与纯函数。 */
 
-import type { ChannelOverride, NameRule } from '../api';
+import type { ChannelGroupTarget, ChannelOverride, NameRule } from '../api';
 import type { Source } from '../playlist';
 
 export type EditableRule = NameRule & { uid: string };
@@ -19,6 +19,53 @@ export type WorkspaceTab =
   | 'preview';
 
 export type ExistingGroupOption = { id: string; name: string };
+
+/** 每源频道改名/保留/排除覆盖上限。 */
+export const MAX_CHANNEL_OVERRIDES = 5000;
+/** 每源频道单独目标上限。 */
+export const MAX_CHANNEL_TARGET_GROUPS = 5000;
+
+/** 归一后的频道单独目标。无效值返回 null。 */
+export function channelTargetOf(override?: ChannelOverride): ChannelGroupTarget | null {
+  const raw = override?.target_group;
+  if (!raw) return null;
+  const mode = String(raw.mode ?? '').trim().toLowerCase();
+  const clean = String(raw.value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  if (!clean || !['map', 'existing', 'new'].includes(mode)) return null;
+  return { mode, value: clean };
+}
+
+/** 从预检行取生效的频道单独目标。 */
+export function channelTargetFromRow(
+  value?: { mode?: string; value?: string } | null,
+): ChannelGroupTarget | null {
+  if (!value) return null;
+  const mode = String(value.mode ?? '').trim().toLowerCase();
+  const clean = String(value.value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  if (!clean || !['map', 'existing', 'new'].includes(mode)) return null;
+  return { mode, value: clean };
+}
+
+/** 覆盖项是否包含名称或有效非默认动作。 */
+export function hasNameOrAction(override: ChannelOverride): boolean {
+  const action = String(override.action ?? '').trim().toLowerCase();
+  const name = String(override.new_name ?? '').trim();
+  return Boolean(name) || (action !== '' && action !== 'default');
+}
+
+/** 当前覆盖表里的覆盖条数（不含只有目标的项）。 */
+export function overrideCount(overrides: Record<string, ChannelOverride>): number {
+  return Object.values(overrides).filter((item) => hasNameOrAction(item)).length;
+}
+
+/** 当前覆盖表里的单独目标条数。 */
+export function targetCount(overrides: Record<string, ChannelOverride>): number {
+  return Object.values(overrides).filter((item) => channelTargetOf(item) !== null).length;
+}
 
 export type ScopeView = {
   rows: import('../api').PreviewChannel[];
@@ -233,7 +280,16 @@ export function cleanSource(source: Source): Source {
     if (name) next.new_name = name;
     else delete next.new_name;
     if (!next.action || next.action === 'default') delete next.action;
-    if (next.new_name || next.action) overrides.push([key, next]);
+    const target = next.target_group;
+    if (target) {
+      const mode = stripControls(String(target.mode ?? '')).trim().toLowerCase();
+      const value = stripControls(String(target.value ?? '')).trim();
+      if (mode || value) next.target_group = { mode, value };
+      else delete next.target_group;
+    } else {
+      delete next.target_group;
+    }
+    if (next.new_name || next.action || next.target_group) overrides.push([key, next]);
   }
   return {
     ...source,
@@ -367,6 +423,83 @@ export function displayGroupOf(
       ? prefixFor(source.group_prefix)
       : '';
   return `${prefix}${target}`;
+}
+
+/** 频道单独目标的显示分组。继承分组目标时返回 null。 */
+export function channelTargetDisplay(
+  source: Source,
+  target: ChannelGroupTarget,
+  resolveExisting: (id: string) => string,
+): string {
+  if (target.mode === 'existing') return resolveExisting(target.value);
+  const prefix = source.mode === 'sync' ? prefixFor(source.group_prefix) : '';
+  return `${prefix}${target.value}`;
+}
+
+/** 结合原分组默认目标解析频道目标显示名。 */
+export function channelTargetDisplayInGroup(
+  source: Source,
+  original: string,
+  target: ChannelGroupTarget,
+  resolveExisting: (id: string) => string,
+  unlistedDrop: boolean,
+): string {
+  if (target.mode === 'map') {
+    const rawDefault = finalGroupOf(source, original, resolveExisting, unlistedDrop);
+    if (rawDefault === target.value) {
+      return (
+        displayGroupOf(source, original, resolveExisting, unlistedDrop) ?? target.value
+      );
+    }
+  }
+  return channelTargetDisplay(source, target, resolveExisting);
+}
+
+/** 有效频道最终分组。返回 `null` 表示丢弃。 */
+export function channelFinalGroupOf(
+  source: Source,
+  original: string,
+  override: ChannelOverride | undefined,
+  resolveExisting: (id: string) => string,
+  unlistedDrop: boolean,
+  rowTarget?: ChannelGroupTarget | null,
+): string | null {
+  const target =
+    override === undefined ? rowTarget ?? null : channelTargetOf(override);
+  if (target) {
+    return channelTargetDisplayInGroup(
+      source,
+      original,
+      target,
+      resolveExisting,
+      unlistedDrop,
+    );
+  }
+  return displayGroupOf(source, original, resolveExisting, unlistedDrop);
+}
+
+/**
+ * 切到聚合时清理不支持的频道目标。返回新覆盖表与被清除的目标条数。
+ * `map` 目标保留；清理后没有字段的项删除。
+ */
+export function stripAggregateTargets(
+  overrides: Record<string, ChannelOverride>,
+): { next: Record<string, ChannelOverride>; cleared: number } {
+  const next: Record<string, ChannelOverride> = {};
+  let cleared = 0;
+  for (const [key, value] of Object.entries(overrides)) {
+    const target = value.target_group;
+    const mode = String(target?.mode ?? '').trim().toLowerCase();
+    if (target && (mode === 'existing' || mode === 'new')) {
+      const copy: ChannelOverride = { ...value };
+      delete copy.target_group;
+      if (hasNameOrAction(copy)) next[key] = copy;
+      cleared += 1;
+    } else {
+      next[key] = value;
+    }
+  }
+  return { next, cleared };
 }
 
 export function lines(value: string): string[] {

@@ -1,6 +1,7 @@
 /** 频道行的本地派生。与服务端返回的 base_state 保持一致。 */
 
-import type { ChannelOverride, PreviewChannel } from '../api';
+import type { ChannelGroupTarget, ChannelOverride, PreviewChannel } from '../api';
+import { channelTargetFromRow, channelTargetOf } from './model';
 
 export type RowAction = 'default' | 'keep' | 'exclude';
 export type RowState = 'visible' | 'excluded' | 'kept' | 'filtered' | 'group_filtered';
@@ -12,6 +13,8 @@ export type RowView = {
   state: RowState;
   name: string;
   renamed: boolean;
+  /** 生效的频道单独目标。 */
+  target: ChannelGroupTarget | null;
 };
 
 export function actionOf(override?: ChannelOverride): RowAction {
@@ -25,6 +28,7 @@ export function viewOf(
   overrides: Record<string, ChannelOverride>,
 ): RowView {
   const override = overrides[row.key];
+  const hasLocal = Object.prototype.hasOwnProperty.call(overrides, row.key);
   const action = actionOf(override);
   const base = row.base_state;
   const name = override?.new_name?.trim() ? override.new_name : row.base_name || row.raw_name;
@@ -47,6 +51,9 @@ export function viewOf(
     state,
     name,
     renamed: Boolean(override?.new_name?.trim()),
+    target: hasLocal
+      ? channelTargetOf(override)
+      : channelTargetFromRow(row.channel_target),
   };
 }
 
@@ -69,7 +76,24 @@ export function canRename(view: RowView): boolean {
   );
 }
 
+/** 回退匹配命中旧键时，把整项覆盖迁到当前行键。 */
+export function migrateRowOverride(
+  overrides: Record<string, ChannelOverride>,
+  row: PreviewChannel,
+): Record<string, ChannelOverride> {
+  const oldKey = row.override_key;
+  if (!oldKey || oldKey === row.key) return overrides;
+  if (Object.prototype.hasOwnProperty.call(overrides, row.key)) return overrides;
+  if (!Object.prototype.hasOwnProperty.call(overrides, oldKey)) return overrides;
+  const next = { ...overrides };
+  next[row.key] = next[oldKey];
+  delete next[oldKey];
+  return next;
+}
+
 export function baseOverride(row: PreviewChannel, current?: ChannelOverride): ChannelOverride {
+  const target =
+    current === undefined ? channelTargetFromRow(row.channel_target) : channelTargetOf(current);
   return {
     tvg_id: current?.tvg_id ?? row.tvg_id,
     name: current?.name ?? row.raw_name,
@@ -77,6 +101,7 @@ export function baseOverride(row: PreviewChannel, current?: ChannelOverride): Ch
     url_hash: current?.url_hash ?? row.url_hash,
     new_name: current?.new_name ?? null,
     action: current?.action ?? '',
+    ...(target ? { target_group: target } : {}),
   };
 }
 
@@ -105,11 +130,12 @@ export function setAction(
   view: RowView,
   action: RowAction,
 ): Record<string, ChannelOverride> {
-  const next = { ...overrides };
+  const next = migrateRowOverride(overrides, view.row);
   if (action === 'default') {
     const current = next[view.row.key];
-    if (current?.new_name?.trim()) next[view.row.key] = { ...current, action: '' };
-    else delete next[view.row.key];
+    if (current?.new_name?.trim() || channelTargetOf(current)) {
+      next[view.row.key] = { ...current, action: '' };
+    } else delete next[view.row.key];
   } else {
     next[view.row.key] = {
       ...baseOverride(view.row, next[view.row.key]),
@@ -123,11 +149,11 @@ export function clearRename(
   overrides: Record<string, ChannelOverride>,
   view: RowView,
 ): Record<string, ChannelOverride> {
-  const next = { ...overrides };
+  const next = migrateRowOverride(overrides, view.row);
   const current = next[view.row.key];
   if (!current) return next;
   const copy: ChannelOverride = { ...current, new_name: null };
-  if (copy.action) next[view.row.key] = copy;
+  if (copy.action || channelTargetOf(copy)) next[view.row.key] = copy;
   else delete next[view.row.key];
   return next;
 }
@@ -137,7 +163,7 @@ export function commitRename(
   view: RowView,
   value: string,
 ): Record<string, ChannelOverride> {
-  const next = { ...overrides };
+  const next = migrateRowOverride(overrides, view.row);
   const current = next[view.row.key];
   const name = value.trim();
   // 输入与原名相同时通常表示“清除覆盖”；但若源级规则已经改了名，
@@ -150,7 +176,7 @@ export function commitRename(
     };
   } else if (current) {
     const copy: ChannelOverride = { ...current, new_name: null };
-    if (copy.action) next[view.row.key] = copy;
+    if (copy.action || channelTargetOf(copy)) next[view.row.key] = copy;
     else delete next[view.row.key];
   }
   return next;
@@ -169,7 +195,7 @@ export function bulkAction(
   keys: Iterable<string>,
   action: RowAction,
 ): { next: Record<string, ChannelOverride>; done: number; skipped: number } {
-  const next = { ...overrides };
+  let next = { ...overrides };
   let done = 0;
   let skipped = 0;
   for (const key of keys) {
@@ -186,10 +212,12 @@ export function bulkAction(
       skipped += 1;
       continue;
     }
+    next = migrateRowOverride(next, view.row);
     if (action === 'default') {
       const current = next[key];
-      if (current?.new_name?.trim()) next[key] = { ...current, action: '' };
-      else delete next[key];
+      if (current?.new_name?.trim() || channelTargetOf(current)) {
+        next[key] = { ...current, action: '' };
+      } else delete next[key];
     } else {
       next[key] = { ...baseOverride(view.row, next[key]), action };
     }
@@ -203,15 +231,16 @@ export function bulkClearRename(
   views: Map<string, RowView>,
   keys: Iterable<string>,
 ): { next: Record<string, ChannelOverride>; done: number } {
-  const next = { ...overrides };
+  let next = { ...overrides };
   let done = 0;
   for (const key of keys) {
     const view = views.get(key);
     if (!view) continue;
+    next = migrateRowOverride(next, view.row);
     const current = next[key];
     if (!current?.new_name?.trim()) continue;
     next[key] = { ...current, new_name: null };
-    if (!next[key].action) delete next[key];
+    if (!next[key].action && !channelTargetOf(next[key])) delete next[key];
     done += 1;
   }
   return { next, done };
@@ -224,6 +253,7 @@ export function summarize(views: RowView[]): {
   filtered: number;
   groupFiltered: number;
   renamed: number;
+  targeted: number;
 } {
   const counts = {
     visible: 0,
@@ -232,11 +262,13 @@ export function summarize(views: RowView[]): {
     filtered: 0,
     groupFiltered: 0,
     renamed: 0,
+    targeted: 0,
   };
   for (const view of views) {
     if (view.state === 'group_filtered') counts.groupFiltered += 1;
     else counts[view.state] += 1;
     if (view.renamed) counts.renamed += 1;
+    if (view.target) counts.targeted += 1;
   }
   return counts;
 }
@@ -249,4 +281,74 @@ export function projectedOverrides(
   const existing = new Set(Object.keys(overrides));
   for (const key of keys) existing.add(key);
   return existing.size;
+}
+
+/** 写入频道单独目标。`null` 清除目标；没有其他字段时删除整项。 */
+export function setChannelTarget(
+  overrides: Record<string, ChannelOverride>,
+  view: RowView,
+  target: ChannelGroupTarget | null,
+): Record<string, ChannelOverride> {
+  if (!target) {
+    const current = overrides[view.row.key] ?? (view.row.override_key ? overrides[view.row.override_key] : undefined);
+    if (!current || !channelTargetOf(current)) return overrides;
+  }
+  const next = migrateRowOverride(overrides, view.row);
+  const current = next[view.row.key];
+  if (!target) {
+    if (!current) return next;
+    const copy: ChannelOverride = { ...current };
+    delete copy.target_group;
+    if (copy.new_name?.trim() || copy.action) next[view.row.key] = copy;
+    else delete next[view.row.key];
+    return next;
+  }
+  next[view.row.key] = {
+    ...baseOverride(view.row, current),
+    target_group: target,
+  };
+  return next;
+}
+
+/** 批量写入或清除单独目标。跳过全局排除行与无需清除的行。 */
+export function bulkChannelTarget(
+  overrides: Record<string, ChannelOverride>,
+  views: Map<string, RowView>,
+  keys: Iterable<string>,
+  target: ChannelGroupTarget | null,
+): { next: Record<string, ChannelOverride>; done: number; skipped: number } {
+  let next = { ...overrides };
+  let done = 0;
+  let skipped = 0;
+  for (const key of keys) {
+    const view = views.get(key);
+    if (!view || view.row.base_state === 'global_excluded') {
+      skipped += 1;
+      continue;
+    }
+    if (!target && !view.target) {
+      skipped += 1;
+      continue;
+    }
+    next = migrateRowOverride(next, view.row);
+    const current = next[key];
+    if (!target) {
+      if (!current || !channelTargetOf(current)) {
+        skipped += 1;
+        continue;
+      }
+      const copy: ChannelOverride = { ...current };
+      delete copy.target_group;
+      if (copy.new_name?.trim() || copy.action) next[key] = copy;
+      else delete next[key];
+      done += 1;
+      continue;
+    }
+    next[key] = {
+      ...baseOverride(view.row, current),
+      target_group: target,
+    };
+    done += 1;
+  }
+  return { next, done, skipped };
 }

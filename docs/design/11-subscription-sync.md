@@ -70,11 +70,13 @@
 | `merge_new` | BTreeMap\<string,string\> | 空 | 上游分组名 → 新组名。显式合并到新组；同名共用一组 |
 | `group_include` | BTreeMap\<string,Vec\<string\>\> | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
 | `name_rules` | Vec\<NameRule\> | 空 | 源级名称规则。按序首条命中。最多 64 条 |
-| `channel_overrides` | BTreeMap\<string,ChannelOverride\> | 空 | 规则键 → 频道级名称与输出动作。最多 5000 条 |
+| `channel_overrides` | BTreeMap\<string,ChannelOverride\> | 空 | 规则键 → 频道级名称、输出动作与单独目标。覆盖 5000 条、单独目标 5000 条，独立计数 |
 
 `NameRule` 字段：`kind`（`literal` / `contains` / `wildcard` / `regex`）、`pattern`、`replacement`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。频道级 `new_name` 优先于全部源级规则。规则结果为空时用上游原名。源级未命中时才应用全局规则；源级命中后不再回退全局。频道级 `new_name` 优先。
 
-`ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include`、源 `exclude` 与 `group_include`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
+`ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`、`target_group`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include`、源 `exclude` 与 `group_include`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
+
+`target_group` 为 `{mode, value}`。`mode` 为 `map`（目标组名）、`existing`（已有分组 id）或 `new`（新组名）。频道单独目标优先于分组目标，且不受原分组丢弃与组内白名单影响。全局排除、源级过滤与频道动作仍生效。`map` 不改 `group_mode`。聚合源只允许 `map`。频道目标的分组身份、预检与同步规则见本文件 §5、§7 与 [`../superpowers/specs/2026-12-24-channel-group-target-design.md`](../superpowers/specs/2026-12-24-channel-group-target-design.md)。
 
 规则键与匹配顺序见 [`03-http-contract.md`](03-http-contract.md) §6.16。频道侧用 `source_name` 保存上游原名。删除频道时，先清除该频道的覆盖，再用 `source_name` 写排除键。因此旧的 `keep` 不会让删除的频道回流。
 
@@ -95,7 +97,7 @@
 - 同一个上游分组同时出现在两张表中时，`merge_into` 优先。
 - `name_rules`：`kind` 合法，`pattern` 非空且不超过 512 字节，`replacement` 不超过 1024 字节，正则可编译。错误信息带 1 起的规则序号。全局规则同样校验，最多 64 条。
 - `group_include`：键非空、无控制字符、不超过 512 字节；模式非空、不超过 512 字节；合计不超过 5000 条。
-- `channel_overrides`：键格式合法，`url_hash` 为 64 位十六进制，动作合法，`new_name` 不超过 200 字符。覆盖项至少有一个新名称或非 `default` 动作。
+- `channel_overrides`：键格式合法，`url_hash` 为 64 位十六进制，动作合法，`new_name` 不超过 200 字符。覆盖项至少有一个新名称、非 `default` 动作或单独目标。`target_group.mode` 合法，`value` 非空、无控制字符且不超过 512 字节；聚合源拒绝 `existing` 与 `new`。覆盖条数与单独目标条数分别不超过 5000。
 
 ### 3.2 全局配置 `[playlist]`
 
@@ -203,7 +205,7 @@
 4. 其余情况只按 `sync_target` 标记查找；找不到就新建。`source_group` 只写入频道显示元数据，不参与分组身份匹配。
 5. 新建分组用 `m3u::group_id(目标名)`。冲突时用 `s-<hash8>`。
 6. `group_prefix` 只影响显示名，不影响 ID。
-7. 分组身份：`merge_into` 为 `gid:<id>`；`merge_new` 为 `new:<新组名>`；`merge` 模式为 `merge:<目标名>`；其余为 `group:<上游分组>`。同一身份只建一个分组。
+7. 分组身份：`merge_into` 或频道 `existing` 目标为 `gid:<id>`；`merge_new` 或频道 `new` 目标为 `new:<新组名>`；频道 `map` 目标按原分组生成 `cmap:<原分组>\u{1f}<目标名>`；`merge` 模式为 `merge:<目标名>`；其余为 `group:<上游分组>`。频道 `map` 与分组默认同名时沿用分组默认身份。同一身份只建一个分组。
 8. 同步分组在 `extra` 记 `sync_name`（显示名基线）与 `sync_target`（身份）。显式并入已有组时不写这两个标记，也不改名；转为手工或改挂其他源时清除。
 
 ## 5 同步算法
@@ -479,12 +481,14 @@
 
 - 左侧按上游原分组列出。每行显示最终目标、条数、丢弃徽章。
 - 选中分组后，右侧只显示该组行。也可以选「全部频道」。
-- 组处理：跟随默认、映射为、并入已有组、新建组。映射为会切换全局 `group_mode=map`；切换前确认影响。
-- 频道表每页 200 行。搜索、状态筛选、只看改名。全选当前筛选结果。
+- 组处理：跟随默认、映射为、并入已有组、新建组。映射为会切换全局 `group_mode=map`；切换前确认影响。频道单独改派不受影响。
+- 频道表每页 200 行。搜索、状态筛选、只看改名、只看已改派。全选当前筛选结果。
 - 行动作：保留、排除、恢复默认动作、改名、清除改名。固定频道不能改名。
-- 批量动作：保留所选、排除所选、恢复默认动作、清除所选改名。
-- 覆盖上限 5000 条/源。批量前预计新增键；超限时取消并提示。
-- 只改草稿。动作立即更新行；服务端重算校准计数。
+- 频道目标：频道单独设置映射为、并入已有组或新建组；没有单独目标时跟随分组目标。频道单独目标高于原分组丢弃与组内白名单；源级与全局过滤仍生效。固定频道保留当前分组。
+- 单频道改派用锚定气泡，批量改派用弹窗。左侧分组显示改派数量，分组面板显示目标分布。
+- 批量动作：保留所选、排除所选、恢复默认动作、清除所选改名、改派分组。
+- 覆盖与单独目标各 5000 条/源，独立计数。超限时取消并提示。
+- 只改草稿。动作立即更新行；服务端重算校准计数。托管切聚合时清除 `existing`/`new` 频道目标，`map` 保留。
 
 快照与重算：
 

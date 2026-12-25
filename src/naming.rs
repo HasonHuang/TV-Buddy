@@ -11,7 +11,9 @@ use regex::{NoExpand, Regex, RegexBuilder};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::model::{Channel, ChannelOverride, Config, NameRule, PlaylistSource};
+use crate::config::model::{
+    Channel, ChannelGroupTarget, ChannelOverride, Config, NameRule, PlaylistSource,
+};
 use crate::m3u::Entry;
 
 /// 每源最多名称规则数。
@@ -24,6 +26,8 @@ pub const MAX_REPLACEMENT_BYTES: usize = 1024;
 pub const MAX_FINAL_NAME_CHARS: usize = 200;
 /// 每源最多频道覆盖数。
 pub const MAX_CHANNEL_OVERRIDES: usize = 5000;
+/// 每源最多频道单独目标数。
+pub const MAX_CHANNEL_TARGET_GROUPS: usize = 5000;
 /// 规则键最大字节数。
 const MAX_KEY_BYTES: usize = 512;
 /// 通配规则最多 `*` 数。
@@ -545,18 +549,41 @@ pub fn validate_source(source: &PlaylistSource) -> Result<()> {
         validate_rule(rule)
             .with_context(|| format!("订阅源 {} 的第 {} 条名称规则", source.id, index + 1))?;
     }
-    if source.channel_overrides.len() > MAX_CHANNEL_OVERRIDES {
+    let override_count = source
+        .channel_overrides
+        .values()
+        .filter(|item| has_name_or_action(item))
+        .count();
+    if override_count > MAX_CHANNEL_OVERRIDES {
         bail!(
             "订阅源 {} 的频道覆盖超过 {} 条",
             source.id,
             MAX_CHANNEL_OVERRIDES
         );
     }
+    let target_count = source
+        .channel_overrides
+        .values()
+        .filter(|item| item.target_group.is_some())
+        .count();
+    if target_count > MAX_CHANNEL_TARGET_GROUPS {
+        bail!(
+            "订阅源 {} 的频道单独目标超过 {} 条",
+            source.id,
+            MAX_CHANNEL_TARGET_GROUPS
+        );
+    }
     for (key, item) in &source.channel_overrides {
-        validate_override(key, item)
+        validate_override(key, item, &source.mode)
             .with_context(|| format!("订阅源 {} 的频道覆盖 {}", source.id, key))?;
     }
     Ok(())
+}
+
+/// 覆盖项是否包含名称或有效非默认动作。
+fn has_name_or_action(item: &ChannelOverride) -> bool {
+    let action = item.action.trim().to_lowercase();
+    item.new_name.is_some() || (!action.is_empty() && action != "default")
 }
 
 fn validate_rule(rule: &NameRule) -> Result<()> {
@@ -586,7 +613,7 @@ fn validate_rule(rule: &NameRule) -> Result<()> {
     Ok(())
 }
 
-fn validate_override(key: &str, item: &ChannelOverride) -> Result<()> {
+fn validate_override(key: &str, item: &ChannelOverride, source_mode: &str) -> Result<()> {
     validate_rule_key(key)?;
     if item.url_hash.len() != 64 || !item.url_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!("url_hash 必须是 64 位十六进制");
@@ -612,8 +639,27 @@ fn validate_override(key: &str, item: &ChannelOverride) -> Result<()> {
     if !matches!(action.as_str(), "" | "default" | "keep" | "exclude") {
         bail!("不支持的动作 {}", item.action);
     }
-    if item.new_name.is_none() && (action.is_empty() || action == "default") {
-        bail!("频道覆盖至少需要新名称或保留/排除动作");
+    if let Some(target) = &item.target_group {
+        let mode = target.mode.trim().to_lowercase();
+        if !matches!(mode.as_str(), "map" | "existing" | "new") {
+            bail!("频道目标方式不支持 {}", target.mode);
+        }
+        if target.value.trim().is_empty() {
+            bail!("频道目标分组不能为空");
+        }
+        if target.value.chars().any(char::is_control) {
+            bail!("频道目标分组不能包含控制字符");
+        }
+        if target.value.len() > MAX_KEY_BYTES {
+            bail!("频道目标分组超过 {MAX_KEY_BYTES} 字节");
+        }
+        if source_mode.trim() != "sync" && mode != "map" {
+            bail!("聚合源不能使用「并入已有组」或「新建组」频道目标");
+        }
+    }
+    let has_action = !action.is_empty() && action != "default";
+    if item.new_name.is_none() && !has_action && item.target_group.is_none() {
+        bail!("频道覆盖至少需要新名称、保留/排除动作或单独目标");
     }
     Ok(())
 }
@@ -766,6 +812,14 @@ pub struct Resolution {
     pub ambiguous: bool,
 }
 
+/// 频道覆盖匹配结果。
+pub struct MatchedOverride<'a> {
+    pub action: Action,
+    pub target: Option<&'a ChannelGroupTarget>,
+    pub key: Option<&'a str>,
+    pub ambiguous: bool,
+}
+
 /// 一个源的解析器。
 pub struct Resolver<'a> {
     rules: CompiledRules,
@@ -869,10 +923,31 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn action_parts(&self, parts: &RefParts) -> (Action, Option<&'a str>, bool) {
+        let matched = self.matched_parts(parts);
+        (matched.action, matched.key, matched.ambiguous)
+    }
+
+    /// 一次查找同时返回动作与频道单独目标。
+    pub fn matched_parts(&self, parts: &RefParts) -> MatchedOverride<'a> {
         match self.overrides.lookup(parts) {
-            LookupResult::Found { key, item } => (Action::parse(&item.action), Some(key), false),
-            LookupResult::Ambiguous { .. } => (Action::Default, None, true),
-            LookupResult::None => (Action::Default, None, false),
+            LookupResult::Found { key, item } => MatchedOverride {
+                action: Action::parse(&item.action),
+                target: item.target_group.as_ref(),
+                key: Some(key),
+                ambiguous: false,
+            },
+            LookupResult::Ambiguous { .. } => MatchedOverride {
+                action: Action::Default,
+                target: None,
+                key: None,
+                ambiguous: true,
+            },
+            LookupResult::None => MatchedOverride {
+                action: Action::Default,
+                target: None,
+                key: None,
+                ambiguous: false,
+            },
         }
     }
 
@@ -1199,6 +1274,7 @@ mod tests {
                 url_hash: url_hash(&ent.url),
                 new_name: Some("央视一套".into()),
                 action: "keep".into(),
+                target_group: None,
             },
         );
         let resolver = Resolver::new(&src, &[]);
@@ -1222,6 +1298,7 @@ mod tests {
                 url_hash: url_hash(&old.url),
                 new_name: Some("固定名".into()),
                 action: String::new(),
+                target_group: None,
             },
         );
         let resolver = Resolver::new(&src, &[]);
@@ -1244,6 +1321,7 @@ mod tests {
                 url_hash: url_hash(&deleted.url),
                 new_name: None,
                 action: "exclude".into(),
+                target_group: None,
             },
         );
         let resolver = Resolver::new(&src, &[]);
@@ -1344,6 +1422,7 @@ mod tests {
                 url_hash: url_hash(&ent.url),
                 new_name: None,
                 action: "exclude".into(),
+                target_group: None,
             },
         );
         config.playlist.sources.push(src);
@@ -1429,5 +1508,109 @@ mod tests {
         assert_ne!(primary, old_key);
         assert_ne!(fallback, old_key);
         assert_ne!(url_key, old_key);
+    }
+
+    fn target_override(mode: &str, value: &str) -> ChannelOverride {
+        ChannelOverride {
+            url_hash: "a".repeat(64),
+            target_group: Some(ChannelGroupTarget {
+                mode: mode.into(),
+                value: value.into(),
+            }),
+            ..ChannelOverride::default()
+        }
+    }
+
+    #[test]
+    fn channel_target_override_validates_and_limits_mode() {
+        let mut src = source(Vec::new());
+        src.channel_overrides
+            .insert("id:a#0123abcd".into(), target_override("map", "体育"));
+        assert!(validate_source(&src).is_ok(), "聚合源允许映射目标");
+
+        let mut bad_mode = src.clone();
+        bad_mode
+            .channel_overrides
+            .insert("id:b#0123abcd".into(), target_override("merge", "体育"));
+        assert!(validate_source(&bad_mode).is_err());
+
+        let mut empty_value = src.clone();
+        empty_value
+            .channel_overrides
+            .insert("id:c#0123abcd".into(), target_override("map", "   "));
+        assert!(validate_source(&empty_value).is_err());
+
+        let mut control_value = src.clone();
+        control_value
+            .channel_overrides
+            .insert("id:g#0123abcd".into(), target_override("map", "体育\u{7}"));
+        let error = validate_source(&control_value).expect_err("控制字符应拒绝");
+        assert!(format!("{error:#}").contains("控制字符"), "{error:#}");
+
+        let mut aggregate_existing = src.clone();
+        aggregate_existing
+            .channel_overrides
+            .insert("id:d#0123abcd".into(), target_override("existing", "g1"));
+        assert!(validate_source(&aggregate_existing).is_err());
+
+        let mut sync = src.clone();
+        sync.mode = "sync".into();
+        sync.channel_overrides
+            .insert("id:e#0123abcd".into(), target_override("existing", "g1"));
+        sync.channel_overrides
+            .insert("id:f#0123abcd".into(), target_override("new", "新组"));
+        assert!(validate_source(&sync).is_ok());
+    }
+
+    #[test]
+    fn channel_target_quota_is_independent_from_overrides() {
+        let mut targets_only = source(Vec::new());
+        for index in 0..=MAX_CHANNEL_TARGET_GROUPS {
+            targets_only.channel_overrides.insert(
+                format!("id:t{index}#00000000"),
+                target_override("map", "体育"),
+            );
+        }
+        let error = validate_source(&targets_only).expect_err("目标超过上限应拒绝");
+        assert!(
+            format!("{error:#}").contains("频道单独目标超过"),
+            "{error:#}"
+        );
+
+        let mut overrides_only = source(Vec::new());
+        for index in 0..=MAX_CHANNEL_OVERRIDES {
+            overrides_only.channel_overrides.insert(
+                format!("id:o{index}#00000000"),
+                ChannelOverride {
+                    url_hash: "b".repeat(64),
+                    action: "keep".into(),
+                    ..ChannelOverride::default()
+                },
+            );
+        }
+        let error = validate_source(&overrides_only).expect_err("覆盖超过上限应拒绝");
+        assert!(format!("{error:#}").contains("频道覆盖超过"), "{error:#}");
+
+        let mut both = source(Vec::new());
+        for index in 0..MAX_CHANNEL_TARGET_GROUPS {
+            both.channel_overrides.insert(
+                format!("id:t{index}#00000000"),
+                target_override("map", "体育"),
+            );
+        }
+        for index in 0..MAX_CHANNEL_OVERRIDES {
+            both.channel_overrides.insert(
+                format!("id:o{index}#00000000"),
+                ChannelOverride {
+                    url_hash: "b".repeat(64),
+                    action: "keep".into(),
+                    ..ChannelOverride::default()
+                },
+            );
+        }
+        assert!(
+            validate_source(&both).is_ok(),
+            "两类设置各自 5000 条时应允许共存"
+        );
     }
 }

@@ -177,17 +177,14 @@ struct ChannelProjection<'a> {
     url: &'a str,
 }
 
-/// 分组是否与源规划相关：归属该源、包含该源频道或被 `merge_into` 引用。
+/// 分组是否与源规划相关：归属该源、包含该源频道或被显式目标引用。
 pub(crate) fn related_group(group: &Group, source: &PlaylistSource) -> bool {
     group.source_id == source.id
         || group
             .channels
             .iter()
             .any(|channel| channel.source_id == source.id)
-        || source
-            .merge_into
-            .values()
-            .any(|group_id| group_id == &group.id)
+        || source.references_group_id(&group.id)
 }
 
 /// 定位 pending 的目标分组。缺少同步标记时退回显式 id 或同来源同名分组。
@@ -200,9 +197,11 @@ pub(crate) fn pending_target_group<'a>(
         return Some(&config.groups[index]);
     }
     if !planned.merge_id.is_empty() {
-        if let Some(group) = config.group(&planned.merge_id) {
-            return Some(group);
-        }
+        return config.group(&planned.merge_id);
+    }
+    // 只有默认分组目标允许按名称或原分组回退。显式或频道目标只认同步标记。
+    if !(planned.target.starts_with("group:") || planned.target.starts_with("merge:")) {
+        return None;
     }
     config.groups.iter().find(|group| {
         group.origin == "sync"
@@ -532,5 +531,86 @@ mod tests {
         assert!(!clean.contains('\t'));
         assert_eq!(clean.chars().count(), 160);
         assert_eq!(sanitize_error_text("  a \n b  "), "a b");
+    }
+
+    #[test]
+    fn pending_target_group_does_not_fallback_for_channel_targets() {
+        let mut config = Config::default();
+        config.groups.push(Group {
+            id: "news".into(),
+            name: "新闻".into(),
+            origin: "sync".into(),
+            source_id: "s1".into(),
+            source_group: "新闻".into(),
+            ..Group::default()
+        });
+        let source = PlaylistSource {
+            id: "s1".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        };
+        let planned = |target: &str, name: &str, merge_id: &str| PlannedGroup {
+            original: "新闻".into(),
+            target: target.into(),
+            name: name.into(),
+            merge_id: merge_id.into(),
+            count: 1,
+            quality: None,
+        };
+        assert!(
+            pending_target_group(
+                &config,
+                &source,
+                &planned("cmap:新闻\u{1f}专题", "专题", "")
+            )
+            .is_none(),
+            "频道映射目标不能退回默认分组"
+        );
+        assert!(
+            pending_target_group(&config, &source, &planned("new:专题", "专题", "")).is_none(),
+            "新建组目标不能退回默认分组"
+        );
+        assert_eq!(
+            pending_target_group(&config, &source, &planned("group:新闻", "新闻", ""))
+                .map(|group| group.id.as_str()),
+            Some("news"),
+            "默认分组目标仍可回退"
+        );
+    }
+
+    #[test]
+    fn related_group_tracks_channel_existing_target_group() {
+        use crate::config::model::{ChannelGroupTarget, ChannelOverride};
+        let mut config = Config::default();
+        let source = PlaylistSource {
+            id: "s1".into(),
+            url: "http://up/list.m3u".into(),
+            ..PlaylistSource::default()
+        };
+        let mut referenced = Group {
+            id: "g1".into(),
+            name: "体育".into(),
+            origin: "manual".into(),
+            ..Group::default()
+        };
+        assert!(!related_group(&referenced, &source));
+        let mut source = source;
+        source.channel_overrides.insert(
+            "id:c1#0123abcd".into(),
+            ChannelOverride {
+                url_hash: "a".repeat(64),
+                target_group: Some(ChannelGroupTarget {
+                    mode: "existing".into(),
+                    value: "g1".into(),
+                }),
+                ..ChannelOverride::default()
+            },
+        );
+        assert!(related_group(&referenced, &source));
+        config.groups.push(referenced.clone());
+        let before = plan_hash(&config, &source);
+        referenced.name = "体育新名".into();
+        config.groups[0] = referenced;
+        assert_ne!(plan_hash(&config, &source), before);
     }
 }

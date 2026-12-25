@@ -564,6 +564,14 @@ export type NameRule = {
   replacement: string;
 };
 
+/** 频道单独目标分组。 */
+export type ChannelGroupTarget = {
+  /** `map`、`existing` 或 `new`。 */
+  mode: string;
+  /** `map` / `new`：目标组名；`existing`：已有分组 id。 */
+  value: string;
+};
+
 /** 频道级名称覆盖与输出动作。 */
 export type ChannelOverride = {
   tvg_id?: string;
@@ -573,6 +581,8 @@ export type ChannelOverride = {
   new_name?: string | null;
   /** `default`、`keep` 或 `exclude`。 */
   action?: string;
+  /** 单独目标分组。缺省表示跟随分组目标。 */
+  target_group?: ChannelGroupTarget | null;
 };
 
 /** 预检返回的逐频道行。 */
@@ -598,6 +608,10 @@ export type PreviewChannel = {
   empty_name: boolean;
   fixed: boolean;
   current_name: string | null;
+  /** 生效的频道单独目标。跟随分组目标时为 null。 */
+  channel_target?: { mode: string; value: string } | null;
+  /** 命中的覆盖键。回退匹配时与行键不同。 */
+  override_key?: string | null;
 };
 
 export type PreviewNameSample = {
@@ -651,6 +665,15 @@ export type PreviewGroup = {
   after_group_include: number;
   filtered: number;
   ambiguous: number;
+  /** 生效的频道单独目标数。 */
+  channel_targets?: number;
+  /** 按目标显示名聚合的频道单独目标数。 */
+  channel_target_groups?: {
+    name: string;
+    mode: string;
+    inherit?: boolean;
+    count: number;
+  }[];
 };
 
 export type PreviewRuleSample = {

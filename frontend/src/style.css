@@ -1328,7 +1328,7 @@ textarea {
 /* 位置、最小/最大宽高由组件按实际按钮位置计算，写在行内。 */
 .select-menu {
   position: fixed;
-  z-index: 45;
+  z-index: 65;
   display: flex;
   flex-direction: column;
   margin: 0;
@@ -7234,6 +7234,66 @@ textarea.multiline {
 
 .url-popover-copy.is-copied {
   color: var(--ok);
+}
+
+/* 频道改派气泡：fixed 定位，避开表格裁切。 */
+.channel-target-popover {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+}
+
+.channel-target-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.channel-target-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.channel-target-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.channel-target-actions > .row {
+  margin-left: auto;
+}
+
+.channel-target-flag,
+.group-target-badge {
+  display: inline-flex;
+  margin-left: 6px;
+}
+
+.group-target-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text2);
+  font-size: 12.5px;
+}
+
+.group-target-summary p {
+  margin: 0;
 }
 
 .channel-renamed {
