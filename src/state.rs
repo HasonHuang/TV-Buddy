@@ -89,6 +89,8 @@ pub struct AppState {
     pub sources: crate::source_cache::SourceCache,
     /// 面板预检的内存频道快照。不落盘，按 LRU 与字节上限淘汰。
     pub preview_snapshots: crate::preview_snapshot::PreviewSnapshots,
+    /// 临时预览会话。
+    pub preview: crate::preview::Manager,
     /// 上游解析脚本结果缓存（SWR）。
     pub resolver: crate::resolver::Cache,
     /// Remux 会话。
@@ -242,6 +244,7 @@ impl AppState {
             playlists: TtlCache::new(Duration::from_secs(5)),
             sources: crate::source_cache::SourceCache::load(&cache_dir, sources_ttl),
             preview_snapshots: crate::preview_snapshot::PreviewSnapshots::new(),
+            preview: crate::preview::Manager::new(),
             resolver: crate::resolver::Cache::default(),
             remux: Arc::new(crate::remux::Manager::default()),
             dash_hls: Arc::new(crate::dash_hls::Manager::new()),
