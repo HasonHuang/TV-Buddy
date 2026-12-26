@@ -289,8 +289,9 @@ async fn redirect_entry(
     }
     let resolved = if proxy::modes::wants_best_quality(&group.redirect_mode) {
         match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
-            Ok((text, final_url)) => proxy::modes::best_variant(&text, &final_url)
-                .unwrap_or(final_url),
+            Ok((text, final_url)) => {
+                proxy::modes::best_variant(&text, &final_url).unwrap_or(final_url)
+            }
             // 失败不缓存（S-MODE-08）。
             Err(err) => {
                 tracing::warn!(url = %channel_url, error = %err, "解析上游主清单失败");
@@ -316,15 +317,15 @@ async fn rewrite_entry(
     if let Some(body) = state.playlists.get(&key) {
         return rewrite_response(body);
     }
-    let (upstream, final_url) = match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::warn!(url = %channel_url, error = %err, "抓取上游清单失败");
-            return redirect_asset(config, &config.server.error_url);
-        }
-    };
-    let rendered =
-        proxy::rewrite_media(&upstream, &final_url, &group.id, cid, &[], false, "", "");
+    let (upstream, final_url) =
+        match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(url = %channel_url, error = %err, "抓取上游清单失败");
+                return redirect_asset(config, &config.server.error_url);
+            }
+        };
+    let rendered = proxy::rewrite_media(&upstream, &final_url, &group.id, cid, &[], false, "", "");
     state.playlists.put(&key, rendered.body.clone());
     rewrite_response(rendered.body)
 }

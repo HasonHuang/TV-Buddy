@@ -7733,12 +7733,7 @@ async fn dash_mode_resolves_segments_against_redirected_mpd_url() {
         .find(|line| line.contains("/media/"))
         .expect("切片地址")
         .to_string();
-    let response = fixture
-        .client
-        .get(&segment)
-        .send()
-        .await
-        .expect("切片请求");
+    let response = fixture.client.get(&segment).send().await.expect("切片请求");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.bytes().await.expect("读切片").as_ref(),
