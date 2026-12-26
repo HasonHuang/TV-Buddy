@@ -606,6 +606,14 @@ impl Manager {
         Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response())
     }
 
+    /// 删除预览 DASH 会话。
+    pub fn preview_remove(&self, sid: &str) {
+        self.preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sid);
+    }
+
     fn preview_touch(&self, sid: &str) -> Option<PreviewDashConfig> {
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         let session = preview.get_mut(sid)?;
