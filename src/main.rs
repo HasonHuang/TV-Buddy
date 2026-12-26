@@ -38,7 +38,12 @@ async fn main() -> anyhow::Result<()> {
 
     let log_path = logging::log_path_for(&db_path);
     let logs = Arc::new(logging::RingBuffer::default());
-    logging::init(&cfg.server.log_level, log_path.as_deref(), logs.clone());
+    logging::init(
+        &cfg.server.log_level,
+        log_path.as_deref(),
+        logs.clone(),
+        cfg.server.timezone_offset_hours,
+    );
     if fresh {
         tracing::warn!(
             path = %db_path.display(),
