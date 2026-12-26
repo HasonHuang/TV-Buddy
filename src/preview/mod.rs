@@ -1,5 +1,7 @@
 //! 临时预览会话存储。
 
+pub mod target;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
