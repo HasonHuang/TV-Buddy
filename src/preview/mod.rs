@@ -1,5 +1,6 @@
 //! 临时预览会话存储。
 
+pub mod hls;
 pub mod target;
 
 use std::{
@@ -36,6 +37,8 @@ pub struct Session {
     pub created: Instant,
     last: Mutex<Instant>,
     pub play_url: String,
+    pub target: Mutex<Option<target::ResolvedTarget>>,
+    pub hls: Option<hls::HlsState>,
 }
 
 impl Session {
@@ -69,6 +72,19 @@ impl Manager {
     where
         F: FnOnce(&str) -> String,
     {
+        self.create_with(kind, None, None, play_url)
+    }
+
+    pub fn create_with<F>(
+        &self,
+        kind: SessionKind,
+        target: Option<target::ResolvedTarget>,
+        hls: Option<hls::HlsState>,
+        play_url: F,
+    ) -> Result<SessionMeta, CreateError>
+    where
+        F: FnOnce(&str) -> String,
+    {
         self.prune(Instant::now());
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if sessions.len() >= MAX_SESSIONS {
@@ -90,6 +106,8 @@ impl Manager {
             created: now,
             last: Mutex::new(now),
             play_url: play_url.clone(),
+            target: Mutex::new(target),
+            hls,
         });
         sessions.insert(id.clone(), session);
         let expires_at = SystemTime::now()
