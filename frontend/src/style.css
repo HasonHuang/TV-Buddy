@@ -8248,6 +8248,10 @@ input[type='checkbox']:indeterminate {
   background: var(--player-bg);
 }
 
+.player-stage .player-surface .media-skin button {
+  all: revert-layer;
+}
+
 .player-stage .player-surface .media-skin {
   --media-background: var(--player-bg);
   --media-foreground: var(--player-ink);
@@ -8797,10 +8801,15 @@ input[type='checkbox']:indeterminate {
 }
 
 @media (max-width: 720px) {
+  .modal-overlay:has(.preview-modal) {
+    padding: 0;
+  }
+
   .preview-modal {
     width: 100%;
     max-width: 100%;
     min-height: 100vh;
+    margin: 0;
     border-radius: 0;
   }
 

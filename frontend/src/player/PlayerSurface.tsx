@@ -2,7 +2,7 @@
 
 import '@videojs/react/video/neutral-skin.css';
 
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { HlsJsAdapter } from '@videojs/react/media/hlsjs-video';
 import { HlsJsVideo } from '@videojs/react/media/hlsjs-video';
 import {
@@ -48,6 +48,12 @@ export default function PlayerSurface({
   onVideo,
   onError,
 }: PlayerSurfaceProps) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setArmed(true), 100);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   const hlsSource = useMemo(
     () => ({
       src: playUrl,
@@ -96,7 +102,7 @@ export default function PlayerSurface({
         <NeutralVideoSkin className="player-skin">
           {protocol === 'hls' ? (
             <HlsJsVideo
-              source={hlsSource}
+              source={armed ? hlsSource : null}
               autoPlay
               playsInline
               preload="auto"

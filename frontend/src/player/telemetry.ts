@@ -523,12 +523,19 @@ export function usePlayerTelemetry(
         engine = current;
       }
     };
+    const adapterEvents = adapter as unknown as {
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    const onLoadStart = () => sync();
+    adapterEvents.addEventListener?.('loadstart', onLoadStart);
     sync();
-    const engineTimer = window.setInterval(sync, 250);
+    const engineTimer = window.setInterval(sync, 50);
 
     return () => {
       active = false;
       window.clearInterval(engineTimer);
+      adapterEvents.removeEventListener?.('loadstart', onLoadStart);
       detach();
       loadingRef.current.clear();
     };
