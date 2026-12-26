@@ -375,6 +375,7 @@ fn spawn_poller(session: Arc<Session>, state: Arc<AppState>, url: String) {
             }
             let mut playlist = match request.send().await {
                 Ok(response) if response.status().is_success() => {
+                    base = response.url().to_string();
                     response.text().await.unwrap_or_default()
                 }
                 Ok(response) => {
@@ -396,7 +397,10 @@ fn spawn_poller(session: Arc<Session>, state: Arc<AppState>, url: String) {
                         request = request.header(name, value);
                     }
                     playlist = match request.send().await {
-                        Ok(response) => response.text().await.unwrap_or_default(),
+                        Ok(response) => {
+                            base = response.url().to_string();
+                            response.text().await.unwrap_or_default()
+                        }
                         Err(_) => String::new(),
                     };
                 }

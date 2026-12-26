@@ -288,9 +288,9 @@ async fn redirect_entry(
         return redirect_asset(config, &url);
     }
     let resolved = if proxy::modes::wants_best_quality(&group.redirect_mode) {
-        match fetch_playlist(state, channel_url, &group.id, cid).await {
-            Ok(text) => proxy::modes::best_variant(&text, channel_url)
-                .unwrap_or_else(|| channel_url.to_string()),
+        match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
+            Ok((text, final_url)) => proxy::modes::best_variant(&text, &final_url)
+                .unwrap_or(final_url),
             // 失败不缓存（S-MODE-08）。
             Err(err) => {
                 tracing::warn!(url = %channel_url, error = %err, "解析上游主清单失败");
@@ -316,14 +316,15 @@ async fn rewrite_entry(
     if let Some(body) = state.playlists.get(&key) {
         return rewrite_response(body);
     }
-    let upstream = match fetch_playlist(state, channel_url, &group.id, cid).await {
-        Ok(text) => text,
+    let (upstream, final_url) = match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(url = %channel_url, error = %err, "抓取上游清单失败");
             return redirect_asset(config, &config.server.error_url);
         }
     };
-    let rendered = proxy::rewrite_media(&upstream, channel_url, &group.id, cid, &[], false, "", "");
+    let rendered =
+        proxy::rewrite_media(&upstream, &final_url, &group.id, cid, &[], false, "", "");
     state.playlists.put(&key, rendered.body.clone());
     rewrite_response(rendered.body)
 }
@@ -681,8 +682,9 @@ async fn proxy_entry(
     ext: &str,
     slice: &str,
 ) -> Response {
-    let upstream = match upstream_playlist(state, channel_url, gid, cid).await {
-        Ok(text) => text,
+    // 相对地址（`<BaseURL>`、变体与切片路径）以重定向后的最终地址为准。
+    let (upstream, channel_url) = match upstream_playlist(state, channel_url, gid, cid).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(url = %channel_url, error = %err, "抓取上游清单失败");
             state.stats.record_upstream_failure();
@@ -694,17 +696,17 @@ async fn proxy_entry(
             .group(gid)
             .map(|group| group.mpd_keep_seconds)
             .unwrap_or(0);
-        return proxy_mpd(&upstream, gid, cid, channel_url, self_base, keep, slice);
+        return proxy_mpd(&upstream, gid, cid, &channel_url, self_base, keep, slice);
     }
     if proxy::media::is_master(&upstream) {
-        return master_entry(&upstream, channel_url, gid, cid, self_base, ext, slice);
+        return master_entry(&upstream, &channel_url, gid, cid, self_base, ext, slice);
     }
     media_entry(
         state,
         config,
         gid,
         cid,
-        channel_url,
+        &channel_url,
         &upstream,
         self_base,
         slice,
@@ -904,8 +906,8 @@ async fn variant_playlist(
     if group.access == "archived" || group.effective_mode(channel) != "proxy" {
         return placeholder(&config);
     }
-    let upstream = match upstream_playlist(state, &channel_url, gid, cid).await {
-        Ok(text) => text,
+    let (upstream, channel_url) = match upstream_playlist(state, &channel_url, gid, cid).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(%gid, %cid, error = %err, "抓取上游清单失败");
             state.stats.record_upstream_failure();
@@ -916,8 +918,8 @@ async fn variant_playlist(
     let Some((_attrs, variant_url)) = proxy::media::best_variant(&upstream, &channel_url) else {
         return redirect_asset(&config, &config.server.error_url);
     };
-    let text = match fetch_playlist(state, &variant_url, gid, cid).await {
-        Ok(text) => text,
+    let (text, variant_url) = match fetch_playlist_with_url(state, &variant_url, gid, cid).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(url = %variant_url, error = %err, "抓取变体清单失败");
             state.stats.record_upstream_failure();
@@ -946,14 +948,18 @@ async fn upstream_playlist(
     url: &str,
     gid: &str,
     cid: &str,
-) -> Result<String, reqwest::Error> {
+) -> Result<(String, String), reqwest::Error> {
     let key = format!("upstream:{gid}:{cid}");
-    if let Some(text) = state.playlists.get(&key) {
-        return Ok(text);
+    if let Some(cached) = state.playlists.get(&key) {
+        if let Ok(pair) = serde_json::from_str::<(String, String)>(&cached) {
+            return Ok(pair);
+        }
     }
-    let text = fetch_playlist(state, url, gid, cid).await?;
-    state.playlists.put(&key, text.clone());
-    Ok(text)
+    let pair = fetch_playlist_with_url(state, url, gid, cid).await?;
+    if let Ok(encoded) = serde_json::to_string(&pair) {
+        state.playlists.put(&key, encoded);
+    }
+    Ok(pair)
 }
 
 /// `proxy` 模式的 MPD：保留正文，把所有 `<BaseURL>` 指到本服务的 `mpd/` 路径。
@@ -1957,16 +1963,17 @@ const PLAYLIST_RETRY_MAX: usize = 4;
 /// 抓上游清单；传输错误、正文解码错误与 5xx 按指数退避重试。
 ///
 /// v0.8.2 实测：404 等 4xx 不重试，直接转 `error_url`；超时/正文中断最多 4 次。
-pub(crate) async fn fetch_playlist(
+/// 抓上游清单，并返回跟随重定向后的最终地址。
+pub(crate) async fn fetch_playlist_with_url(
     state: &AppState,
     url: &str,
     gid: &str,
     cid: &str,
-) -> Result<String, reqwest::Error> {
+) -> Result<(String, String), reqwest::Error> {
     let mut attempt = 1usize;
     loop {
-        match fetch(state, url, gid, cid).await {
-            Ok(text) => return Ok(text),
+        match fetch_with_url(state, url, gid, cid).await {
+            Ok(result) => return Ok(result),
             Err(error) => {
                 if attempt >= PLAYLIST_RETRY_MAX || !retryable_playlist_error(&error) {
                     return Err(error);
@@ -1993,6 +2000,23 @@ fn retryable_playlist_error(error: &reqwest::Error) -> bool {
     }
 }
 
+/// 抓上游文本，并返回跟随重定向后的最终地址。
+pub(crate) async fn fetch_with_url(
+    state: &AppState,
+    url: &str,
+    gid: &str,
+    cid: &str,
+) -> Result<(String, String), reqwest::Error> {
+    let mut request = state.http_for(gid, cid).get(url);
+    for (name, value) in channel_headers(state, gid, cid) {
+        request = request.header(name, value);
+    }
+    let response = request.send().await?.error_for_status()?;
+    let final_url = response.url().to_string();
+    let text = response.text().await?;
+    Ok((text, final_url))
+}
+
 /// 抓上游文本。
 pub(crate) async fn fetch(
     state: &AppState,
@@ -2000,12 +2024,7 @@ pub(crate) async fn fetch(
     gid: &str,
     cid: &str,
 ) -> Result<String, reqwest::Error> {
-    let mut request = state.http_for(gid, cid).get(url);
-    for (name, value) in channel_headers(state, gid, cid) {
-        request = request.header(name, value);
-    }
-    let response = request.send().await?.error_for_status()?;
-    response.text().await
+    Ok(fetch_with_url(state, url, gid, cid).await?.0)
 }
 
 /// 抓上游字节。

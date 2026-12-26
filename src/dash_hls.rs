@@ -424,8 +424,8 @@ impl Manager {
             Self::settings(state, gid, cid).unwrap_or_else(|| (upstream.to_string(), 0, 1));
         let dash = state.snapshot().cache.dash.clone();
         let keep = effective_keep(keep, dash.playlist_min_secs);
-        let xml = fetch_mpd(state, gid, cid, upstream, &dash).await?;
-        let presentation = dash::parse_presentation(&xml, upstream)
+        let (xml, final_url) = fetch_mpd(state, gid, cid, upstream, &dash).await?;
+        let presentation = dash::parse_presentation(&xml, &final_url)
             .map_err(|error| format!("MPD 解析失败: {error:#}"))?;
         let slice = crate::sign::prefix(&state.snapshot(), gid, cid);
         let body = render_master(&presentation, gid, cid, self_base, &slice);
@@ -476,14 +476,14 @@ impl Manager {
         }
         if file == "index.txt" || file == "index.m3u8" {
             let dash = state.snapshot().cache.dash.clone();
-            let xml = match fetch_mpd(state, gid, cid, &upstream, &dash).await {
-                Ok(xml) => xml,
+            let (xml, final_url) = match fetch_mpd(state, gid, cid, &upstream, &dash).await {
+                Ok(pair) => pair,
                 Err(error) => {
                     warn!(gid, cid, error = %error, "DASH 媒体清单抓取失败");
                     return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
                 }
             };
-            let presentation = match dash::parse_presentation(&xml, &upstream) {
+            let presentation = match dash::parse_presentation(&xml, &final_url) {
                 Ok(value) => value,
                 Err(error) => {
                     warn!(gid, cid, error = %error, "DASH MPD 解析失败");
@@ -546,8 +546,10 @@ impl Manager {
         // init / 媒体切片：先查登记表；缺失时重取 MPD 再登记一次。
         let mut entry = self.entry(gid, cid, rest);
         if entry.is_none() {
-            if let Ok(xml) = crate::http::routes::stream::fetch(state, &upstream, gid, cid).await {
-                if let Ok(presentation) = dash::parse_presentation(&xml, &upstream) {
+            if let Ok((xml, final_url)) =
+                crate::http::routes::stream::fetch_with_url(state, &upstream, gid, cid).await
+            {
+                if let Ok(presentation) = dash::parse_presentation(&xml, &final_url) {
                     let dash = state.snapshot().cache.dash.clone();
                     let formats = disguise_formats(state);
                     let window = effective_keep(keep, dash.playlist_min_secs);
@@ -1164,18 +1166,18 @@ async fn fetch_mpd(
     cid: &str,
     url: &str,
     config: &crate::config::model::CacheDashCfg,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let timeout = Duration::from_secs(config.mpd_timeout_secs.clamp(1, 120));
     let attempts = config.retry_max.min(32);
     let mut last_error = String::new();
     for attempt in 0..=attempts {
         match tokio::time::timeout(
             timeout,
-            crate::http::routes::stream::fetch(state, url, gid, cid),
+            crate::http::routes::stream::fetch_with_url(state, url, gid, cid),
         )
         .await
         {
-            Ok(Ok(body)) => return Ok(body),
+            Ok(Ok(pair)) => return Ok(pair),
             Ok(Err(error)) => last_error = error.to_string(),
             Err(_) => last_error = "MPD timeout".to_string(),
         }

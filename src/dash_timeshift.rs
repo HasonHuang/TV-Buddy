@@ -857,9 +857,10 @@ async fn poll_once(session: &Arc<Session>, state: &Arc<AppState>) {
     };
     session.set_limits(current.hours, current.max_gb);
     session.touch();
-    match crate::http::routes::stream::fetch(state, &current.url, &session.gid, &session.cid).await
+    match crate::http::routes::stream::fetch_with_url(state, &current.url, &session.gid, &session.cid)
+        .await
     {
-        Ok(xml) => match dash::parse_presentation(&xml, &current.url) {
+        Ok((xml, final_url)) => match dash::parse_presentation(&xml, &final_url) {
             Ok(presentation) => {
                 session.set_error(None);
                 record_presentation(session, state, &presentation).await;

@@ -110,15 +110,15 @@ async fn fetch_media_playlist(
     cid: &str,
     url: &str,
 ) -> anyhow::Result<(String, String)> {
-    let text = stream::fetch_playlist(state, url, gid, cid).await?;
+    let (text, final_url) = stream::fetch_playlist_with_url(state, url, gid, cid).await?;
     if !proxy::media::is_master(&text) {
-        return Ok((text, url.to_string()));
+        return Ok((text, final_url));
     }
-    let Some((_, variant)) = proxy::media::best_variant(&text, url) else {
+    let Some((_, variant)) = proxy::media::best_variant(&text, &final_url) else {
         anyhow::bail!("主清单里没有可用变体");
     };
-    let media = stream::fetch_playlist(state, &variant, gid, cid).await?;
-    Ok((media, variant))
+    let (media, final_variant) = stream::fetch_playlist_with_url(state, &variant, gid, cid).await?;
+    Ok((media, final_variant))
 }
 
 /// 媒体清单里第一个切片地址（跳过标签与空行）。

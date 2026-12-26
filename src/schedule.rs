@@ -364,14 +364,17 @@ async fn record(state: Arc<AppState>, task: Task, end: i64, stop: Arc<AtomicBool
         for (name, value) in &headers {
             request = request.header(name, value);
         }
-        let text = match request.send().await {
-            Ok(response) if response.status().is_success() => match response.text().await {
-                Ok(text) => text,
-                Err(error) => {
-                    note = format!("读取清单失败: {error}");
-                    break;
+        let (text, final_url) = match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                let final_url = response.url().to_string();
+                match response.text().await {
+                    Ok(text) => (text, final_url),
+                    Err(error) => {
+                        note = format!("读取清单失败: {error}");
+                        break;
+                    }
                 }
-            },
+            }
             Ok(response) => {
                 note = format!("上游 {}", response.status());
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -384,12 +387,12 @@ async fn record(state: Arc<AppState>, task: Task, end: i64, stop: Arc<AtomicBool
             }
         };
         if crate::proxy::media::is_master(&text) {
-            if let Some((_, variant)) = crate::proxy::media::best_variant(&text, &url) {
+            if let Some((_, variant)) = crate::proxy::media::best_variant(&text, &final_url) {
                 url = variant;
                 continue;
             }
         }
-        let base = url.clone();
+        let base = final_url;
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -688,10 +691,12 @@ async fn fetch_presentation(
     task: &Task,
     url: &str,
 ) -> Result<crate::dash::Presentation, String> {
-    let text = crate::http::routes::stream::fetch(state, url, &task.group_id, &task.channel_id)
-        .await
-        .map_err(|error| format!("读取 MPD 失败: {error}"))?;
-    crate::dash::parse_presentation(&text, url).map_err(|error| format!("解析 MPD 失败: {error:#}"))
+    let (text, final_url) =
+        crate::http::routes::stream::fetch_with_url(state, url, &task.group_id, &task.channel_id)
+            .await
+            .map_err(|error| format!("读取 MPD 失败: {error}"))?;
+    crate::dash::parse_presentation(&text, &final_url)
+        .map_err(|error| format!("解析 MPD 失败: {error:#}"))
 }
 
 /// 追加写入切片文件。

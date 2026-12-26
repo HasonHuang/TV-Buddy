@@ -31,6 +31,9 @@ const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=19
 const VARIANT: &str =
     "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nv1.ts\n#EXT-X-ENDLIST\n";
 const SEGMENT: &[u8] = b"segment-bytes";
+/// 伪 HLS 媒体清单：相对切片地址，用于重定向基准测试。
+const JUMP_HLS: &str =
+    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg.ts\n#EXT-X-ENDLIST\n";
 /// 合成 TS 流缓存（8 个关键帧）。
 static TS_STREAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
@@ -322,6 +325,28 @@ async fn upstream_file(
                 .into_response();
         }
     }
+    // 重定向 MPD：入口先 307 到 /proxy/jump-dir/live.mpd，清单内 BaseURL 为相对地址。
+    if path == "jump-mpd" {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, "/proxy/jump-dir/live.mpd")],
+        )
+            .into_response();
+    }
+    if path == "jump-hls" {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, "/proxy/jump-hls/live.m3u8")],
+        )
+            .into_response();
+    }
+    if path == "jump-master" {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, "/proxy/jump-master/live.m3u8")],
+        )
+            .into_response();
+    }
     let (mime, body): (&str, &[u8]) = match path.as_str() {
         "live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "gate-live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
@@ -334,6 +359,10 @@ async fn upstream_file(
         "manifest.mpd" => ("application/dash+xml", MPD.as_bytes()),
         "dash/live.mpd" => ("application/dash+xml", DASH_MPD.as_bytes()),
         "dash/base.mpd" => ("application/dash+xml", DASH_BASE_MPD.as_bytes()),
+        "proxy/jump-dir/live.mpd" => ("application/dash+xml", DASH_BASE_MPD.as_bytes()),
+        "proxy/jump-dir/sub/chunk-1.m4s" => ("video/mp4", b"dash-jump-segment"),
+        "proxy/jump-hls/live.m3u8" => ("application/vnd.apple.mpegurl", JUMP_HLS.as_bytes()),
+        "proxy/jump-master/live.m3u8" => ("application/vnd.apple.mpegurl", MASTER.as_bytes()),
         "dash/init-v0.mp4" => ("video/mp4", b"dash-init"),
         "dash/sub/chunk-1.m4s" => ("video/mp4", b"dash-base-segment"),
         "dash/chunk-v0-1.m4s"
@@ -7611,6 +7640,109 @@ async fn proxy_mode_rewrites_mpd_base_url_and_proxies_segments() {
     assert_eq!(
         segment.bytes().await.expect("读切片").as_ref(),
         b"dash-base-segment"
+    );
+}
+
+#[tokio::test]
+async fn proxy_mode_mpd_base_resolves_against_redirected_url() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"rj","name":"重定向 MPD","mode":"proxy","access":"open","channels":[{"id":"c1","name":"重定向频道","url":"{upstream}/jump-mpd"}]}]}"#
+    )
+    .await;
+    let body = fetch(
+        &fixture,
+        &format!("/api/play/rj/c1.mpd?token={}", fixture.token),
+    )
+    .await
+    .text()
+    .await
+    .expect("读 MPD");
+    let local_base = local_base_path(&body, &fixture.base);
+    let segment = fetch(&fixture, &format!("{local_base}chunk-1.m4s")).await;
+    assert_eq!(segment.status(), StatusCode::OK);
+    assert_eq!(
+        segment.bytes().await.expect("读切片").as_ref(),
+        b"dash-jump-segment"
+    );
+}
+
+#[tokio::test]
+async fn rewrite_and_redirect_modes_resolve_relative_urls_after_redirect() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[
+            {"id":"rw","name":"重写","mode":"rewrite","access":"open","channels":[{"id":"c1","name":"重写频道","url":"{upstream}/jump-hls"}]},
+            {"id":"rd","name":"跳转","mode":"redirect","redirect_mode":"best","access":"open","channels":[{"id":"c1","name":"跳转频道","url":"{upstream}/jump-master"}]}
+        ]}"#
+    )
+    .await;
+
+    let body = fetch(
+        &fixture,
+        &format!("/api/play/rw/c1.m3u8?token={}", fixture.token),
+    )
+    .await
+    .text()
+    .await
+    .expect("读清单");
+    assert!(
+        body.contains(&format!("{}/proxy/jump-hls/seg.ts", fixture.upstream)),
+        "{body}"
+    );
+
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .expect("客户端");
+    let response = client
+        .get(format!(
+            "{}/api/play/rd/c1.m3u8?token={}",
+            fixture.base, fixture.token
+        ))
+        .send()
+        .await
+        .expect("请求");
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        header(&response, "location"),
+        format!("{}/proxy/jump-master/v0/index.m3u8", fixture.upstream)
+    );
+}
+
+#[tokio::test]
+async fn dash_mode_resolves_segments_against_redirected_mpd_url() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"dgj","name":"DASH 重定向","mode":"dash","access":"open","channels":[{"id":"c1","name":"DASH 重定向频道","url":"{upstream}/jump-mpd"}]}]}"#
+    )
+    .await;
+    let master = fetch(
+        &fixture,
+        &format!("/api/play/dgj/c1.m3u8?token={}", fixture.token),
+    )
+    .await;
+    assert_eq!(master.status(), StatusCode::OK);
+    let master = master.text().await.expect("主清单");
+    assert!(
+        master.contains("/api/play/dgj/c1/video_360p/index.txt"),
+        "{master}"
+    );
+    let media = fetch(&fixture, "/api/play/dgj/c1/video_360p/index.txt").await;
+    assert_eq!(media.status(), StatusCode::OK);
+    let media = media.text().await.expect("媒体清单");
+    let segment = media
+        .lines()
+        .find(|line| line.contains("/media/"))
+        .expect("切片地址")
+        .to_string();
+    let response = fixture
+        .client
+        .get(&segment)
+        .send()
+        .await
+        .expect("切片请求");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.bytes().await.expect("读切片").as_ref(),
+        b"dash-jump-segment"
     );
 }
 
