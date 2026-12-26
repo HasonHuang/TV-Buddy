@@ -88,10 +88,14 @@ const MAX_MANIFEST_TEXT = 128 * 1024;
 const EVENTS = {
   manifestLoaded: 'hlsManifestLoaded',
   levelLoaded: 'hlsLevelLoaded',
+  audioTrackLoaded: 'hlsAudioTrackLoaded',
+  subtitleTrackLoaded: 'hlsSubtitleTrackLoaded',
   levelSwitched: 'hlsLevelSwitched',
   fragLoading: 'hlsFragLoading',
   fragLoaded: 'hlsFragLoaded',
   fragLoadError: 'hlsFragLoadError',
+  keyLoading: 'hlsKeyLoading',
+  keyLoaded: 'hlsKeyLoaded',
   error: 'hlsError',
 };
 
@@ -169,6 +173,39 @@ function responseStatus(networkDetails: unknown): number {
   if (status !== undefined) return status;
   const code = asNumber(record.code);
   return code ?? 0;
+}
+
+function statsDurationMs(stats: unknown): number {
+  const loading = asRecord(asRecord(stats)?.loading);
+  const start = asNumber(loading?.start);
+  const end = asNumber(loading?.end) ?? asNumber(loading?.first);
+  if (start === undefined || end === undefined) return 0;
+  return round1(Math.max(0, end - start));
+}
+
+function statsLoadedBytes(stats: unknown, fallback: number): number {
+  const loaded = asNumber(asRecord(stats)?.loaded);
+  return loaded !== undefined && loaded > 0 ? loaded : fallback;
+}
+
+function keyUriOf(value: Record<string, unknown>): string {
+  const frag = asRecord(value.frag) ?? {};
+  const fromFrag = asString(asRecord(frag.decryptdata)?.uri);
+  if (fromFrag !== '') return fromFrag;
+  const keyInfo = asRecord(value.keyInfo) ?? {};
+  return asString(asRecord(keyInfo.decryptdata)?.uri);
+}
+
+function playlistUrlOf(value: Record<string, unknown>): string {
+  const details = asRecord(value.details);
+  const track = asRecord(value.track);
+  const context = asRecord(value.context);
+  return (
+    asString(details?.url) ||
+    asString(track?.url) ||
+    asString(context?.url) ||
+    ''
+  );
 }
 
 function manifestKindOf(text: string): 'master' | 'media' {
@@ -368,6 +405,20 @@ export function usePlayerTelemetry(
           accumRef.current.live = !text.includes('#EXT-X-ENDLIST');
         }
         pushManifest({ kind, text, url });
+        const status = responseStatus(value.networkDetails) || 200;
+        const bytes = statsLoadedBytes(value.stats, text.length);
+        accumRef.current.requests += 1;
+        accumRef.current.bytes += bytes;
+        if (url !== '') {
+          addNetwork({
+            kind: 'manifest',
+            status,
+            url,
+            durationMs: statsDurationMs(value.stats),
+            bytes,
+            warn: false,
+          });
+        }
         setLevels(levelsOf(engine ?? next));
         addLog('info', `清单已加载（${kind === 'master' ? '主清单' : '媒体清单'}）`);
       };
@@ -385,11 +436,45 @@ export function usePlayerTelemetry(
           accumRef.current.live = !text.includes('#EXT-X-ENDLIST');
           pushManifest({ kind: 'media', text, url });
         }
+        const status = responseStatus(value.networkDetails) || 200;
+        const bytes = statsLoadedBytes(value.stats, text.length);
+        accumRef.current.requests += 1;
+        accumRef.current.bytes += bytes;
+        if (url !== '') {
+          addNetwork({
+            kind: 'level',
+            status,
+            url,
+            durationMs: statsDurationMs(value.stats),
+            bytes,
+            warn: false,
+          });
+        }
         setLevels(levelsOf(engine ?? next));
         const level = asNumber(value.level);
         if (level !== undefined && level >= 0) {
           accumRef.current.levelIndex = level;
         }
+      };
+
+      const onTrackLoaded = (_event: string, data: unknown) => {
+        if (!active) return;
+        const value = record(data);
+        const text = responseText(value.networkDetails);
+        const url = playlistUrlOf(value);
+        if (url === '') return;
+        const status = responseStatus(value.networkDetails) || 200;
+        const bytes = statsLoadedBytes(value.stats, text.length);
+        accumRef.current.requests += 1;
+        accumRef.current.bytes += bytes;
+        addNetwork({
+          kind: 'level',
+          status,
+          url,
+          durationMs: statsDurationMs(value.stats),
+          bytes,
+          warn: false,
+        });
       };
 
       const onLevelSwitched = (_event: string, data: unknown) => {
@@ -405,8 +490,15 @@ export function usePlayerTelemetry(
       const fragKey = (value: Record<string, unknown>) => {
         const frag = asRecord(value.frag) ?? {};
         const url = asString(frag.url);
-        const sn = asNumber(frag.sn);
-        return { key: url || `sn-${sn ?? 'unknown'}`, sn, level: asNumber(frag.level) };
+        const rawSn = frag.sn;
+        const isInit = rawSn === 'initSegment';
+        const sn = asNumber(rawSn);
+        return {
+          kind: isInit ? 'init' : 'frag',
+          key: url || `sn-${rawSn ?? 'unknown'}`,
+          sn,
+          level: asNumber(frag.level),
+        };
       };
 
       const onFragLoading = (_event: string, data: unknown) => {
@@ -422,7 +514,7 @@ export function usePlayerTelemetry(
         const value = record(data);
         const frag = asRecord(value.frag) ?? {};
         const url = asString(frag.url);
-        const { key, sn, level } = fragKey(value);
+        const { kind, key, sn, level } = fragKey(value);
         const loading = loadingRef.current.get(key);
         loadingRef.current.delete(key);
         const durationMs = loading
@@ -437,7 +529,7 @@ export function usePlayerTelemetry(
         const bytes = loaded > 0 ? loaded : payloadBytes;
         accumRef.current.bytes += bytes;
         addNetwork({
-          kind: 'frag',
+          kind,
           status: 200,
           url,
           durationMs: round1(durationMs),
@@ -453,7 +545,7 @@ export function usePlayerTelemetry(
         const value = record(data);
         const frag = asRecord(value.frag) ?? {};
         const url = asString(frag.url);
-        const { key, sn, level } = fragKey(value);
+        const { kind, key, sn, level } = fragKey(value);
         const loading = loadingRef.current.get(key);
         loadingRef.current.delete(key);
         const durationMs = loading
@@ -464,7 +556,7 @@ export function usePlayerTelemetry(
         const detail = asString(value.details) || 'fragLoadError';
         accumRef.current.failedRequests += 1;
         addNetwork({
-          kind: 'frag',
+          kind,
           status,
           url,
           durationMs: round1(durationMs),
@@ -475,6 +567,43 @@ export function usePlayerTelemetry(
           error: detail,
         });
         addLog('warn', `切片加载失败 ${detail}`);
+      };
+
+      const onKeyLoading = (_event: string, data: unknown) => {
+        if (!active) return;
+        const value = record(data);
+        const uri = keyUriOf(value);
+        if (uri === '') return;
+        loadingRef.current.set(`key:${uri}`, { at: performance.now() });
+        accumRef.current.requests += 1;
+      };
+
+      const onKeyLoaded = (_event: string, data: unknown) => {
+        if (!active) return;
+        const value = record(data);
+        const uri = keyUriOf(value);
+        if (uri === '') return;
+        const loading = loadingRef.current.get(`key:${uri}`);
+        loadingRef.current.delete(`key:${uri}`);
+        const durationMs = loading
+          ? Math.max(0, performance.now() - loading.at)
+          : 0;
+        const keyInfo = asRecord(value.keyInfo) ?? {};
+        const decrypt = asRecord(keyInfo.decryptdata) ?? {};
+        const key = decrypt.key;
+        const bytes =
+          key && typeof key === 'object' && 'byteLength' in key
+            ? asNumber((key as { byteLength?: unknown }).byteLength) ?? 0
+            : 0;
+        accumRef.current.bytes += bytes;
+        addNetwork({
+          kind: 'key',
+          status: 200,
+          url: uri,
+          durationMs: round1(durationMs),
+          bytes,
+          warn: false,
+        });
       };
 
       const onError = (_event: string, data: unknown) => {
@@ -501,10 +630,14 @@ export function usePlayerTelemetry(
       listeners = [
         [EVENTS.manifestLoaded, onManifestLoaded],
         [EVENTS.levelLoaded, onLevelLoaded],
+        [EVENTS.audioTrackLoaded, onTrackLoaded],
+        [EVENTS.subtitleTrackLoaded, onTrackLoaded],
         [EVENTS.levelSwitched, onLevelSwitched],
         [EVENTS.fragLoading, onFragLoading],
         [EVENTS.fragLoaded, onFragLoaded],
         [EVENTS.fragLoadError, onFragLoadError],
+        [EVENTS.keyLoading, onKeyLoading],
+        [EVENTS.keyLoaded, onKeyLoaded],
         [EVENTS.error, onError],
       ];
       if (typeof next.on === 'function') {

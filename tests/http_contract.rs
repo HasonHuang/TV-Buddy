@@ -6,7 +6,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -101,6 +101,8 @@ const DASH_MULTI_MPD: &str = r#"<?xml version="1.0"?>
 
 /// 多轨预览 MPD 命中次数。
 static MULTI_MPD_HITS: AtomicUsize = AtomicUsize::new(0);
+/// 预览重抓 MPD 是否失败。
+static PREVIEW_MPD_FAIL: AtomicBool = AtomicBool::new(false);
 
 /// 伪 DASH 清单：两条相对 BaseURL，第一条固定失败，用于验证 URL 池回退。
 const POOL_MPD: &str = r#"<?xml version="1.0"?>
@@ -410,6 +412,16 @@ async fn upstream_file(
         return (
             StatusCode::TEMPORARY_REDIRECT,
             [(header::LOCATION, "/proxy/jump-master/live.m3u8")],
+        )
+            .into_response();
+    }
+    if path == "dash/flaky.mpd" {
+        if PREVIEW_MPD_FAIL.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
+        }
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MPD.as_bytes(),
         )
             .into_response();
     }
@@ -7738,7 +7750,7 @@ async fn preview_dash_master_keeps_static_segments_and_forwards_headers() {
         .await
         .expect("主清单");
     assert!(
-        master.contains("/api/play/preview/sid1/video_720p/index.txt"),
+        master.contains("/api/preview/sid1/media/video_720p/index.txt"),
         "{master}"
     );
     let response = fixture
@@ -7758,13 +7770,13 @@ async fn preview_dash_master_keeps_static_segments_and_forwards_headers() {
     let media = String::from_utf8_lossy(&media);
     // 静态 MPD 不做直播窗口截断：keep_seconds=2 仍保留全部 4 段。
     assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
-    assert!(media.contains("/media/preview/sid1/video_720p/"), "{media}");
+    assert!(media.contains("/api/preview/sid1/media/video_720p/"), "{media}");
     let segment = media
         .lines()
-        .find(|line| !line.starts_with('#') && line.contains("/media/preview/sid1/video_720p/"))
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/sid1/media/video_720p/"))
         .expect("切片地址");
     let rest = segment
-        .split("/media/preview/sid1/")
+        .split("/api/preview/sid1/media/")
         .nth(1)
         .expect("切片路径");
     let response = fixture
@@ -12508,7 +12520,7 @@ async fn preview_session_requires_admin() {
     assert_eq!(body["note"], json!("临时预览，不修改配置"));
     assert_eq!(
         body["play_url"],
-        json!(format!("{}/api/play/preview/{id}.m3u8", fixture.base))
+        json!(format!("{}/api/preview/{id}.m3u8", fixture.base))
     );
 }
 
@@ -12534,11 +12546,11 @@ async fn preview_hls_rewrites_playlist_and_proxies_segments() {
     let root = response.text().await.expect("正文");
     assert!(root.contains("# x-token=abc123"), "{root}");
     assert!(
-        root.contains(&format!("/api/play/preview/{id}/item/")),
+        root.contains(&format!("/api/preview/{id}/item/")),
         "{root}"
     );
     assert!(!root.contains("seg1.ts"), "{root}");
-    let item = first_preview_line(&root, "/api/play/preview/");
+    let item = first_preview_line(&root, "/api/preview/");
     let item_url = if item.starts_with("http") {
         item
     } else {
@@ -12567,7 +12579,7 @@ async fn preview_hls_rewrites_playlist_and_proxies_segments() {
         .await
         .expect("主清单正文");
     assert!(root.contains("/item/"), "{root}");
-    let variant = first_preview_line(&root, "/api/play/preview/");
+    let variant = first_preview_line(&root, "/api/preview/");
     let variant_url = if variant.starts_with("http") {
         variant
     } else {
@@ -12582,7 +12594,7 @@ async fn preview_hls_rewrites_playlist_and_proxies_segments() {
         .text()
         .await
         .expect("变体正文");
-    let segment = first_preview_line(&variant_body, "/api/play/preview/");
+    let segment = first_preview_line(&variant_body, "/api/preview/");
     let segment_url = if segment.starts_with("http") {
         segment
     } else {
@@ -12640,12 +12652,12 @@ async fn preview_dash_playlist_and_segments_work() {
         .await
         .expect("主清单正文");
     assert!(
-        root.contains(&format!("/api/play/preview/{id}/video_720p/index.txt")),
+        root.contains(&format!("/api/preview/{id}/media/video_720p/index.txt")),
         "{root}"
     );
     let media_line = root
         .lines()
-        .find(|line| line.contains(&format!("/api/play/preview/{id}/video_720p/index.txt")))
+        .find(|line| line.contains(&format!("/api/preview/{id}/media/video_720p/index.txt")))
         .expect("媒体清单地址");
     let media_url = if media_line.starts_with("http") {
         media_line.to_string()
@@ -12662,7 +12674,7 @@ async fn preview_dash_playlist_and_segments_work() {
         .await
         .expect("媒体清单正文");
     assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
-    let segment = first_preview_line(&media, &format!("/media/preview/{id}/video_720p/"));
+    let segment = first_preview_line(&media, &format!("/api/preview/{id}/media/video_720p/"));
     let segment_url = if segment.starts_with("http") {
         segment
     } else {
@@ -12697,7 +12709,7 @@ async fn preview_direct_streams_bytes_and_range() {
     let play_url = body["play_url"].as_str().expect("播放地址");
     assert_eq!(
         play_url,
-        format!("{}/api/play/preview/{id}/direct", fixture.base)
+        format!("{}/api/preview/{id}/direct", fixture.base)
     );
     let response = fixture.client.get(play_url).send().await.expect("直链");
     assert_eq!(response.status(), StatusCode::OK);
@@ -12816,7 +12828,7 @@ async fn preview_validates_targets_and_session_limit() {
     let unknown = "0".repeat(64);
     let response = fixture
         .client
-        .get(format!("{}/api/play/preview/{unknown}.m3u8", fixture.base))
+        .get(format!("{}/api/preview/{unknown}.m3u8", fixture.base))
         .send()
         .await
         .expect("未知会话");
@@ -12844,6 +12856,26 @@ async fn preview_validates_targets_and_session_limit() {
 }
 
 #[tokio::test]
+async fn group_id_preview_keeps_normal_playback() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"preview","name":"预览组","mode":"proxy","access":"open","channels":[{"id":"c1","name":"普通频道","url":"{upstream}/live.m3u8"}]}]}"#,
+    )
+    .await;
+    let response = fetch(
+        &fixture,
+        &format!("/api/play/preview/c1.m3u8?token={}", fixture.token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("读清单");
+    assert!(body.contains("#EXTM3U"), "{body}");
+    assert!(
+        body.contains("/media/preview/c1/"),
+        "普通频道仍应生成本地切片地址：{body}"
+    );
+}
+
+#[tokio::test]
 async fn preview_channel_rejects_missing_or_non_http_url() {
     let fixture = fixture_with_extra(
         r#"{"groups":[{"id":"v","name":"校验组","mode":"proxy","access":"open","channels":[{"id":"empty","name":"空地址","url":""},{"id":"ftp","name":"FTP","url":"ftp://example.com/a.m3u8"}]}]}"#,
@@ -12860,6 +12892,37 @@ async fn preview_channel_rejects_missing_or_non_http_url() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{cid} → {body}");
         assert_eq!(body["reason"], json!(reason), "{cid} → {body}");
     }
+}
+
+#[tokio::test]
+async fn preview_dash_refetch_failure_returns_502() {
+    let fixture = fixture_with_extra(
+        r#"{"cache":{"dash":{"retry_max":0,"retry_initial_ms":1}}}"#,
+    )
+    .await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/dash/flaky.mpd", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("会话 ID").to_string();
+
+    PREVIEW_MPD_FAIL.store(true, Ordering::SeqCst);
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/preview/{id}/media/video_720p/stale.m4s",
+            fixture.base
+        ))
+        .send()
+        .await
+        .expect("媒体清单请求");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
 }
 
 #[tokio::test]
@@ -12880,11 +12943,11 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
         .await
         .expect("主清单");
     assert!(
-        master.contains("/api/play/preview/multi/video_720p/index.txt"),
+        master.contains("/api/preview/multi/media/video_720p/index.txt"),
         "{master}"
     );
     assert!(
-        master.contains("/api/play/preview/multi/audio-zh/index.txt"),
+        master.contains("/api/preview/multi/media/audio-zh/index.txt"),
         "{master}"
     );
 
@@ -12905,9 +12968,9 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
     let video_playlist = String::from_utf8_lossy(&video_playlist);
     let video_segment = video_playlist
         .lines()
-        .find(|line| !line.starts_with('#') && line.contains("/media/preview/multi/video_720p/"))
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/multi/media/video_720p/"))
         .expect("视频切片地址")
-        .split("/media/preview/multi/")
+        .split("/api/preview/multi/media/")
         .nth(1)
         .expect("视频切片路径")
         .to_string();
@@ -12924,9 +12987,9 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
     let audio_playlist = String::from_utf8_lossy(&audio_playlist);
     let audio_segment = audio_playlist
         .lines()
-        .find(|line| !line.starts_with('#') && line.contains("/media/preview/multi/audio-zh/"))
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/multi/media/audio-zh/"))
         .expect("音频切片地址")
-        .split("/media/preview/multi/")
+        .split("/api/preview/multi/media/")
         .nth(1)
         .expect("音频切片路径")
         .to_string();
@@ -12984,7 +13047,7 @@ async fn preview_dash_falls_back_to_next_base_url() {
         .await
         .expect("主清单");
     assert!(
-        master.contains("/api/play/preview/pool/video_720p/index.txt"),
+        master.contains("/api/preview/pool/media/video_720p/index.txt"),
         "{master}"
     );
 
@@ -13000,9 +13063,9 @@ async fn preview_dash_falls_back_to_next_base_url() {
     let media = String::from_utf8_lossy(&media);
     let segment = media
         .lines()
-        .find(|line| !line.starts_with('#') && line.contains("/media/preview/pool/video_720p/"))
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/pool/media/video_720p/"))
         .expect("切片地址")
-        .split("/media/preview/pool/")
+        .split("/api/preview/pool/media/")
         .nth(1)
         .expect("切片路径")
         .to_string();

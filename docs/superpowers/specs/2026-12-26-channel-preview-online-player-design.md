@@ -99,7 +99,7 @@ Content-Type: application/json
 ```json
 {
   "id": "ps_...",
-  "play_url": "http://host/api/play/preview/ps_.../index.m3u8",
+  "play_url": "http://host/api/preview/<sid>.m3u8",
   "protocol": "hls",            // "hls" 或 "native"
   "expires_at": 1798270000,
   "note": "临时预览，不修改配置"
@@ -108,6 +108,7 @@ Content-Type: application/json
 
 约定：
 
+- 预览播放统一挂在独立前缀 `/api/preview/` 下，不占用 `/api/play/:gid` 与 `/media/:gid`，避免与分组 ID 冲突。
 - 仅管理员可调用。普通用户调用返回 `403`。
 - 只允许 `http` 与 `https` 地址。
 - `url` 指向 MPD 时，服务端临时转成 HLS。指向 HLS 时，服务端临时代理清单与切片。指向普通媒体文件时，服务端代理字节，返回 `protocol: "native"`。

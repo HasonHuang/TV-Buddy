@@ -442,7 +442,7 @@ impl Manager {
         let (xml, final_url) = fetch_mpd_preview(state, &config, &dash).await?;
         let presentation = dash::parse_presentation(&xml, &final_url)
             .map_err(|error| format!("MPD 解析失败: {error:#}"))?;
-        let body = render_master(&presentation, "preview", sid, self_base, "");
+        let body = render_master_with(&presentation, "preview", sid, self_base, "", true);
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         preview.retain(|_, session| {
@@ -506,6 +506,7 @@ impl Manager {
                 &presentation,
                 stream,
                 MediaOptions {
+                preview: true,
                     gid: "preview",
                     cid: sid,
                     self_base,
@@ -543,43 +544,56 @@ impl Manager {
 
         let mut entry = self.preview_entry(sid, rest);
         if entry.is_none() {
-            if let Ok((xml, final_url)) = fetch_mpd_preview(state, &config, &dash).await {
-                if let Ok(presentation) = dash::parse_presentation(&xml, &final_url) {
-                    let formats = disguise_formats(state);
-                    let window = if presentation.is_live {
-                        preview_window(config.keep_seconds, dash.playlist_min_secs)
-                    } else {
-                        0
-                    };
-                    let start_offset = if presentation.is_live {
-                        dash.start_time_offset_secs.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let mut entries = Vec::new();
-                    for (index, stream) in presentation.streams.iter().enumerate() {
-                        let rendered = render_media(
-                            &presentation,
-                            stream,
-                            MediaOptions {
-                                gid: "preview",
-                                cid: sid,
-                                self_base,
-                                slice: "",
-                                keep_seconds: window,
-                                pool_size: 1,
-                                formats: &formats,
-                                track_index: index,
-                                start_offset,
-                                publish_delay_secs: dash.publish_delay_secs,
-                                fetch_extra_segments: dash.fetch_extra_segments,
-                            },
-                        );
-                        entries.extend(rendered.entries);
-                    }
-                    self.preview_set_entries(sid, entries);
+            let (xml, final_url) = match fetch_mpd_preview(state, &config, &dash).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH 重新抓取 MPD 失败");
+                    state.stats.record_upstream_failure();
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
                 }
+            };
+            let presentation = match dash::parse_presentation(&xml, &final_url) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH 重新解析 MPD 失败");
+                    state.stats.record_upstream_failure();
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
+                }
+            };
+            let formats = disguise_formats(state);
+            let window = if presentation.is_live {
+                preview_window(config.keep_seconds, dash.playlist_min_secs)
+            } else {
+                0
+            };
+            let start_offset = if presentation.is_live {
+                dash.start_time_offset_secs.max(0.0)
+            } else {
+                0.0
+            };
+            let mut entries = Vec::new();
+            for (index, stream) in presentation.streams.iter().enumerate() {
+                let rendered = render_media(
+                    &presentation,
+                    stream,
+                    MediaOptions {
+                        preview: true,
+                        gid: "preview",
+                        cid: sid,
+                        self_base,
+                        slice: "",
+                        keep_seconds: window,
+                        pool_size: 1,
+                        formats: &formats,
+                        track_index: index,
+                        start_offset,
+                        publish_delay_secs: dash.publish_delay_secs,
+                        fetch_extra_segments: dash.fetch_extra_segments,
+                    },
+                );
+                entries.extend(rendered.entries);
             }
+            self.preview_set_entries(sid, entries);
             entry = self.preview_entry(sid, rest);
         }
         let Some(entry) = entry else {
@@ -758,6 +772,7 @@ impl Manager {
                 &presentation,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid,
                     cid,
                     self_base,
@@ -814,6 +829,7 @@ impl Manager {
                             &presentation,
                             stream,
                             MediaOptions {
+                            preview: false,
                                 gid,
                                 cid,
                                 self_base,
@@ -937,6 +953,24 @@ pub fn render_master(
     self_base: &str,
     slice: &str,
 ) -> String {
+    render_master_with(presentation, gid, cid, self_base, slice, false)
+}
+
+fn render_master_with(
+    presentation: &Presentation,
+    gid: &str,
+    cid: &str,
+    self_base: &str,
+    slice: &str,
+    preview: bool,
+) -> String {
+    let stream_url = |stream: &Stream| {
+        if preview {
+            preview_media_url(self_base, cid, &format!("{}/index.txt", stream.name))
+        } else {
+            media_url(self_base, gid, cid, &stream.name, slice)
+        }
+    };
     let audio: Vec<&Stream> = presentation
         .streams
         .iter()
@@ -960,7 +994,7 @@ pub fn render_master(
         }
         body.push_str(&format!(
             ",URI=\"{}\"\n",
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
     for (index, stream) in text.iter().enumerate() {
@@ -969,7 +1003,7 @@ pub fn render_master(
             escape(stream.lang.as_deref().unwrap_or("und")),
             escape(&audio_label(stream)),
             if index == 0 { "YES" } else { "NO" },
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
 
@@ -1016,7 +1050,7 @@ pub fn render_master(
         body.push_str(&format!(
             "#EXT-X-STREAM-INF:{}\n{}\n",
             attrs.join(","),
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
     body
@@ -1024,6 +1058,8 @@ pub fn render_master(
 
 /// 媒体清单渲染参数。
 struct MediaOptions<'a> {
+    /// 预览模式：媒体地址改用 `/api/preview/{sid}/media/...`。
+    preview: bool,
     gid: &'a str,
     cid: &'a str,
     self_base: &'a str,
@@ -1045,6 +1081,7 @@ fn render_media(
     options: MediaOptions<'_>,
 ) -> RenderedMedia {
     let MediaOptions {
+        preview,
         gid,
         cid,
         self_base,
@@ -1109,7 +1146,7 @@ fn render_media(
         ));
         body.push_str(&format!(
             "#EXT-X-MAP:URI=\"{}\"\n",
-            media_file_url(self_base, gid, cid, &path, slice)
+            media_file_url_for(preview, self_base, gid, cid, &path, slice)
         ));
     }
     for (index, segment) in picked.iter().enumerate() {
@@ -1134,7 +1171,7 @@ fn render_media(
         body.push_str(&format!(
             "#EXTINF:{:.6},\n{}\n",
             segment.duration.max(0.001),
-            media_file_url(self_base, gid, cid, &path, slice)
+            media_file_url_for(preview, self_base, gid, cid, &path, slice)
         ));
     }
     if !is_live {
@@ -1261,8 +1298,32 @@ fn short_hash(url: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+/// 预览媒体地址：统一挂在 `/api/preview/{sid}/media/...` 下。
+fn preview_media_url(self_base: &str, sid: &str, rest: &str) -> String {
+    format!(
+        "{}/api/preview/{sid}/media/{}",
+        self_base.trim_end_matches('/'),
+        rest.trim_start_matches('/')
+    )
+}
+
 fn media_url(self_base: &str, gid: &str, cid: &str, track: &str, slice: &str) -> String {
     crate::paths::play_url(self_base, gid, cid, slice, &format!("{track}/index.txt"))
+}
+
+fn media_file_url_for(
+    preview: bool,
+    self_base: &str,
+    gid: &str,
+    cid: &str,
+    rest: &str,
+    slice: &str,
+) -> String {
+    if preview {
+        preview_media_url(self_base, cid, rest)
+    } else {
+        media_file_url(self_base, gid, cid, rest, slice)
+    }
 }
 
 fn media_file_url(self_base: &str, gid: &str, cid: &str, rest: &str, slice: &str) -> String {
@@ -1574,6 +1635,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1603,6 +1665,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1648,6 +1711,7 @@ mod tests {
                 &presentation,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "http://self",
@@ -1699,6 +1763,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1740,6 +1805,7 @@ mod tests {
                 &p,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "",
@@ -2019,6 +2085,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -2045,6 +2112,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -2079,6 +2147,7 @@ mod tests {
             &live,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",

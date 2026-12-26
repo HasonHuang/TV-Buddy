@@ -169,7 +169,7 @@ pub async fn create_session(
     let meta = match state
         .preview
         .create_with(kind, Some(target.clone()), hls_state, |id| {
-            format!("{base}/api/play/preview/{id}{suffix}")
+            format!("{base}/api/preview/{id}{suffix}")
         }) {
         Ok(meta) => meta,
         Err(CreateError::Limit) => {
@@ -292,7 +292,7 @@ async fn dash_master(
         .map_err(|_| upstream_error())
 }
 
-/// `GET /api/play/preview/:file`：根清单（`{sid}.m3u8`）。
+/// `GET /api/preview/:file`：根清单（`{sid}.m3u8`）。
 pub async fn play_root(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -327,7 +327,7 @@ fn range_header(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-/// `GET /api/play/preview/:sid/*rest`：预览子路径。
+/// `GET /api/preview/:sid/*rest`：预览子路径。
 pub async fn play_rest(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -351,55 +351,22 @@ pub async fn play_rest(
                 Err(error) => hls_error_response(error),
             }
         }
-        SessionKind::Dash => match state
-            .dash_hls
-            .preview_serve(&state, &sid, rest, &self_base)
-            .await
-        {
-            Some(response) => response,
-            None => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
-        },
+        SessionKind::Dash => {
+            let rest = rest.strip_prefix("media/").unwrap_or(rest);
+            match state
+                .dash_hls
+                .preview_serve(&state, &sid, rest, &self_base)
+                .await
+            {
+                Some(response) => response,
+                None => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
+            }
+        }
         SessionKind::Native => {
             if rest != "direct" {
                 return preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在");
             }
-            native::stream_direct(&state, &session, range_header(&headers)).await
+            native::stream_direct(&session, range_header(&headers)).await
         }
-    }
-}
-
-/// `GET /media/preview/:sid/*rest`：预览媒体路径。
-pub async fn media_rest(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path((sid, rest)): Path<(String, String)>,
-) -> Response {
-    let rest = rest.trim_start_matches('/');
-    if !valid_sid(&sid) {
-        return session_not_found();
-    }
-    let Some(session) = state.preview.get(&sid) else {
-        return session_not_found();
-    };
-    let self_base = base_url(&headers);
-    match session.kind {
-        SessionKind::Dash => match state
-            .dash_hls
-            .preview_serve(&state, &sid, rest, &self_base)
-            .await
-        {
-            Some(response) => response,
-            None => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
-        },
-        SessionKind::Hls => {
-            let Some(file) = rest.strip_prefix("item/") else {
-                return preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在");
-            };
-            match hls::fetch_item(&state, &session, file, &self_base).await {
-                Ok(result) => body_response(result.content_type, result.body),
-                Err(error) => hls_error_response(error),
-            }
-        }
-        SessionKind::Native => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
     }
 }

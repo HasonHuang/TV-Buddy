@@ -82,6 +82,7 @@
   /* 圆角与阴影：卡片 12 px，控件 8 px。 */
   --radius: 16px;
   --radius-sm: 9px;
+  --radius-pill: 999px;
   --ring: rgba(47, 91, 255, 0.18);
   /* 全站控件同高：输入框、下拉、按钮共用。 */
   --control-h: 34px;
@@ -175,6 +176,7 @@
   --kpi-amber: rgba(255, 195, 77, 0.09);
 
   --ring: rgba(127, 160, 255, 0.3);
+  --radius-pill: 999px;
 
   --shadow: none;
   --shadow-xs: none;
@@ -1879,7 +1881,8 @@ a.compact {
  * 用透明度隐藏，保留布局占位，避免悬停时行宽跳动。
  * 不要用 display:none / visibility:hidden：键盘无法聚焦。 */
 .group-head .sort-group,
-.ch-ops .sort-group {
+.ch-ops .sort-group,
+.ch-ops .preview-trigger {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s ease;
@@ -1888,14 +1891,17 @@ a.compact {
 .group-head:hover .sort-group,
 .group-head:focus-within .sort-group,
 .ch-row:hover .sort-group,
-.ch-row:focus-within .sort-group {
+.ch-row:focus-within .sort-group,
+.ch-row:hover .preview-trigger,
+.ch-row:focus-within .preview-trigger {
   opacity: 1;
   pointer-events: auto;
 }
 
 @media (hover: none), (any-pointer: coarse) {
   .group-head .sort-group,
-  .ch-ops .sort-group {
+  .ch-ops .sort-group,
+  .ch-ops .preview-trigger {
     opacity: 1;
     pointer-events: auto;
   }
@@ -1903,7 +1909,8 @@ a.compact {
 
 @media (prefers-reduced-motion: reduce) {
   .group-head .sort-group,
-  .ch-ops .sort-group {
+  .ch-ops .sort-group,
+  .ch-ops .preview-trigger {
     transition: none;
   }
 }
@@ -8400,7 +8407,7 @@ input[type='checkbox']:indeterminate {
 .player-status-dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
   background: var(--text3);
 }
 
@@ -8449,7 +8456,7 @@ input[type='checkbox']:indeterminate {
 
 .debug-tab {
   flex: none;
-  height: 34px;
+  height: var(--control-h);
   padding: 0 10px;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -8485,7 +8492,7 @@ input[type='checkbox']:indeterminate {
   width: 14px;
   height: 14px;
   margin-left: 4px;
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
   background: var(--warn-weak);
   color: var(--warn-text);
   font-size: 10px;
@@ -8690,7 +8697,7 @@ input[type='checkbox']:indeterminate {
 
 .debug-log-level {
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--panel-3);
   color: var(--text2);
   font-size: 10.5px;

@@ -210,6 +210,8 @@ export function useTopmostEscape(
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      // 全屏时由浏览器先退出全屏，不关闭弹窗。
+      if (document.fullscreenElement) return;
       if (!isTopmostOverlay(overlay.current)) return;
       onClose();
     };

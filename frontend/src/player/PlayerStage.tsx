@@ -1,6 +1,7 @@
 /** 播放舞台：懒加载播放器、状态条、错误卡片与调试面板。 */
 
 import {
+  Component,
   Suspense,
   lazy,
   useCallback,
@@ -19,6 +20,28 @@ import type { HlsJsAdapter } from '@videojs/react/media/hlsjs-video';
 import { usePlayerTelemetry } from './telemetry';
 
 const PlayerSurface = lazy(() => import('./PlayerSurface'));
+
+class PlayerSurfaceBoundary extends Component<
+  { onError: (message: string) => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    const detail = error instanceof Error ? error.message : '';
+    this.props.onError(
+      detail ? `播放器模块加载失败：${detail}` : '播放器模块加载失败',
+    );
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
 
 export type PlayerStageProps = {
   session: PreviewSession | null;
@@ -158,15 +181,17 @@ function StageBody({
       <div
         className={`player-surface-wrap${snapshot.isLive ? ' is-live' : ''}`}
       >
-        <Suspense fallback={<DelayedLoading text="加载播放器…" />}>
-          <PlayerSurface
-            playUrl={session.playUrl}
-            protocol={session.protocol}
-            onAdapter={onAdapter}
-            onVideo={onVideo}
-            onError={onSurfaceError}
-          />
-        </Suspense>
+        <PlayerSurfaceBoundary onError={onSurfaceError}>
+          <Suspense fallback={<DelayedLoading text="加载播放器…" />}>
+            <PlayerSurface
+              playUrl={session.playUrl}
+              protocol={session.protocol}
+              onAdapter={onAdapter}
+              onVideo={onVideo}
+              onError={onSurfaceError}
+            />
+          </Suspense>
+        </PlayerSurfaceBoundary>
         {failure && classified ? (
           <div className="player-error" role="alert">
             <div className="player-error-card">

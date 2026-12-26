@@ -144,7 +144,7 @@ fn item_url(self_base: &str, sid: &str, absolute: &str) -> (String, String, Stri
         .map(|url| item_ext(&url))
         .unwrap_or_else(|| "bin".to_string());
     let url = format!(
-        "{}/api/play/preview/{sid}/item/{suffix}.{ext}",
+        "{}/api/preview/{sid}/item/{suffix}.{ext}",
         self_base.trim_end_matches('/')
     );
     (suffix, url, String::new())
@@ -211,6 +211,7 @@ pub fn rewrite_playlist(
     self_base: &str,
     sid: &str,
 ) -> (String, Vec<(String, String)>) {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let mut mappings = Vec::new();
     let mut out = String::with_capacity(body.len() + 256);
     for (index, line) in body.lines().enumerate() {
@@ -400,7 +401,7 @@ mod tests {
             "abc",
         );
         assert!(
-            out.contains("http://self/api/play/preview/abc/item/"),
+            out.contains("http://self/api/preview/abc/item/"),
             "{out}"
         );
         assert!(!out.contains("URI=\"init.mp4\""), "{out}");
@@ -427,7 +428,7 @@ mod tests {
             "http://self",
             "sid1",
         );
-        assert!(out.contains("/api/play/preview/sid1/item/"), "{out}");
+        assert!(out.contains("/api/preview/sid1/item/"), "{out}");
         assert!(out.contains("TYPE=AUDIO,GROUP-ID=\"a\""), "{out}");
         assert_eq!(items.len(), 2);
         assert!(items
@@ -436,6 +437,21 @@ mod tests {
         assert!(items
             .iter()
             .any(|(_, url)| url == "https://cdn.example/live/audio/index.m3u8"));
+    }
+
+    #[test]
+    fn rewrites_utf8_bom_manifest_without_touching_header() {
+        let body = "\u{feff}#EXTM3U\n#EXTINF:4.0,\nseg-1.ts\n";
+        let (out, items) = rewrite_playlist(
+            body,
+            "https://cdn.example/live/index.m3u8",
+            "http://self",
+            "sid1",
+        );
+        assert!(out.starts_with("#EXTM3U\n"), "{out}");
+        assert!(!out.contains('\u{feff}'), "{out}");
+        assert!(out.contains("http://self/api/preview/sid1/item/"), "{out}");
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

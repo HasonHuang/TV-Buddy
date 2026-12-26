@@ -47,7 +47,7 @@ impl Session {
         *self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 }

@@ -74,6 +74,8 @@ function networkKindLabel(kind: string): string {
       return '清单';
     case 'level':
       return '媒体清单';
+    case 'key':
+      return '密钥';
     default:
       return kind;
   }

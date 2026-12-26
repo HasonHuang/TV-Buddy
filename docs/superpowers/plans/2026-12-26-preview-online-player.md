@@ -109,7 +109,7 @@
 - `classify_manifest`: `#EXTM3U` 开头（允许 BOM/空白）→ `Hls`；`<MPD` 根元素文本 → `Dash`；其余 → `Direct`。
 - `rewrite_playlist` 必须：
   1. 相对 URI 先对 `base_url`（响应最终地址）`Url::join`。
-  2. 普通行（非 `#`）改为 `{self_base}/api/play/preview/{sid}/item/{key}.{ext}`；`ext` 取路径后缀，缺省 `bin`。
+  2. 普通行（非 `#`）改为 `{self_base}/api/preview/{sid}/item/{key}.{ext}`；`ext` 取路径后缀，缺省 `bin`。
   3. 标签里的 `URI="..."`（`#EXT-X-MEDIA`、`#EXT-X-MAP`、`#EXT-X-KEY`、`#EXT-X-I-FRAME-STREAM-INF`、`#EXT-X-SESSION-KEY`）同样改写为 `/item/{key}.{ext}`；保留标签其他属性与引号。
   4. 注释与 `#EXTINF` 等非 URI 标签原样保留。
   5. 不依赖请求前 URL；测试用重定向后的 `base_url` 与相对 `sub/seg.ts` 断言得到最终目录下的地址。
@@ -143,7 +143,7 @@
 **实现要求：**
 - 预览会话使用固定 `keep_seconds = min(30, cfg.keep_seconds.max(1))` 或调用方传值；固定 `pool = 1`（避免多 BaseURL 探测与额外请求）；静态 MPD 保留全部分段（`render_media` 对 `!is_live` 不截断窗口，作为本任务测试，写失败测试先覆盖）。
 - 新增内部取数辅助 `fetch_text(state, gid, cid, url)` / `fetch_bytes(state, gid, cid, url)` 的预览分支：普通会话继续调用 `stream::fetch_with_url`/`stream::fetch_bytes`；预览会话用 `state.client_for_proxy(&proxy)` 或 `state.http` 发请求并附加 `headers`。
-- `preview_master` 输出的本地 URL 使用 `gid = "preview"`、`cid = sid`，因此生成地址为 `/media/preview/{sid}/...` 与 `/api/play/preview/{sid}/...`；`preview_serve` 用同一 `gid/cid` 读取会话。
+- `preview_master` 输出的本地 URL 统一使用 `/api/preview/{sid}/media/...`；`preview_serve` 读取对应会话条目。
 - 行为测试：`DASH_MPD` 与 `POOL_MPD` 普通模式行为不变；新测试驱动 `preview_master` + `preview_serve` 断言视频/音频轨道媒体清单、init 与切片字节正确；静态 MPD（`DASH_BASE_MPD` 或 `bbb_30fps` 简化夹具）媒体清单包含全部分段且无 `#EXT-X-MEDIA-SEQUENCE` 截断。
 
 **Steps:**
@@ -193,18 +193,17 @@
   - `POST /api/panel/play/session`
     - 需要 `PanelUser` 且 `is_admin`，否则 `403`。
     - 请求 JSON：`{"target":{"type":"channel","gid":"g1","cid":"c1"}}` 或 `{"target":{"type":"url","url":"https://...","source_id":"s1","headers":{"X-A":"1"}}}`（`source_id`、`headers` 可选）。
-    - 响应 `200` JSON：`{"id":"<32hex>","play_url":"<self_base>/api/play/preview/<id>.m3u8","protocol":"hls"|"native","expires_at":<unix秒>,"note":"临时预览，不修改配置"}`；直链媒体 `play_url` 为 `<self_base>/api/play/preview/<id>/direct`。
+    - 响应 `200` JSON：`{"id":"<32hex>","play_url":"<self_base>/api/preview/<id>.m3u8","protocol":"hls"|"native","expires_at":<unix秒>,"note":"临时预览，不修改配置"}`；直链媒体 `play_url` 为 `<self_base>/api/preview/<id>/direct`。
     - 错误 JSON：`{"error":<消息>,"reason":"<snake_case>"}`；状态码：`400` 非法目标/归档、`403` 非管理员、`404` 频道或源不存在、`429` 会话超限、`502` 上游抓取失败。
     - 上游抓取预检：发 GET 请求（带 headers/proxy、跟随重定向），按 `classify_manifest` 决定 HLS/DASH/Direct；超时 15 秒；响应正文读取上限 4 MiB 用于分类；分类后 HLS 保存根 URL 与 headers。
   - `DELETE /api/panel/play/session/:id`：管理员；存在返回 `200 {"ok":true}`，不存在返回 `404 {"error":"会话不存在","reason":"not_found"}`。
-  - `GET /api/play/preview/:file`：解析 `{sid}.m3u8`；HLS 返回改写后的根清单，DASH 返回 `preview_master`；未知会话 `404`。
-  - `GET /api/play/preview/:sid/*rest`：HLS `item/<key>.<ext>` 返回改写后的子清单或字节；DASH 交给 `preview_serve`；`direct` 交给 `stream_direct`；其余 `404`。
-  - `GET /media/preview/:sid/*rest`：交给 DASH `preview_serve`；HLS 若返回 media 路径也走 item 逻辑；未知 `404`。
+  - `GET /api/preview/:file`：解析 `{sid}.m3u8`；HLS 返回改写后的根清单，DASH 返回 `preview_master`；未知会话 `404`。
+  - `GET /api/preview/:sid/*rest`：HLS `item/<key>.<ext>` 返回改写后的子清单或字节；DASH 去掉 `media/` 前缀后交给 `preview_serve`；`direct` 交给 `stream_direct`；其余 `404`。
   - 播放路由不需要面板会话头（同为 capability ID）；`Cache-Control: no-store` 或 DASH 清单现有缓存头；不触发切片签名校验与面板限流中间件。
   - 创建会话成功后所有路由的 `self_base` 使用现有 `self_base(&config, &headers)` 或 `ext::base_url`（保持反向代理一致）。
 - 测试（`tests/http_contract.rs` 新增，复用现有 `fixture_with_extra`、mock 上游）：
   1. 未登录 `401`，普通用户 `403`，管理员 `200`。
-  2. URL 预览 HLS：`POST` → `play_url` 返回改写清单，含 `/api/play/preview/{id}/item/`；跟随变体、媒体清单、切片得到 mock 字节；删除后再次请求 `404`。
+  2. URL 预览 HLS：`POST` → `play_url` 返回改写清单，含 `/api/preview/{id}/item/`；跟随变体、媒体清单、切片得到 mock 字节；删除后再次请求 `404`。
   3. URL 预览 DASH：`{upstream}/dash/live.mpd` → `protocol:"hls"`，主清单含 `video_720p/index.txt`，媒体清单与切片可用。
   4. URL 预览直链：新增 mock `"clip.mp4" => ("video/mp4", b"mp4-bytes")`，响应 `protocol:"native"`，`play_url` GET 返回字节与 `video/mp4`；带 `Range: bytes=0-3` 时 `206` 与 `Content-Range`。
   5. 请求头继承：`target.headers` 含 `X-Token: abc123` 时 mock `live.m3u8` 的注释回显出现在改写清单中；`source_id` 继承 `PlaylistSource.headers`（构造带 `headers:["X-Token: abc123"]` 的源）。

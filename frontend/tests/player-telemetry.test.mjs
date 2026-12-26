@@ -40,12 +40,8 @@ test('redactPlayUrl 覆盖令牌路径、签名路径与查询参数', () => {
     'https://cdn.example/live.m3u8?foo=1&token=***#frag',
   );
   assert.equal(
-    redactPlayUrl('https://tv.example/api/play/preview/0123456789abcdef0123456789abcdef/live.m3u8'),
-    'https://tv.example/api/play/preview/***/live.m3u8',
-  );
-  assert.equal(
-    redactPlayUrl('https://tv.example/media/preview/0123456789abcdef0123456789abcdef/seg.ts'),
-    'https://tv.example/media/preview/***/seg.ts',
+    redactPlayUrl('https://tv.example/api/preview/0123456789abcdef0123456789abcdef/media/video_720p/index.txt'),
+    'https://tv.example/api/preview/***/media/video_720p/index.txt',
   );
 });
 
