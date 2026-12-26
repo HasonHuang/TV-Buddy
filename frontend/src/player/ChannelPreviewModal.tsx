@@ -65,7 +65,12 @@ export function ChannelPreviewModal({
 
   useEffect(() => {
     setCopied(false);
-    if (!request) return;
+    if (!request) {
+      setSession(null);
+      setError(null);
+      setStatus('creating');
+      return;
+    }
     const local = previewRequestIssue(request);
     if (local) {
       setSession(null);

@@ -1,7 +1,7 @@
 //! HLS 预览清单改写与切片代理。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,20 +22,32 @@ pub enum ManifestKind {
 /// 单个会话最多记住的 URI 映射数量。
 pub const MAX_ITEMS: usize = 4096;
 
+#[derive(Default)]
+struct HlsEntries {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
 /// 清单里出现过的 URI 映射：关键词 → 上游绝对地址。
 #[derive(Default)]
 pub struct HlsState {
-    pub items: Mutex<HashMap<String, String>>,
+    items: Mutex<HlsEntries>,
 }
 
 impl HlsState {
     pub fn insert_item(&self, key: String, url: String) {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if items.contains_key(&key) {
-            items.insert(key, url);
-        } else if items.len() < MAX_ITEMS {
-            items.insert(key, url);
+        if let Some(slot) = items.map.get_mut(&key) {
+            *slot = url;
+            return;
         }
+        if items.map.len() >= MAX_ITEMS {
+            if let Some(oldest) = items.order.pop_front() {
+                items.map.remove(&oldest);
+            }
+        }
+        items.order.push_back(key.clone());
+        items.map.insert(key, url);
     }
 
     fn insert_items(&self, pairs: Vec<(String, String)>) {
@@ -48,6 +60,7 @@ impl HlsState {
         self.items
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(key)
             .cloned()
     }
@@ -426,11 +439,16 @@ mod tests {
     }
 
     #[test]
-    fn caps_item_map_size() {
+    fn caps_item_map_size_and_evicts_oldest() {
         let state = HlsState::default();
         for index in 0..=MAX_ITEMS {
-            state.insert_item(format!("k{index}"), "u".to_string());
+            state.insert_item(format!("k{index}"), format!("u{index}"));
         }
-        assert_eq!(state.items.lock().unwrap().len(), MAX_ITEMS);
+        assert_eq!(state.items.lock().unwrap().map.len(), MAX_ITEMS);
+        assert!(state.get("k0").is_none());
+        assert_eq!(state.get("k1").as_deref(), Some("u1"));
+        let newest = format!("k{MAX_ITEMS}");
+        let newest_url = format!("u{MAX_ITEMS}");
+        assert_eq!(state.get(&newest).as_deref(), Some(newest_url.as_str()));
     }
 }

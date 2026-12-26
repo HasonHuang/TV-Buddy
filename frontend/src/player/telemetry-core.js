@@ -13,6 +13,8 @@ export function redactPlayUrl(url) {
   if (typeof url !== 'string') return '';
   return url
     .replace(/\/api\/play\/token\/[^/?#]+\//g, '/api/play/token/***/')
+    .replace(/\/api\/play\/preview\/[^/?#]+/g, '/api/play/preview/***')
+    .replace(/\/media\/preview\/[^/?#]+/g, '/media/preview/***')
     .replace(/\/l\/[^/?#]+\/[^/?#]+\//g, '/l/***/***/')
     .replace(/([?&]token=)[^&#]*/g, '$1***');
 }
