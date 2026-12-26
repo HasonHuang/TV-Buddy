@@ -1,6 +1,7 @@
 //! 临时预览会话存储。
 
 pub mod hls;
+pub mod native;
 pub mod target;
 
 use std::{
