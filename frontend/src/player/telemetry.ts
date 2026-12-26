@@ -22,6 +22,9 @@ export type TelemetrySnapshot = {
   manifestKind: 'master' | 'media' | '';
   levelIndex: number;
   autoLevel: boolean;
+  isLive: boolean;
+  currentTimeSecs: number;
+  durationSecs: number;
   startupMs: number;
   requests: number;
   failedRequests: number;
@@ -73,6 +76,7 @@ export type TelemetryState = {
   clearNetwork: () => void;
   clearLogs: () => void;
   copyLogText: () => string;
+  selectLevel: (index: number | null) => void;
 };
 
 const MAX_NETWORK = 200;
@@ -108,6 +112,7 @@ type Accum = {
   levelIndex: number;
   autoLevel: boolean;
   manifestKind: 'master' | 'media' | '';
+  live: boolean;
   startupMs: number;
   fatal: boolean;
 };
@@ -126,6 +131,9 @@ function emptySnapshot(protocol: 'hls' | 'native'): TelemetrySnapshot {
     manifestKind: '',
     levelIndex: -1,
     autoLevel: false,
+    isLive: false,
+    currentTimeSecs: 0,
+    durationSecs: 0,
     startupMs: 0,
     requests: 0,
     failedRequests: 0,
@@ -239,6 +247,7 @@ export function usePlayerTelemetry(
     levelIndex: -1,
     autoLevel: false,
     manifestKind: '',
+    live: false,
     startupMs: 0,
     fatal: false,
   });
@@ -317,6 +326,7 @@ export function usePlayerTelemetry(
       levelIndex: -1,
       autoLevel: false,
       manifestKind: '',
+      live: false,
       startupMs: 0,
       fatal: false,
     };
@@ -354,6 +364,9 @@ export function usePlayerTelemetry(
         const kind = manifestKindOf(text);
         accumRef.current.manifestKind = kind;
         accumRef.current.fatal = false;
+        if (kind === 'media') {
+          accumRef.current.live = !text.includes('#EXT-X-ENDLIST');
+        }
         pushManifest({ kind, text, url });
         setLevels(levelsOf(engine ?? next));
         addLog('info', `清单已加载（${kind === 'master' ? '主清单' : '媒体清单'}）`);
@@ -369,6 +382,7 @@ export function usePlayerTelemetry(
           if (accumRef.current.manifestKind === '') {
             accumRef.current.manifestKind = 'media';
           }
+          accumRef.current.live = !text.includes('#EXT-X-ENDLIST');
           pushManifest({ kind: 'media', text, url });
         }
         setLevels(levelsOf(engine ?? next));
@@ -398,14 +412,9 @@ export function usePlayerTelemetry(
       const onFragLoading = (_event: string, data: unknown) => {
         if (!active) return;
         const value = record(data);
-        const frag = asRecord(value.frag) ?? {};
-        const url = asString(frag.url);
         const { key, sn, level } = fragKey(value);
         loadingRef.current.set(key, { at: performance.now(), sn, level });
         accumRef.current.requests += 1;
-        if (url !== '') {
-          // 记录开始时间即可；完成与失败在后续事件写入网络表。
-        }
       };
 
       const onFragLoaded = (_event: string, data: unknown) => {
@@ -539,7 +548,13 @@ export function usePlayerTelemetry(
       let totalFrames = 0;
       let width = 0;
       let height = 0;
+      let currentTimeSecs = 0;
+      let durationSecs = 0;
       if (video) {
+        currentTimeSecs = Number.isFinite(video.currentTime)
+          ? round1(video.currentTime)
+          : 0;
+        durationSecs = Number.isFinite(video.duration) ? round1(video.duration) : 0;
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           width = video.videoWidth;
           height = video.videoHeight;
@@ -598,6 +613,12 @@ export function usePlayerTelemetry(
         manifestKind: accum.manifestKind,
         levelIndex,
         autoLevel: activeEngine ? activeEngine.autoLevelEnabled !== false : false,
+        isLive:
+          protocol === 'native'
+            ? Boolean(video && !Number.isFinite(video.duration) && video.duration > 0)
+            : accum.live,
+        currentTimeSecs,
+        durationSecs,
         startupMs: accum.startupMs,
         requests: accum.requests,
         failedRequests: accum.failedRequests,
@@ -611,6 +632,23 @@ export function usePlayerTelemetry(
 
   const clearNetwork = useCallback(() => setNetwork([]), []);
   const clearLogs = useCallback(() => setLogs([]), []);
+  const selectLevel = useCallback(
+    (index: number | null) => {
+      const activeEngine = adapter
+        ? ((adapter as unknown as { engine?: EngineLike | null }).engine ?? null)
+        : null;
+      if (!activeEngine) return;
+      const target = index === null ? -1 : index;
+      try {
+        activeEngine.currentLevel = target;
+      } catch {
+        return;
+      }
+      accumRef.current.levelIndex = target;
+      accumRef.current.autoLevel = index === null;
+    },
+    [adapter],
+  );
   const copyLogText = useCallback(
     () =>
       logs
@@ -631,5 +669,6 @@ export function usePlayerTelemetry(
     clearNetwork,
     clearLogs,
     copyLogText,
+    selectLevel,
   };
 }
