@@ -31,11 +31,14 @@ export class ApiError extends Error {
   readonly status: number;
   /** 服务端给的错误码，如 `stale_revision`、`content_exists`。 */
   readonly code: string;
+  /** 服务端给的失败原因，如 `unsupported_scheme`、`limit`。 */
+  readonly reason: string;
 
-  constructor(status: number, message: string, code = '') {
+  constructor(status: number, message: string, code = '', reason = '') {
     super(message);
     this.status = status;
     this.code = code;
+    this.reason = reason;
   }
 }
 
@@ -63,14 +66,16 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
     let code = '';
+    let reason = '';
     try {
-      const data = (await response.json()) as { error?: string; code?: string };
+      const data = (await response.json()) as { error?: string; code?: string; reason?: string };
       if (data.error) message = data.error;
       if (data.code) code = data.code;
+      if (data.reason) reason = data.reason;
     } catch {
       // 保留默认文案
     }
-    throw new ApiError(response.status, message, code);
+    throw new ApiError(response.status, message, code, reason);
   }
   return (await response.json()) as T;
 }
