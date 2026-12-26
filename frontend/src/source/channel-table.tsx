@@ -11,6 +11,7 @@ import {
 } from '../api';
 import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
+import { PreviewButton, type PreviewRequest } from '../player/PreviewButton';
 import {
   bulkAction,
   bulkChannelTarget,
@@ -222,6 +223,7 @@ export function ChannelTable({
   onQualityChannels,
   qualityReadOnly,
   onError,
+  onPreview,
 }: {
   source: EditableSource;
   existingGroups: ExistingGroupOption[];
@@ -246,6 +248,8 @@ export function ChannelTable({
   qualityReadOnly?: boolean;
   /** 质量批量失败走错误条，不用成功 toast。 */
   onError: (message: string) => void;
+  /** 打开频道预览弹窗；使用行内原始地址，未保存草稿也可用。 */
+  onPreview: (request: PreviewRequest) => void;
 }) {
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<StateFilter>('all');
@@ -856,10 +860,23 @@ export function ChannelTable({
                       </Badge>
                     </td>
                     <td>
-                      {row.base_state === 'global_excluded' ? (
-                        <span className="muted">—</span>
-                      ) : (
-                        <div className="channel-row-actions">
+                      <div className="channel-row-actions">
+                        <PreviewButton
+                          request={{
+                            kind: 'url',
+                            url: row.url,
+                            sourceId: source.id || undefined,
+                            name: row.raw_name || row.tvg_id || row.key,
+                            sourceName: source.name,
+                          }}
+                          onOpen={onPreview}
+                          disabled={row.url.trim() === ''}
+                          reason={row.url.trim() === '' ? '该频道没有地址' : undefined}
+                        />
+                        {row.base_state === 'global_excluded' ? (
+                          <span className="muted">—</span>
+                        ) : (
+                          <>
                           {row.base_state !== 'group_dropped' ? (
                             <>
                               {canKeep(view) ? (
@@ -933,8 +950,9 @@ export function ChannelTable({
                           >
                             改派分组…
                           </button>
-                        </div>
-                      )}
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

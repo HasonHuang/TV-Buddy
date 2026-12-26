@@ -26,6 +26,8 @@ import {
   type GlobalQuality,
 } from '../quality-override';
 import { GroupsChannels } from './groups-channels';
+import { ChannelPreviewModal } from '../player/ChannelPreviewModal';
+import type { PreviewRequest } from '../player/PreviewButton';
 import {
   cleanSource,
   isDirty,
@@ -172,6 +174,7 @@ export function SourceWorkspace({
   const [isNewSource, setIsNewSource] = useState(isNew);
   const [tab, setTab] = useState<WorkspaceTab>(initialTab);
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  const [previewRequest, setPreviewRequest] = useState<PreviewRequest | null>(null);
   const [saving, setSaving] = useState(false);
   const [closeAfterSave, setCloseAfterSave] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -711,6 +714,7 @@ export function SourceWorkspace({
             qualityReadOnly={draft.mode !== 'sync'}
             onNotice={ok}
             onError={setSaveError}
+            onPreview={setPreviewRequest}
             />
           </>
         ) : null}
@@ -848,6 +852,11 @@ export function SourceWorkspace({
           onConfirm={clearOrphans}
         />
       ) : null}
+
+      <ChannelPreviewModal
+        request={previewRequest}
+        onClose={() => setPreviewRequest(null)}
+      />
 
       {node}
     </div>

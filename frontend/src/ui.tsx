@@ -282,12 +282,18 @@ export function Modal({
   children,
   footer,
   className,
+  actions,
+  headMeta,
+  hideFooter = false,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
   className?: string;
+  actions?: React.ReactNode;
+  headMeta?: React.ReactNode;
+  hideFooter?: boolean;
 }) {
   const overlay = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
@@ -306,19 +312,27 @@ export function Modal({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="modal-head">
-          <h3>{title}</h3>
-          <button className="icon-btn" type="button" onClick={onClose} title="关闭" aria-label="关闭">
-            <Icon name="close" size={15} />
-          </button>
+          <div className="modal-head-left">
+            <h3>{title}</h3>
+            {headMeta ? <span className="modal-head-meta">{headMeta}</span> : null}
+          </div>
+          <div className="modal-head-right">
+            {actions ? <div className="modal-head-actions">{actions}</div> : null}
+            <button className="icon-btn" type="button" onClick={onClose} title="关闭" aria-label="关闭">
+              <Icon name="close" size={15} />
+            </button>
+          </div>
         </div>
         <div className="modal-body">{children}</div>
-        <div className="modal-foot">
-          {footer ?? (
-            <button className="ghost" onClick={onClose}>
-              关闭
-            </button>
-          )}
-        </div>
+        {hideFooter ? null : (
+          <div className="modal-foot">
+            {footer ?? (
+              <button className="ghost" onClick={onClose}>
+                关闭
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
