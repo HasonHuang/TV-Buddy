@@ -9,6 +9,7 @@ import {
   pushCapped,
   redactPlayUrl,
 } from '../src/player/telemetry-core.js';
+import { parseHeaderText } from '../src/player/headers.js';
 
 test('pushCapped 截断并保留最后 N 条', () => {
   const list = [];
@@ -70,4 +71,20 @@ test('formatBytes、formatRate 与 formatDuration 边界', () => {
   assert.equal(formatDuration(1.5), '1.5s');
   assert.equal(formatDuration(65), '1m 5s');
   assert.equal(formatDuration(-1), '0s');
+});
+
+
+test('parseHeaderText 解析多行请求头并定位错误', () => {
+  assert.deepEqual(parseHeaderText('  \nX-A: 1\n\nX-B: two : three\n'), {
+    headers: { 'X-A': '1', 'X-B': 'two : three' },
+    error: '',
+  });
+  assert.deepEqual(parseHeaderText('X-A: 1\nX-A: 2'), {
+    headers: { 'X-A': '2' },
+    error: '',
+  });
+  assert.deepEqual(parseHeaderText(''), { headers: {}, error: '' });
+  assert.match(parseHeaderText('bad line').error, /第 1 行/);
+  assert.match(parseHeaderText('X-A: 1\nBad Name: v').error, /第 2 行/);
+  assert.match(parseHeaderText('X-A: ').error, /第 1 行/);
 });
