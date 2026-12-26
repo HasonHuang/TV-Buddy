@@ -2,12 +2,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures_util::StreamExt;
 use axum::{
     body::Body,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt;
 use tracing::warn;
 
 use crate::{

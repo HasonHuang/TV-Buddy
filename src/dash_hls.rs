@@ -506,7 +506,7 @@ impl Manager {
                 &presentation,
                 stream,
                 MediaOptions {
-                preview: true,
+                    preview: true,
                     gid: "preview",
                     cid: sid,
                     self_base,
@@ -772,7 +772,7 @@ impl Manager {
                 &presentation,
                 stream,
                 MediaOptions {
-                preview: false,
+                    preview: false,
                     gid,
                     cid,
                     self_base,
@@ -829,7 +829,7 @@ impl Manager {
                             &presentation,
                             stream,
                             MediaOptions {
-                            preview: false,
+                                preview: false,
                                 gid,
                                 cid,
                                 self_base,
@@ -992,10 +992,7 @@ fn render_master_with(
         if let Some(channels) = channels(stream) {
             body.push_str(&format!(",CHANNELS=\"{channels}\""));
         }
-        body.push_str(&format!(
-            ",URI=\"{}\"\n",
-            stream_url(stream)
-        ));
+        body.push_str(&format!(",URI=\"{}\"\n", stream_url(stream)));
     }
     for (index, stream) in text.iter().enumerate() {
         body.push_str(&format!(
@@ -1635,7 +1632,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1665,7 +1662,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1711,7 +1708,7 @@ mod tests {
                 &presentation,
                 stream,
                 MediaOptions {
-                preview: false,
+                    preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "http://self",
@@ -1763,7 +1760,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1805,7 +1802,7 @@ mod tests {
                 &p,
                 stream,
                 MediaOptions {
-                preview: false,
+                    preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "",
@@ -2085,7 +2082,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -2112,7 +2109,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -2147,7 +2144,7 @@ mod tests {
             &live,
             stream,
             MediaOptions {
-            preview: false,
+                preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",

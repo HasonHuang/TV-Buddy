@@ -46,10 +46,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         // 播放链路（M2）。清单只走 `/api/play`，媒体数据只走 `/media`；
         // 预览使用独立前缀 `/api/preview`，避免与分组 ID 冲突。
         .route("/api/preview/:file", get(routes::preview::play_root))
-        .route(
-            "/api/preview/:sid/*rest",
-            get(routes::preview::play_rest),
-        )
+        .route("/api/preview/:sid/*rest", get(routes::preview::play_rest))
         .route("/api/play/:gid/:file", get(routes::stream::entry))
         .route(
             "/api/play/:gid/:cid/*path",

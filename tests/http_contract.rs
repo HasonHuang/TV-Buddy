@@ -7770,7 +7770,10 @@ async fn preview_dash_master_keeps_static_segments_and_forwards_headers() {
     let media = String::from_utf8_lossy(&media);
     // 静态 MPD 不做直播窗口截断：keep_seconds=2 仍保留全部 4 段。
     assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
-    assert!(media.contains("/api/preview/sid1/media/video_720p/"), "{media}");
+    assert!(
+        media.contains("/api/preview/sid1/media/video_720p/"),
+        "{media}"
+    );
     let segment = media
         .lines()
         .find(|line| !line.starts_with('#') && line.contains("/api/preview/sid1/media/video_720p/"))
@@ -12545,10 +12548,7 @@ async fn preview_hls_rewrites_playlist_and_proxies_segments() {
     assert_eq!(response.status(), StatusCode::OK);
     let root = response.text().await.expect("正文");
     assert!(root.contains("# x-token=abc123"), "{root}");
-    assert!(
-        root.contains(&format!("/api/preview/{id}/item/")),
-        "{root}"
-    );
+    assert!(root.contains(&format!("/api/preview/{id}/item/")), "{root}");
     assert!(!root.contains("seg1.ts"), "{root}");
     let item = first_preview_line(&root, "/api/preview/");
     let item_url = if item.starts_with("http") {
@@ -12896,10 +12896,8 @@ async fn preview_channel_rejects_missing_or_non_http_url() {
 
 #[tokio::test]
 async fn preview_dash_refetch_failure_returns_502() {
-    let fixture = fixture_with_extra(
-        r#"{"cache":{"dash":{"retry_max":0,"retry_initial_ms":1}}}"#,
-    )
-    .await;
+    let fixture =
+        fixture_with_extra(r#"{"cache":{"dash":{"retry_max":0,"retry_initial_ms":1}}}"#).await;
     let admin = preview_login(&fixture, "admin", "admin").await;
     PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
     let (status, body) = preview_post(
@@ -12968,7 +12966,9 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
     let video_playlist = String::from_utf8_lossy(&video_playlist);
     let video_segment = video_playlist
         .lines()
-        .find(|line| !line.starts_with('#') && line.contains("/api/preview/multi/media/video_720p/"))
+        .find(|line| {
+            !line.starts_with('#') && line.contains("/api/preview/multi/media/video_720p/")
+        })
         .expect("视频切片地址")
         .split("/api/preview/multi/media/")
         .nth(1)
@@ -13029,10 +13029,8 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
 async fn preview_dash_falls_back_to_next_base_url() {
     POOL_A_HITS.store(0, Ordering::SeqCst);
     POOL_B_HITS.store(0, Ordering::SeqCst);
-    let fixture = fixture_with_extra(
-        r#"{"cache":{"dash":{"retry_max":2,"retry_initial_ms":1}}}"#,
-    )
-    .await;
+    let fixture =
+        fixture_with_extra(r#"{"cache":{"dash":{"retry_max":2,"retry_initial_ms":1}}}"#).await;
     let config = tv_buddy::dash_hls::PreviewDashConfig {
         upstream: format!("{}/dash/pool/live.mpd", fixture.upstream),
         headers: Vec::new(),
@@ -13054,7 +13052,12 @@ async fn preview_dash_falls_back_to_next_base_url() {
     let response = fixture
         .state
         .dash_hls
-        .preview_serve(&fixture.state, "pool", "video_720p/index.txt", &fixture.base)
+        .preview_serve(
+            &fixture.state,
+            "pool",
+            "video_720p/index.txt",
+            &fixture.base,
+        )
         .await
         .expect("媒体清单");
     let media = axum::body::to_bytes(response.into_body(), 1024 * 1024)

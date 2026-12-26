@@ -400,10 +400,7 @@ mod tests {
             "http://self/",
             "abc",
         );
-        assert!(
-            out.contains("http://self/api/preview/abc/item/"),
-            "{out}"
-        );
+        assert!(out.contains("http://self/api/preview/abc/item/"), "{out}");
         assert!(!out.contains("URI=\"init.mp4\""), "{out}");
         assert!(!out.contains("URI=\"key.bin\""), "{out}");
         assert!(!out.contains("\nseg-1.ts\n"), "{out}");
