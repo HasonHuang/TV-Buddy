@@ -83,6 +83,7 @@ pub async fn resolve_target(
                     ))
                 }
             };
+            let url = validate_http_url(&url)?.to_string();
             let headers = crate::http::routes::stream::channel_headers(state, gid, cid);
             let proxy = config.proxy_for(gid, cid).cloned();
             Ok(ResolvedTarget {

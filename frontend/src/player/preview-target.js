@@ -2,21 +2,30 @@
 
 import { classifyError } from './telemetry-core.js';
 
-/** 校验预览地址：仅允许 http/https 且必须有主机名。 */
-export function validatePreviewUrl(raw) {
+function inspectPreviewUrl(raw) {
   const text = typeof raw === 'string' ? raw.trim() : '';
-  if (text === '') return '请输入播放地址';
+  if (text === '') return { reason: 'missing_url', message: '请输入播放地址' };
   let parsed;
   try {
     parsed = new URL(text);
   } catch {
-    return '地址格式不正确，请填写 http:// 或 https:// 开头的完整地址';
+    return {
+      reason: 'invalid_url',
+      message: '地址格式不正确，请填写 http:// 或 https:// 开头的完整地址',
+    };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return '只支持 http 或 https 地址';
+    return { reason: 'unsupported_scheme', message: '只支持 http 或 https 地址' };
   }
-  if (parsed.hostname === '') return '地址缺少主机名';
-  return '';
+  if (parsed.hostname === '') {
+    return { reason: 'invalid_url', message: '地址缺少主机名' };
+  }
+  return { reason: '', message: '' };
+}
+
+/** 校验预览地址：仅允许 http/https 且必须有主机名。 */
+export function validatePreviewUrl(raw) {
+  return inspectPreviewUrl(raw).message;
 }
 
 /** 返回预览请求的本地拦截原因；可发起时返回 null。 */
@@ -26,12 +35,8 @@ export function previewRequestIssue(request) {
     return { reason: 'archived', ...classifyError({ reason: 'archived' }) };
   }
   if (request.kind === 'url') {
-    const text = typeof request.url === 'string' ? request.url.trim() : '';
-    const error = validatePreviewUrl(text);
-    if (error !== '') {
-      const reason = text === '' ? 'missing_url' : 'invalid_url';
-      return { reason, ...classifyError({ reason }) };
-    }
+    const { reason } = inspectPreviewUrl(request.url);
+    if (reason !== '') return { reason, ...classifyError({ reason }) };
   }
   return null;
 }

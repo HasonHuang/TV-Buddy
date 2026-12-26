@@ -124,7 +124,7 @@ test('previewRequestIssue 拦截归档、空地址与非法地址', () => {
   );
   assert.equal(
     previewRequestIssue({ kind: 'url', url: 'ftp://example.com/a', name: '协议' }).reason,
-    'invalid_url',
+    'unsupported_scheme',
   );
   assert.equal(
     previewRequestIssue({ kind: 'url', url: 'not a url', name: '格式' }).reason,

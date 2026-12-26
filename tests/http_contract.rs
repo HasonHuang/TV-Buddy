@@ -12844,6 +12844,25 @@ async fn preview_validates_targets_and_session_limit() {
 }
 
 #[tokio::test]
+async fn preview_channel_rejects_missing_or_non_http_url() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"v","name":"校验组","mode":"proxy","access":"open","channels":[{"id":"empty","name":"空地址","url":""},{"id":"ftp","name":"FTP","url":"ftp://example.com/a.m3u8"}]}]}"#,
+    )
+    .await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    for (cid, reason) in [("empty", "missing_url"), ("ftp", "unsupported_scheme")] {
+        let (status, body) = preview_post(
+            &fixture,
+            Some(&admin),
+            json!({"target": {"type": "channel", "gid": "v", "cid": cid}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cid} → {body}");
+        assert_eq!(body["reason"], json!(reason), "{cid} → {body}");
+    }
+}
+
+#[tokio::test]
 async fn preview_dash_multitrack_keeps_both_track_entries() {
     let fixture = fixture().await;
     MULTI_MPD_HITS.store(0, Ordering::SeqCst);
@@ -12941,4 +12960,67 @@ async fn preview_dash_multitrack_keeps_both_track_entries() {
         hits_before_segments,
         "两轨条目应同时保留，切片不再重拉 MPD"
     );
+}
+
+#[tokio::test]
+async fn preview_dash_falls_back_to_next_base_url() {
+    POOL_A_HITS.store(0, Ordering::SeqCst);
+    POOL_B_HITS.store(0, Ordering::SeqCst);
+    let fixture = fixture_with_extra(
+        r#"{"cache":{"dash":{"retry_max":2,"retry_initial_ms":1}}}"#,
+    )
+    .await;
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/pool/live.mpd", fixture.upstream),
+        headers: Vec::new(),
+        proxy: None,
+        keep_seconds: 0,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "pool", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/play/preview/pool/video_720p/index.txt"),
+        "{master}"
+    );
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "pool", "video_720p/index.txt", &fixture.base)
+        .await
+        .expect("媒体清单");
+    let media = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("媒体清单正文");
+    let media = String::from_utf8_lossy(&media);
+    let segment = media
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/media/preview/pool/video_720p/"))
+        .expect("切片地址")
+        .split("/media/preview/pool/")
+        .nth(1)
+        .expect("切片路径")
+        .to_string();
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "pool", &segment, &fixture.base)
+        .await
+        .expect("切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("切片正文");
+    assert_eq!(bytes.as_ref(), b"pool-segment");
+    assert_eq!(
+        POOL_A_HITS.load(Ordering::SeqCst),
+        3,
+        "首个地址应重试 retry_max + 1 次"
+    );
+    assert_eq!(POOL_B_HITS.load(Ordering::SeqCst), 1);
 }

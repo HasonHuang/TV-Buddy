@@ -587,13 +587,17 @@ impl Manager {
         };
         let timeout = Duration::from_secs(dash.segment_timeout_secs.clamp(1, 120));
         let mut last_error = None;
-        if let Some(url) = entry.urls.first() {
+        for plan in attempt_plan(entry.urls.len(), false, dash.retry_max) {
+            let url = &entry.urls[plan.url];
             match tokio::time::timeout(timeout, fetch_bytes_preview(state, &config, url)).await {
                 Ok(Ok(bytes)) => {
                     return Some(bytes_response(bytes, &entry, "no-store"));
                 }
                 Ok(Err(error)) => last_error = Some(error),
                 Err(_) => last_error = Some("segment timeout".to_string()),
+            }
+            if let Some(round) = plan.sleep {
+                tokio::time::sleep(retry_delay(&dash, round as u32)).await;
             }
         }
         warn!(
