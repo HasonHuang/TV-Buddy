@@ -12,6 +12,7 @@ import {
 import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
 import { PreviewButton, type PreviewRequest } from '../player/PreviewButton';
+import { previewRequestIssue } from '../player/preview-target.js';
 import {
   bulkAction,
   bulkChannelTarget,
@@ -754,6 +755,14 @@ export function ChannelTable({
                 const finalGroup = finalGroupFor(row, view.override);
                 const hasTarget = view.target !== null;
                 const quality = qualityOf(row);
+                const previewRequest: PreviewRequest = {
+                  kind: 'url',
+                  url: row.url,
+                  sourceId: source.id || undefined,
+                  name: row.raw_name || row.tvg_id || row.key,
+                  sourceName: source.name,
+                };
+                const previewIssue = previewRequestIssue(previewRequest);
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -862,16 +871,10 @@ export function ChannelTable({
                     <td>
                       <div className="channel-row-actions">
                         <PreviewButton
-                          request={{
-                            kind: 'url',
-                            url: row.url,
-                            sourceId: source.id || undefined,
-                            name: row.raw_name || row.tvg_id || row.key,
-                            sourceName: source.name,
-                          }}
+                          request={previewRequest}
                           onOpen={onPreview}
-                          disabled={row.url.trim() === ''}
-                          reason={row.url.trim() === '' ? '该频道没有地址' : undefined}
+                          disabled={previewIssue !== null}
+                          reason={previewIssue ? previewIssue.hint : undefined}
                         />
                         {row.base_state === 'global_excluded' ? (
                           <span className="muted">—</span>

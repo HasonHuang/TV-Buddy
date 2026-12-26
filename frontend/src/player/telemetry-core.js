@@ -63,6 +63,22 @@ const ERROR_TEXT = {
     title: '内容不存在',
     hint: '会话已过期或地址无效，请重新发起预览。',
   },
+  invalid_url: {
+    title: '地址不可用',
+    hint: '请检查地址格式与协议（仅支持 http/https）。',
+  },
+  missing_url: {
+    title: '缺少地址',
+    hint: '该频道没有地址，请先填写源地址。',
+  },
+  resolver_failed: {
+    title: '解析脚本失败',
+    hint: '上游地址解析脚本执行失败，请检查解析配置或源地址。',
+  },
+  forbidden: {
+    title: '没有权限',
+    hint: '需要管理员权限才能发起预览。',
+  },
   rate_limit: {
     title: '预览会话过多',
     hint: '关闭不用的预览后重试。',
@@ -93,6 +109,10 @@ const REASON_KINDS = {
   unsupported_scheme: 'unsupported_scheme',
   archived: 'archived',
   not_found: 'not_found',
+  invalid_url: 'invalid_url',
+  missing_url: 'missing_url',
+  resolver_failed: 'resolver_failed',
+  forbidden: 'forbidden',
   rate_limit: 'rate_limit',
   limit: 'rate_limit',
   upstream_failed: 'upstream',

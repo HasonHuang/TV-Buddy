@@ -2891,13 +2891,9 @@ export function GroupsPage({
                               archived: group.access === 'archived',
                             }}
                             onOpen={setPreviewRequest}
-                            disabled={group.access === 'archived' || !channel.url}
+                            disabled={channel.url.trim() === ''}
                             reason={
-                              group.access === 'archived'
-                                ? '归档分组已停播'
-                                : !channel.url
-                                  ? '该频道没有地址'
-                                  : undefined
+                              channel.url.trim() === '' ? '该频道没有地址' : undefined
                             }
                           />
                           <button

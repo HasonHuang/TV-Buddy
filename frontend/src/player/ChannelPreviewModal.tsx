@@ -15,32 +15,13 @@ import {
   type PreviewTarget,
 } from './session';
 import { classifyError } from './telemetry-core.js';
+import { previewRequestIssue } from './preview-target.js';
 
 type PreviewError = {
   title: string;
   hint: string;
   detail?: string;
 };
-
-const ARCHIVED_ERROR: PreviewError = {
-  title: '分组已归档',
-  hint: '归档分组的频道不能预览。',
-};
-
-const EMPTY_URL_ERROR: PreviewError = {
-  title: '缺少地址',
-  hint: '该频道没有地址，请先填写源地址。',
-};
-
-function localError(request: PreviewRequest): PreviewError | null {
-  if (request.kind === 'channel' && request.archived === true) {
-    return ARCHIVED_ERROR;
-  }
-  if (request.kind === 'url' && request.url.trim() === '') {
-    return EMPTY_URL_ERROR;
-  }
-  return null;
-}
 
 function targetOf(request: PreviewRequest): PreviewTarget {
   if (request.kind === 'channel') {
@@ -85,10 +66,10 @@ export function ChannelPreviewModal({
   useEffect(() => {
     setCopied(false);
     if (!request) return;
-    const local = localError(request);
+    const local = previewRequestIssue(request);
     if (local) {
       setSession(null);
-      setError(local);
+      setError({ title: local.title, hint: local.hint });
       setStatus('error');
       return;
     }

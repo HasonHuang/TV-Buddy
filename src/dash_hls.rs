@@ -527,7 +527,7 @@ impl Manager {
                     fetch_extra_segments: dash.fetch_extra_segments,
                 },
             );
-            self.preview_set_entries(sid, rendered.entries);
+            self.preview_set_track_entries(sid, track, rendered.entries);
             let mut response = Response::new(Body::from(rendered.body));
             response
                 .headers_mut()
@@ -615,9 +615,17 @@ impl Manager {
     }
 
     fn preview_touch(&self, sid: &str) -> Option<PreviewDashConfig> {
+        let now = Instant::now();
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = preview.get(sid).is_some_and(|session| {
+            now.saturating_duration_since(session.last) > crate::preview::SESSION_TTL
+        });
+        if expired {
+            preview.remove(sid);
+            return None;
+        }
         let session = preview.get_mut(sid)?;
-        session.last = Instant::now();
+        session.last = now;
         Some(session.config.clone())
     }
 
@@ -633,6 +641,17 @@ impl Manager {
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = preview.get_mut(sid) {
             session.entries.clear();
+            session.entries.extend(entries);
+            session.last = Instant::now();
+        }
+    }
+
+    /// 只替换某条轨道的条目，保留其他轨道已登记的切片。
+    fn preview_set_track_entries(&self, sid: &str, track: &str, entries: Vec<(String, Entry)>) {
+        let prefix = format!("{track}/");
+        let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = preview.get_mut(sid) {
+            session.entries.retain(|key, _| !key.starts_with(&prefix));
             session.entries.extend(entries);
             session.last = Instant::now();
         }
@@ -2082,6 +2101,28 @@ mod tests {
         let mut config = config;
         config.min_request_interval_ms = 500;
         assert_eq!(retry_delay(&config, 0).as_millis(), 500);
+    }
+
+    #[test]
+    fn preview_touch_rejects_expired_session() {
+        let manager = Manager::new();
+        let config = PreviewDashConfig {
+            upstream: "http://up/live.mpd".to_string(),
+            headers: Vec::new(),
+            proxy: None,
+            keep_seconds: 30,
+            pool: 1,
+        };
+        manager.preview.lock().unwrap().insert(
+            "sid".to_string(),
+            PreviewSession {
+                config,
+                entries: HashMap::new(),
+                last: Instant::now() - crate::preview::SESSION_TTL - Duration::from_secs(1),
+            },
+        );
+        assert!(manager.preview_touch("sid").is_none());
+        assert!(manager.preview.lock().unwrap().is_empty());
     }
 
     #[test]

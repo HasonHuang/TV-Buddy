@@ -10,6 +10,7 @@ import {
   redactPlayUrl,
 } from '../src/player/telemetry-core.js';
 import { parseHeaderText } from '../src/player/headers.js';
+import { previewRequestIssue, validatePreviewUrl } from '../src/player/preview-target.js';
 
 test('pushCapped 截断并保留最后 N 条', () => {
   const list = [];
@@ -87,4 +88,44 @@ test('parseHeaderText 解析多行请求头并定位错误', () => {
   assert.match(parseHeaderText('bad line').error, /第 1 行/);
   assert.match(parseHeaderText('X-A: 1\nBad Name: v').error, /第 2 行/);
   assert.match(parseHeaderText('X-A: ').error, /第 1 行/);
+});
+
+
+test('classifyError 映射地址与权限原因', () => {
+  for (const reason of ['invalid_url', 'missing_url', 'resolver_failed', 'forbidden']) {
+    const info = classifyError({ reason });
+    assert.equal(info.kind, reason);
+    assert.ok(info.title && info.hint, reason);
+  }
+});
+
+test('previewRequestIssue 拦截归档、空地址与非法地址', () => {
+  assert.equal(
+    previewRequestIssue({
+      kind: 'channel',
+      gid: 'g',
+      cid: 'c',
+      name: '归档',
+      archived: true,
+    }).reason,
+    'archived',
+  );
+  assert.equal(
+    previewRequestIssue({ kind: 'url', url: '   ', name: '空' }).reason,
+    'missing_url',
+  );
+  assert.equal(
+    previewRequestIssue({ kind: 'url', url: 'ftp://example.com/a', name: '协议' }).reason,
+    'invalid_url',
+  );
+  assert.equal(
+    previewRequestIssue({ kind: 'url', url: 'not a url', name: '格式' }).reason,
+    'invalid_url',
+  );
+  assert.equal(
+    previewRequestIssue({ kind: 'url', url: 'http://127.0.0.1/live.m3u8', name: '正常' }),
+    null,
+  );
+  assert.equal(validatePreviewUrl('https://example.com/live.m3u8'), '');
+  assert.notEqual(validatePreviewUrl('ftp://example.com/live.m3u8'), '');
 });

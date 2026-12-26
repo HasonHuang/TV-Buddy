@@ -78,6 +78,30 @@ const DASH_MPD: &str = r#"<?xml version="1.0"?>
   </Period>
 </MPD>"#;
 
+/// 伪 DASH 清单：视频与音频双轨静态 MPD，用于多轨预览。
+const DASH_MULTI_MPD: &str = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" maxWidth="1280" maxHeight="720">
+      <SegmentTemplate timescale="1000" initialization="multi/init-v.mp4"
+        media="multi/v-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" codecs="avc1.4d401f" bandwidth="2500000" width="1280" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" lang="zh">
+      <SegmentTemplate timescale="1000" initialization="multi/init-a.mp4"
+        media="multi/a-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="a0" codecs="mp4a.40.2" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+/// 多轨预览 MPD 命中次数。
+static MULTI_MPD_HITS: AtomicUsize = AtomicUsize::new(0);
+
 /// 伪 DASH 清单：两条相对 BaseURL，第一条固定失败，用于验证 URL 池回退。
 const POOL_MPD: &str = r#"<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
@@ -389,6 +413,14 @@ async fn upstream_file(
         )
             .into_response();
     }
+    if path == "dash/multi.mpd" {
+        MULTI_MPD_HITS.fetch_add(1, Ordering::SeqCst);
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MULTI_MPD.as_bytes(),
+        )
+            .into_response();
+    }
     let (mime, body): (&str, &[u8]) = match path.as_str() {
         "live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "gate-live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
@@ -405,6 +437,10 @@ async fn upstream_file(
         "proxy/jump-dir/sub/chunk-1.m4s" => ("video/mp4", b"dash-jump-segment"),
         "proxy/jump-hls/live.m3u8" => ("application/vnd.apple.mpegurl", JUMP_HLS.as_bytes()),
         "proxy/jump-master/live.m3u8" => ("application/vnd.apple.mpegurl", MASTER.as_bytes()),
+        "dash/multi/init-v.mp4" => ("video/mp4", b"multi-init-v"),
+        "dash/multi/init-a.mp4" => ("video/mp4", b"multi-init-a"),
+        "dash/multi/v-1.m4s" | "dash/multi/v-2.m4s" => ("video/mp4", b"multi-video"),
+        "dash/multi/a-1.m4s" | "dash/multi/a-2.m4s" => ("video/mp4", b"multi-audio"),
         "dash/init-v0.mp4" => ("video/mp4", b"dash-init"),
         "dash/sub/chunk-1.m4s" => ("video/mp4", b"dash-base-segment"),
         "dash/chunk-v0-1.m4s"
@@ -12805,4 +12841,104 @@ async fn preview_validates_targets_and_session_limit() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(body["error"].is_string(), "{body}");
     assert!(body["reason"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn preview_dash_multitrack_keeps_both_track_entries() {
+    let fixture = fixture().await;
+    MULTI_MPD_HITS.store(0, Ordering::SeqCst);
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/multi.mpd", fixture.upstream),
+        headers: Vec::new(),
+        proxy: None,
+        keep_seconds: 2,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "multi", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/play/preview/multi/video_720p/index.txt"),
+        "{master}"
+    );
+    assert!(
+        master.contains("/api/play/preview/multi/audio-zh/index.txt"),
+        "{master}"
+    );
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(
+            &fixture.state,
+            "multi",
+            "video_720p/index.txt",
+            &fixture.base,
+        )
+        .await
+        .expect("视频清单");
+    let video_playlist = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("视频清单正文");
+    let video_playlist = String::from_utf8_lossy(&video_playlist);
+    let video_segment = video_playlist
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/media/preview/multi/video_720p/"))
+        .expect("视频切片地址")
+        .split("/media/preview/multi/")
+        .nth(1)
+        .expect("视频切片路径")
+        .to_string();
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", "audio-zh/index.txt", &fixture.base)
+        .await
+        .expect("音频清单");
+    let audio_playlist = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("音频清单正文");
+    let audio_playlist = String::from_utf8_lossy(&audio_playlist);
+    let audio_segment = audio_playlist
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/media/preview/multi/audio-zh/"))
+        .expect("音频切片地址")
+        .split("/media/preview/multi/")
+        .nth(1)
+        .expect("音频切片路径")
+        .to_string();
+
+    let hits_before_segments = MULTI_MPD_HITS.load(Ordering::SeqCst);
+    assert_eq!(hits_before_segments, 3, "主清单 + 两次媒体清单各抓一次");
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", &video_segment, &fixture.base)
+        .await
+        .expect("视频切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("视频切片正文");
+    assert_eq!(bytes.as_ref(), b"multi-video");
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", &audio_segment, &fixture.base)
+        .await
+        .expect("音频切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("音频切片正文");
+    assert_eq!(bytes.as_ref(), b"multi-audio");
+    assert_eq!(
+        MULTI_MPD_HITS.load(Ordering::SeqCst),
+        hits_before_segments,
+        "两轨条目应同时保留，切片不再重拉 MPD"
+    );
 }

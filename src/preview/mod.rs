@@ -123,8 +123,13 @@ impl Manager {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions.get(id).cloned()?;
+        if now.saturating_duration_since(session.last_seen()) > SESSION_TTL {
+            sessions.remove(id);
+            return None;
+        }
         session.touch();
         Some(session)
     }
@@ -195,6 +200,16 @@ mod tests {
         let manager = Manager::new();
         let meta = manager.create(SessionKind::Hls, |_| String::new()).unwrap();
         manager.prune(Instant::now() + SESSION_TTL + Duration::from_secs(1));
+        assert!(manager.get(&meta.id).is_none());
+        assert_eq!(manager.count(), 0);
+    }
+
+    #[test]
+    fn rejects_expired_session_on_get() {
+        let manager = Manager::new();
+        let meta = manager.create(SessionKind::Hls, |_| String::new()).unwrap();
+        let session = manager.get(&meta.id).expect("会话存在");
+        *session.last.lock().unwrap() = Instant::now() - SESSION_TTL - Duration::from_secs(1);
         assert!(manager.get(&meta.id).is_none());
         assert_eq!(manager.count(), 0);
     }

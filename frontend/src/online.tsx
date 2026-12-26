@@ -6,6 +6,7 @@ import { copyText } from './api';
 import { Icon } from './icons';
 import { Card, Loading, PageHead, useToast } from './ui';
 import { parseHeaderText } from './player/headers.js';
+import { validatePreviewUrl } from './player/preview-target.js';
 import { PlayerStage } from './player/PlayerStage';
 import {
   createPreviewSession,
@@ -61,22 +62,6 @@ function recentName(url: string): string {
   } catch {
     return url;
   }
-}
-
-function validateUrl(raw: string): string {
-  const text = raw.trim();
-  if (text === '') return '请输入播放地址';
-  let parsed: URL;
-  try {
-    parsed = new URL(text);
-  } catch {
-    return '地址格式不正确，请填写 http:// 或 https:// 开头的完整地址';
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return '只支持 http 或 https 地址';
-  }
-  if (parsed.hostname === '') return '地址缺少主机名';
-  return '';
 }
 
 function DelayedPlayLoading() {
@@ -172,7 +157,7 @@ export function OnlinePlayPage() {
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
-    const message = validateUrl(url);
+    const message = validatePreviewUrl(url);
     setUrlError(message);
     if (message !== '' || parsedHeaders.error !== '') {
       if (message !== '') inputRef.current?.focus();
