@@ -23,6 +23,7 @@ import { ChannelTable } from './channel-table';
 import { baseOverride, migrateRowOverride } from './channel-view';
 import type { NameSuggestion } from './name-suggest';
 import { PatternListEditor } from '../pattern-list';
+import type { PreviewRequest } from '../player/PreviewButton';
 
 type ProcessMode = 'default' | 'map' | 'new' | 'existing';
 
@@ -77,6 +78,7 @@ export function GroupsChannels({
   qualityReadOnly,
   onNotice,
   onError,
+  onPreview,
 }: {
   draft: EditableSource;
   groups: PreviewGroup[];
@@ -103,6 +105,7 @@ export function GroupsChannels({
   qualityReadOnly?: boolean;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
+  onPreview: (request: PreviewRequest) => void;
 }) {
   const [groupQuery, setGroupQuery] = useState('');
   const [pendingMap, setPendingMap] = useState<string | null>(null);
@@ -693,6 +696,7 @@ export function GroupsChannels({
               onQualityChannels={onQualityChannels}
               qualityReadOnly={qualityReadOnly}
               onError={onError}
+              onPreview={onPreview}
             />
           )}
         </section>

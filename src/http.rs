@@ -43,7 +43,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sub/:token/epg.xml.gz", get(routes::sub::epg_gz))
         // 面板接口挂载在新前缀下。旧 `/panel/api` 由改写层提供。
         .nest(paths::PANEL_API, panel_api_routes())
-        // 播放链路（M2）。清单只走 `/api/play`，媒体数据只走 `/media`。
+        // 播放链路（M2）。清单只走 `/api/play`，媒体数据只走 `/media`；
+        // 预览使用独立前缀 `/api/preview`，避免与分组 ID 冲突。
+        .route("/api/preview/:file", get(routes::preview::play_root))
+        .route(
+            "/api/preview/:sid/*rest",
+            get(routes::preview::play_rest),
+        )
         .route("/api/play/:gid/:file", get(routes::stream::entry))
         .route(
             "/api/play/:gid/:cid/*path",
@@ -181,6 +187,8 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
             "/playlist/sources/:id",
             put(routes::playlist::update_source).delete(routes::playlist::delete_source),
         )
+        .route("/play/session", post(routes::preview::create_session))
+        .route("/play/session/:id", delete(routes::preview::delete_session))
         .route(
             "/playlist/sources/:id/disable",
             post(routes::playlist::disable_source),

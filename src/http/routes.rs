@@ -11,6 +11,7 @@ pub mod logo;
 pub mod media;
 pub mod panel;
 pub mod playlist;
+pub mod preview;
 pub mod public;
 pub mod quality;
 pub mod schedule;

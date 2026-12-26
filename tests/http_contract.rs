@@ -6,7 +6,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -77,6 +77,32 @@ const DASH_MPD: &str = r#"<?xml version="1.0"?>
     </AdaptationSet>
   </Period>
 </MPD>"#;
+
+/// 伪 DASH 清单：视频与音频双轨静态 MPD，用于多轨预览。
+const DASH_MULTI_MPD: &str = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" maxWidth="1280" maxHeight="720">
+      <SegmentTemplate timescale="1000" initialization="multi/init-v.mp4"
+        media="multi/v-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" codecs="avc1.4d401f" bandwidth="2500000" width="1280" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" lang="zh">
+      <SegmentTemplate timescale="1000" initialization="multi/init-a.mp4"
+        media="multi/a-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="a0" codecs="mp4a.40.2" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+/// 多轨预览 MPD 命中次数。
+static MULTI_MPD_HITS: AtomicUsize = AtomicUsize::new(0);
+/// 预览重抓 MPD 是否失败。
+static PREVIEW_MPD_FAIL: AtomicBool = AtomicBool::new(false);
 
 /// 伪 DASH 清单：两条相对 BaseURL，第一条固定失败，用于验证 URL 池回退。
 const POOL_MPD: &str = r#"<?xml version="1.0"?>
@@ -325,7 +351,49 @@ async fn upstream_file(
                 .into_response();
         }
     }
+    // 预览请求头校验：缺少 X-Token 时返回 404。
+    if path == "dash/header.mpd" {
+        let ok = incoming
+            .get("x-token")
+            .and_then(|value| value.to_str().ok())
+            == Some("preview-token");
+        if !ok {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MPD.as_bytes(),
+        )
+            .into_response();
+    }
     // 重定向 MPD：入口先 307 到 /proxy/jump-dir/live.mpd，清单内 BaseURL 为相对地址。
+    if path == "clip.mp4" {
+        let range = incoming
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok());
+        if range == Some("bytes=0-3") {
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, "video/mp4"),
+                    (header::CONTENT_LENGTH, "4"),
+                    (header::CONTENT_RANGE, "bytes 0-3/9"),
+                    (header::ACCEPT_RANGES, "bytes"),
+                ],
+                b"mp4-".to_vec(),
+            )
+                .into_response();
+        }
+        return (
+            [
+                (header::CONTENT_TYPE, "video/mp4"),
+                (header::CONTENT_LENGTH, "9"),
+                (header::ACCEPT_RANGES, "bytes"),
+            ],
+            b"mp4-bytes".to_vec(),
+        )
+            .into_response();
+    }
     if path == "jump-mpd" {
         return (
             StatusCode::TEMPORARY_REDIRECT,
@@ -347,6 +415,24 @@ async fn upstream_file(
         )
             .into_response();
     }
+    if path == "dash/flaky.mpd" {
+        if PREVIEW_MPD_FAIL.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
+        }
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MPD.as_bytes(),
+        )
+            .into_response();
+    }
+    if path == "dash/multi.mpd" {
+        MULTI_MPD_HITS.fetch_add(1, Ordering::SeqCst);
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MULTI_MPD.as_bytes(),
+        )
+            .into_response();
+    }
     let (mime, body): (&str, &[u8]) = match path.as_str() {
         "live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "gate-live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
@@ -363,6 +449,10 @@ async fn upstream_file(
         "proxy/jump-dir/sub/chunk-1.m4s" => ("video/mp4", b"dash-jump-segment"),
         "proxy/jump-hls/live.m3u8" => ("application/vnd.apple.mpegurl", JUMP_HLS.as_bytes()),
         "proxy/jump-master/live.m3u8" => ("application/vnd.apple.mpegurl", MASTER.as_bytes()),
+        "dash/multi/init-v.mp4" => ("video/mp4", b"multi-init-v"),
+        "dash/multi/init-a.mp4" => ("video/mp4", b"multi-init-a"),
+        "dash/multi/v-1.m4s" | "dash/multi/v-2.m4s" => ("video/mp4", b"multi-video"),
+        "dash/multi/a-1.m4s" | "dash/multi/a-2.m4s" => ("video/mp4", b"multi-audio"),
         "dash/init-v0.mp4" => ("video/mp4", b"dash-init"),
         "dash/sub/chunk-1.m4s" => ("video/mp4", b"dash-base-segment"),
         "dash/chunk-v0-1.m4s"
@@ -7644,6 +7734,66 @@ async fn proxy_mode_rewrites_mpd_base_url_and_proxies_segments() {
 }
 
 #[tokio::test]
+async fn preview_dash_master_keeps_static_segments_and_forwards_headers() {
+    let fixture = fixture().await;
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/header.mpd", fixture.upstream),
+        headers: vec![("X-Token".to_string(), "preview-token".to_string())],
+        proxy: None,
+        keep_seconds: 2,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "sid1", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/preview/sid1/media/video_720p/index.txt"),
+        "{master}"
+    );
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(
+            &fixture.state,
+            "sid1",
+            "video_720p/index.txt",
+            &fixture.base,
+        )
+        .await
+        .expect("媒体清单");
+    let media = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("正文");
+    let media = String::from_utf8_lossy(&media);
+    // 静态 MPD 不做直播窗口截断：keep_seconds=2 仍保留全部 4 段。
+    assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
+    assert!(media.contains("/api/preview/sid1/media/video_720p/"), "{media}");
+    let segment = media
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/sid1/media/video_720p/"))
+        .expect("切片地址");
+    let rest = segment
+        .split("/api/preview/sid1/media/")
+        .nth(1)
+        .expect("切片路径");
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "sid1", rest, &fixture.base)
+        .await
+        .expect("切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("切片正文");
+    assert_eq!(bytes.as_ref(), b"dash-segment");
+    // 预览会话不进入普通 DASH 会话表与状态视图。
+    assert!(fixture.state.dash_hls.status().is_empty());
+}
+
+#[tokio::test]
 async fn proxy_mode_mpd_base_resolves_against_redirected_url() {
     let fixture = fixture_with_extra(
         r#"{"groups":[{"id":"rj","name":"重定向 MPD","mode":"proxy","access":"open","channels":[{"id":"c1","name":"重定向频道","url":"{upstream}/jump-mpd"}]}]}"#
@@ -12284,4 +12434,656 @@ async fn panel_channel_list_filters_by_probe_state() {
         json!(0),
         "归档组汇总不得计入免检: {ar}"
     );
+}
+
+async fn preview_login(fixture: &Fixture, username: &str, password: &str) -> String {
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/login", fixture.base))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({"username": username, "password": password}).to_string())
+        .send()
+        .await
+        .expect("面板登录");
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("登录正文")).expect("登录 JSON");
+    value["token"].as_str().expect("登录令牌").to_string()
+}
+
+async fn preview_post(
+    fixture: &Fixture,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = fixture
+        .client
+        .post(format!("{}/api/panel/play/session", fixture.base))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&body).expect("请求 JSON"));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request.send().await.expect("创建预览会话");
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+async fn preview_delete(
+    fixture: &Fixture,
+    token: Option<&str>,
+    id: &str,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = fixture
+        .client
+        .delete(format!("{}/api/panel/play/session/{id}", fixture.base));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request.send().await.expect("删除预览会话");
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+fn first_preview_line(body: &str, marker: &str) -> String {
+    body.lines()
+        .find(|line| !line.starts_with('#') && line.contains(marker))
+        .unwrap_or_else(|| panic!("缺少预览地址 {marker}：{body}"))
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+async fn preview_session_requires_admin() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let viewer = preview_login(&fixture, "viewer", "viewer").await;
+    let target =
+        json!({"target": {"type": "url", "url": format!("{}/live.m3u8", fixture.upstream)}});
+    let (status, _) = preview_post(&fixture, None, target.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = preview_post(&fixture, Some(&viewer), target.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = preview_post(&fixture, Some(&admin), target).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("会话 ID");
+    assert_eq!(id.len(), 32);
+    assert!(id
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+    assert_eq!(body["protocol"], json!("hls"));
+    assert!(body["expires_at"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(body["note"], json!("临时预览，不修改配置"));
+    assert_eq!(
+        body["play_url"],
+        json!(format!("{}/api/preview/{id}.m3u8", fixture.base))
+    );
+}
+
+#[tokio::test]
+async fn preview_hls_rewrites_playlist_and_proxies_segments() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {
+            "type": "url",
+            "url": format!("{}/live.m3u8", fixture.upstream),
+            "headers": {"X-Token": "abc123"}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("会话 ID").to_string();
+    let play_url = body["play_url"].as_str().expect("播放地址").to_string();
+    let response = fixture.client.get(&play_url).send().await.expect("根清单");
+    assert_eq!(response.status(), StatusCode::OK);
+    let root = response.text().await.expect("正文");
+    assert!(root.contains("# x-token=abc123"), "{root}");
+    assert!(
+        root.contains(&format!("/api/preview/{id}/item/")),
+        "{root}"
+    );
+    assert!(!root.contains("seg1.ts"), "{root}");
+    let item = first_preview_line(&root, "/api/preview/");
+    let item_url = if item.starts_with("http") {
+        item
+    } else {
+        format!("{}{}", fixture.base, item)
+    };
+    let response = fixture.client.get(&item_url).send().await.expect("切片");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.expect("切片正文").as_ref(), SEGMENT);
+
+    // 主清单里的变体也走改写。
+    let (status, master) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/master.m3u8", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{master}");
+    let master_url = master["play_url"].as_str().expect("主清单地址");
+    let root = fixture
+        .client
+        .get(master_url)
+        .send()
+        .await
+        .expect("主清单")
+        .text()
+        .await
+        .expect("主清单正文");
+    assert!(root.contains("/item/"), "{root}");
+    let variant = first_preview_line(&root, "/api/preview/");
+    let variant_url = if variant.starts_with("http") {
+        variant
+    } else {
+        format!("{}{}", fixture.base, variant)
+    };
+    let variant_body = fixture
+        .client
+        .get(&variant_url)
+        .send()
+        .await
+        .expect("变体")
+        .text()
+        .await
+        .expect("变体正文");
+    let segment = first_preview_line(&variant_body, "/api/preview/");
+    let segment_url = if segment.starts_with("http") {
+        segment
+    } else {
+        format!("{}{}", fixture.base, segment)
+    };
+    let response = fixture
+        .client
+        .get(&segment_url)
+        .send()
+        .await
+        .expect("变体切片");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.expect("切片正文").as_ref(), SEGMENT);
+
+    // 删除后播放地址失效，清单不再暴露上游地址。
+    let (status, deleted) = preview_delete(&fixture, Some(&admin), &id).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted, json!({"ok": true}));
+    let response = fixture
+        .client
+        .get(&play_url)
+        .send()
+        .await
+        .expect("失效清单");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let text = response.text().await.expect("正文");
+    assert!(!text.contains(&fixture.upstream), "{text}");
+    let (status, missing) = preview_delete(&fixture, Some(&admin), &id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"], json!("会话不存在"));
+    assert_eq!(missing["reason"], json!("not_found"));
+}
+
+#[tokio::test]
+async fn preview_dash_playlist_and_segments_work() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/dash/live.mpd", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["protocol"], json!("hls"));
+    let id = body["id"].as_str().expect("会话 ID").to_string();
+    let play_url = body["play_url"].as_str().expect("播放地址").to_string();
+    let root = fixture
+        .client
+        .get(&play_url)
+        .send()
+        .await
+        .expect("DASH 主清单")
+        .text()
+        .await
+        .expect("主清单正文");
+    assert!(
+        root.contains(&format!("/api/preview/{id}/media/video_720p/index.txt")),
+        "{root}"
+    );
+    let media_line = root
+        .lines()
+        .find(|line| line.contains(&format!("/api/preview/{id}/media/video_720p/index.txt")))
+        .expect("媒体清单地址");
+    let media_url = if media_line.starts_with("http") {
+        media_line.to_string()
+    } else {
+        format!("{}{}", fixture.base, media_line)
+    };
+    let media = fixture
+        .client
+        .get(&media_url)
+        .send()
+        .await
+        .expect("媒体清单")
+        .text()
+        .await
+        .expect("媒体清单正文");
+    assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
+    let segment = first_preview_line(&media, &format!("/api/preview/{id}/media/video_720p/"));
+    let segment_url = if segment.starts_with("http") {
+        segment
+    } else {
+        format!("{}{}", fixture.base, segment)
+    };
+    let response = fixture
+        .client
+        .get(&segment_url)
+        .send()
+        .await
+        .expect("DASH 切片");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.bytes().await.expect("切片正文").as_ref(),
+        b"dash-segment"
+    );
+}
+
+#[tokio::test]
+async fn preview_direct_streams_bytes_and_range() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/clip.mp4", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["protocol"], json!("native"));
+    let id = body["id"].as_str().expect("会话 ID");
+    let play_url = body["play_url"].as_str().expect("播放地址");
+    assert_eq!(
+        play_url,
+        format!("{}/api/preview/{id}/direct", fixture.base)
+    );
+    let response = fixture.client.get(play_url).send().await.expect("直链");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        response.bytes().await.expect("直链正文").as_ref(),
+        b"mp4-bytes"
+    );
+
+    let response = fixture
+        .client
+        .get(play_url)
+        .header(header::RANGE, "bytes=0-3")
+        .send()
+        .await
+        .expect("Range 直链");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-3/9")
+    );
+    assert_eq!(
+        response.bytes().await.expect("Range 正文").as_ref(),
+        b"mp4-"
+    );
+}
+
+#[tokio::test]
+async fn preview_inherits_source_and_channel_headers() {
+    let fixture = fixture_with_extra(
+        r#"{"playlist":{"sources":[{"id":"ps1","name":"带请求头源","url":"http://placeholder.test/source.m3u","headers":["X-Token: abc123"]}]}}"#,
+    )
+    .await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let live = format!("{}/live.m3u8", fixture.upstream);
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": live, "source_id": "ps1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root = fixture
+        .client
+        .get(body["play_url"].as_str().expect("播放地址"))
+        .send()
+        .await
+        .expect("源清单")
+        .text()
+        .await
+        .expect("源清单正文");
+    assert!(root.contains("# x-token=abc123"), "{root}");
+
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "channel", "gid": "pg", "cid": "c1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root = fixture
+        .client
+        .get(body["play_url"].as_str().expect("播放地址"))
+        .send()
+        .await
+        .expect("频道清单")
+        .text()
+        .await
+        .expect("频道清单正文");
+    assert!(root.contains("# x-token=abc123"), "{root}");
+    assert!(root.contains("# x-group=group"), "{root}");
+}
+
+#[tokio::test]
+async fn preview_validates_targets_and_session_limit() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let live = format!("{}/live.m3u8", fixture.upstream);
+    let cases = [
+        (
+            json!({"target": {"type": "url", "url": "ftp://example.com/a.m3u8"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"target": {"type": "channel", "gid": "ar", "cid": "c1"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"target": {"type": "channel", "gid": "pg", "cid": "nope"}}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"target": {"type": "url", "url": live, "source_id": "nope"}}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"target": {"type": "url", "url": format!("{}/missing.m3u8", fixture.upstream)}}),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ];
+    for (target, expected) in cases {
+        let (status, body) = preview_post(&fixture, Some(&admin), target.clone()).await;
+        assert_eq!(status, expected, "{target} → {body}");
+        assert!(body["error"].is_string(), "{body}");
+        assert!(body["reason"].is_string(), "{body}");
+    }
+    let unknown = "0".repeat(64);
+    let response = fixture
+        .client
+        .get(format!("{}/api/preview/{unknown}.m3u8", fixture.base))
+        .send()
+        .await
+        .expect("未知会话");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let text = response.text().await.expect("正文");
+    assert!(!text.contains(&fixture.upstream), "{text}");
+    for _ in 0..tv_buddy::preview::MAX_SESSIONS {
+        let (status, body) = preview_post(
+            &fixture,
+            Some(&admin),
+            json!({"target": {"type": "url", "url": live}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": live}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body["error"].is_string(), "{body}");
+    assert!(body["reason"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn group_id_preview_keeps_normal_playback() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"preview","name":"预览组","mode":"proxy","access":"open","channels":[{"id":"c1","name":"普通频道","url":"{upstream}/live.m3u8"}]}]}"#,
+    )
+    .await;
+    let response = fetch(
+        &fixture,
+        &format!("/api/play/preview/c1.m3u8?token={}", fixture.token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("读清单");
+    assert!(body.contains("#EXTM3U"), "{body}");
+    assert!(
+        body.contains("/media/preview/c1/"),
+        "普通频道仍应生成本地切片地址：{body}"
+    );
+}
+
+#[tokio::test]
+async fn preview_channel_rejects_missing_or_non_http_url() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"v","name":"校验组","mode":"proxy","access":"open","channels":[{"id":"empty","name":"空地址","url":""},{"id":"ftp","name":"FTP","url":"ftp://example.com/a.m3u8"}]}]}"#,
+    )
+    .await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    for (cid, reason) in [("empty", "missing_url"), ("ftp", "unsupported_scheme")] {
+        let (status, body) = preview_post(
+            &fixture,
+            Some(&admin),
+            json!({"target": {"type": "channel", "gid": "v", "cid": cid}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cid} → {body}");
+        assert_eq!(body["reason"], json!(reason), "{cid} → {body}");
+    }
+}
+
+#[tokio::test]
+async fn preview_dash_refetch_failure_returns_502() {
+    let fixture = fixture_with_extra(
+        r#"{"cache":{"dash":{"retry_max":0,"retry_initial_ms":1}}}"#,
+    )
+    .await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/dash/flaky.mpd", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("会话 ID").to_string();
+
+    PREVIEW_MPD_FAIL.store(true, Ordering::SeqCst);
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/preview/{id}/media/video_720p/stale.m4s",
+            fixture.base
+        ))
+        .send()
+        .await
+        .expect("媒体清单请求");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn preview_dash_multitrack_keeps_both_track_entries() {
+    let fixture = fixture().await;
+    MULTI_MPD_HITS.store(0, Ordering::SeqCst);
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/multi.mpd", fixture.upstream),
+        headers: Vec::new(),
+        proxy: None,
+        keep_seconds: 2,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "multi", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/preview/multi/media/video_720p/index.txt"),
+        "{master}"
+    );
+    assert!(
+        master.contains("/api/preview/multi/media/audio-zh/index.txt"),
+        "{master}"
+    );
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(
+            &fixture.state,
+            "multi",
+            "video_720p/index.txt",
+            &fixture.base,
+        )
+        .await
+        .expect("视频清单");
+    let video_playlist = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("视频清单正文");
+    let video_playlist = String::from_utf8_lossy(&video_playlist);
+    let video_segment = video_playlist
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/multi/media/video_720p/"))
+        .expect("视频切片地址")
+        .split("/api/preview/multi/media/")
+        .nth(1)
+        .expect("视频切片路径")
+        .to_string();
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", "audio-zh/index.txt", &fixture.base)
+        .await
+        .expect("音频清单");
+    let audio_playlist = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("音频清单正文");
+    let audio_playlist = String::from_utf8_lossy(&audio_playlist);
+    let audio_segment = audio_playlist
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/multi/media/audio-zh/"))
+        .expect("音频切片地址")
+        .split("/api/preview/multi/media/")
+        .nth(1)
+        .expect("音频切片路径")
+        .to_string();
+
+    let hits_before_segments = MULTI_MPD_HITS.load(Ordering::SeqCst);
+    assert_eq!(hits_before_segments, 3, "主清单 + 两次媒体清单各抓一次");
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", &video_segment, &fixture.base)
+        .await
+        .expect("视频切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("视频切片正文");
+    assert_eq!(bytes.as_ref(), b"multi-video");
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "multi", &audio_segment, &fixture.base)
+        .await
+        .expect("音频切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("音频切片正文");
+    assert_eq!(bytes.as_ref(), b"multi-audio");
+    assert_eq!(
+        MULTI_MPD_HITS.load(Ordering::SeqCst),
+        hits_before_segments,
+        "两轨条目应同时保留，切片不再重拉 MPD"
+    );
+}
+
+#[tokio::test]
+async fn preview_dash_falls_back_to_next_base_url() {
+    POOL_A_HITS.store(0, Ordering::SeqCst);
+    POOL_B_HITS.store(0, Ordering::SeqCst);
+    let fixture = fixture_with_extra(
+        r#"{"cache":{"dash":{"retry_max":2,"retry_initial_ms":1}}}"#,
+    )
+    .await;
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/pool/live.mpd", fixture.upstream),
+        headers: Vec::new(),
+        proxy: None,
+        keep_seconds: 0,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "pool", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/preview/pool/media/video_720p/index.txt"),
+        "{master}"
+    );
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "pool", "video_720p/index.txt", &fixture.base)
+        .await
+        .expect("媒体清单");
+    let media = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("媒体清单正文");
+    let media = String::from_utf8_lossy(&media);
+    let segment = media
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/api/preview/pool/media/video_720p/"))
+        .expect("切片地址")
+        .split("/api/preview/pool/media/")
+        .nth(1)
+        .expect("切片路径")
+        .to_string();
+
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "pool", &segment, &fixture.base)
+        .await
+        .expect("切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("切片正文");
+    assert_eq!(bytes.as_ref(), b"pool-segment");
+    assert_eq!(
+        POOL_A_HITS.load(Ordering::SeqCst),
+        3,
+        "首个地址应重试 retry_max + 1 次"
+    );
+    assert_eq!(POOL_B_HITS.load(Ordering::SeqCst), 1);
 }

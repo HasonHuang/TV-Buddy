@@ -5,6 +5,7 @@ import { api, clearToken, getRole, getToken, setRole, setToken, UNAUTHORIZED_EVE
 import { BrandMark, Icon, type IconName } from './icons';
 import { Confirm, ThemeToggle } from './ui';
 import { GroupsPage } from './groups';
+import { OnlinePlayPage } from './online';
 import { EpgPanelPage, LogsPage, SecurityPage } from './ops';
 import { CachePage, StatsPage } from './cache';
 import { AssetsPage } from './assets';
@@ -28,6 +29,7 @@ type SectionId =
   | 'dashboard'
   | 'cache'
   | 'groups'
+  | 'play'
   | 'quality'
   | 'settings'
   | 'security'
@@ -56,6 +58,7 @@ const NAV: {
   { id: 'dashboard', label: '概览', icon: 'overview', adminOnly: true },
   { id: 'cache', label: '缓存状态', icon: 'cache', adminOnly: true },
   { id: 'groups', label: '分组管理', icon: 'groups', adminOnly: true },
+  { id: 'play', label: '在线播放', icon: 'play', adminOnly: true },
   { id: 'quality', label: '质量校验', icon: 'activity', adminOnly: true },
   { id: 'settings', label: '系统设置', icon: 'settings', adminOnly: true },
   { id: 'security', label: '安全管控', icon: 'security', adminOnly: true },
@@ -499,6 +502,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         )}
         {active === 'cache' && <CachePage />}
         {active === 'groups' && <GroupsPage onDirtyChange={markGroupsDirty} />}
+        {active === 'play' && <OnlinePlayPage />}
         {active === 'quality' && (
           <QualityPage onDirtyChange={markQualityDirty} />
         )}

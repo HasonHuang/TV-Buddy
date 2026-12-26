@@ -11,6 +11,8 @@ import {
 } from '../api';
 import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
+import { PreviewButton, type PreviewRequest } from '../player/PreviewButton';
+import { previewRequestIssue } from '../player/preview-target.js';
 import {
   bulkAction,
   bulkChannelTarget,
@@ -222,6 +224,7 @@ export function ChannelTable({
   onQualityChannels,
   qualityReadOnly,
   onError,
+  onPreview,
 }: {
   source: EditableSource;
   existingGroups: ExistingGroupOption[];
@@ -246,6 +249,8 @@ export function ChannelTable({
   qualityReadOnly?: boolean;
   /** 质量批量失败走错误条，不用成功 toast。 */
   onError: (message: string) => void;
+  /** 打开频道预览弹窗；使用行内原始地址，未保存草稿也可用。 */
+  onPreview: (request: PreviewRequest) => void;
 }) {
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<StateFilter>('all');
@@ -750,6 +755,14 @@ export function ChannelTable({
                 const finalGroup = finalGroupFor(row, view.override);
                 const hasTarget = view.target !== null;
                 const quality = qualityOf(row);
+                const previewRequest: PreviewRequest = {
+                  kind: 'url',
+                  url: row.url,
+                  sourceId: source.id || undefined,
+                  name: row.raw_name || row.tvg_id || row.key,
+                  sourceName: source.name,
+                };
+                const previewIssue = previewRequestIssue(previewRequest);
                 return (
                   <tr key={row.key} className={selected.has(row.key) ? 'selected' : ''}>
                     <td className="channel-check">
@@ -856,10 +869,17 @@ export function ChannelTable({
                       </Badge>
                     </td>
                     <td>
-                      {row.base_state === 'global_excluded' ? (
-                        <span className="muted">—</span>
-                      ) : (
-                        <div className="channel-row-actions">
+                      <div className="channel-row-actions">
+                        <PreviewButton
+                          request={previewRequest}
+                          onOpen={onPreview}
+                          disabled={previewIssue !== null}
+                          reason={previewIssue ? previewIssue.hint : undefined}
+                        />
+                        {row.base_state === 'global_excluded' ? (
+                          <span className="muted">—</span>
+                        ) : (
+                          <>
                           {row.base_state !== 'group_dropped' ? (
                             <>
                               {canKeep(view) ? (
@@ -933,8 +953,9 @@ export function ChannelTable({
                           >
                             改派分组…
                           </button>
-                        </div>
-                      )}
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

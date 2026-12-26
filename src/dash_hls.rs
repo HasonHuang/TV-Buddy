@@ -143,10 +143,29 @@ struct Session {
     video_ok: HashMap<String, (String, Instant)>,
 }
 
+/// 预览 DASH 会话的取数参数。
+#[derive(Debug, Clone)]
+pub struct PreviewDashConfig {
+    pub upstream: String,
+    pub headers: Vec<(String, String)>,
+    pub proxy: Option<crate::config::model::ProxyCfg>,
+    pub keep_seconds: u64,
+    pub pool: u32,
+}
+
+/// 一个临时预览 DASH 会话。
+#[derive(Debug)]
+struct PreviewSession {
+    config: PreviewDashConfig,
+    entries: HashMap<String, Entry>,
+    last: Instant,
+}
+
 /// DASH 会话管理器。
 #[derive(Default)]
 pub struct Manager {
     sessions: Mutex<HashMap<String, Session>>,
+    preview: Mutex<HashMap<String, PreviewSession>>,
     janitor: AtomicBool,
 }
 
@@ -411,6 +430,251 @@ impl Manager {
         });
     }
 
+    /// 生成预览主清单，并登记独立预览会话。
+    pub async fn preview_master(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        sid: &str,
+        config: PreviewDashConfig,
+        self_base: &str,
+    ) -> Result<String, String> {
+        let dash = state.snapshot().cache.dash.clone();
+        let (xml, final_url) = fetch_mpd_preview(state, &config, &dash).await?;
+        let presentation = dash::parse_presentation(&xml, &final_url)
+            .map_err(|error| format!("MPD 解析失败: {error:#}"))?;
+        let body = render_master_with(&presentation, "preview", sid, self_base, "", true);
+        let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        preview.retain(|_, session| {
+            now.saturating_duration_since(session.last) <= crate::preview::SESSION_TTL
+        });
+        preview.insert(
+            sid.to_string(),
+            PreviewSession {
+                config,
+                entries: HashMap::new(),
+                last: now,
+            },
+        );
+        Ok(body)
+    }
+
+    /// 处理预览 DASH 子路径：媒体清单、init、切片。
+    pub async fn preview_serve(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        sid: &str,
+        rest: &str,
+        self_base: &str,
+    ) -> Option<Response> {
+        let config = self.preview_touch(sid)?;
+        let (track, file) = rest.split_once('/')?;
+        if track.is_empty() || file.is_empty() {
+            return None;
+        }
+        let dash = state.snapshot().cache.dash.clone();
+        if file == "index.txt" || file == "index.m3u8" {
+            let (xml, final_url) = match fetch_mpd_preview(state, &config, &dash).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH 媒体清单抓取失败");
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
+                }
+            };
+            let presentation = match dash::parse_presentation(&xml, &final_url) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH MPD 解析失败");
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
+                }
+            };
+            let Some(stream) = presentation
+                .streams
+                .iter()
+                .find(|stream| stream.name == track)
+            else {
+                return Some((StatusCode::NOT_FOUND, "Segment not found").into_response());
+            };
+            let formats = disguise_formats(state);
+            // 预览直播窗口最多 30 秒；静态 MPD 保留全部分段。
+            let window = if presentation.is_live {
+                preview_window(config.keep_seconds, dash.playlist_min_secs)
+            } else {
+                0
+            };
+            let rendered = render_media(
+                &presentation,
+                stream,
+                MediaOptions {
+                preview: true,
+                    gid: "preview",
+                    cid: sid,
+                    self_base,
+                    slice: "",
+                    keep_seconds: window,
+                    pool_size: 1,
+                    formats: &formats,
+                    track_index: presentation
+                        .streams
+                        .iter()
+                        .position(|candidate| candidate.name == track)
+                        .unwrap_or(0),
+                    start_offset: if presentation.is_live {
+                        dash.start_time_offset_secs.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    publish_delay_secs: dash.publish_delay_secs,
+                    fetch_extra_segments: dash.fetch_extra_segments,
+                },
+            );
+            self.preview_set_track_entries(sid, track, rendered.entries);
+            let mut response = Response::new(Body::from(rendered.body));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let cache = if presentation.is_live {
+                "public, max-age=2, s-maxage=2"
+            } else {
+                "public, max-age=5, s-maxage=5"
+            };
+            insert_header(&mut response, header::CACHE_CONTROL, cache);
+            return Some(response);
+        }
+
+        let mut entry = self.preview_entry(sid, rest);
+        if entry.is_none() {
+            let (xml, final_url) = match fetch_mpd_preview(state, &config, &dash).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH 重新抓取 MPD 失败");
+                    state.stats.record_upstream_failure();
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
+                }
+            };
+            let presentation = match dash::parse_presentation(&xml, &final_url) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(sid, error = %error, "预览 DASH 重新解析 MPD 失败");
+                    state.stats.record_upstream_failure();
+                    return Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response());
+                }
+            };
+            let formats = disguise_formats(state);
+            let window = if presentation.is_live {
+                preview_window(config.keep_seconds, dash.playlist_min_secs)
+            } else {
+                0
+            };
+            let start_offset = if presentation.is_live {
+                dash.start_time_offset_secs.max(0.0)
+            } else {
+                0.0
+            };
+            let mut entries = Vec::new();
+            for (index, stream) in presentation.streams.iter().enumerate() {
+                let rendered = render_media(
+                    &presentation,
+                    stream,
+                    MediaOptions {
+                        preview: true,
+                        gid: "preview",
+                        cid: sid,
+                        self_base,
+                        slice: "",
+                        keep_seconds: window,
+                        pool_size: 1,
+                        formats: &formats,
+                        track_index: index,
+                        start_offset,
+                        publish_delay_secs: dash.publish_delay_secs,
+                        fetch_extra_segments: dash.fetch_extra_segments,
+                    },
+                );
+                entries.extend(rendered.entries);
+            }
+            self.preview_set_entries(sid, entries);
+            entry = self.preview_entry(sid, rest);
+        }
+        let Some(entry) = entry else {
+            return Some((StatusCode::NOT_FOUND, "Segment not found").into_response());
+        };
+        let timeout = Duration::from_secs(dash.segment_timeout_secs.clamp(1, 120));
+        let mut last_error = None;
+        for plan in attempt_plan(entry.urls.len(), false, dash.retry_max) {
+            let url = &entry.urls[plan.url];
+            match tokio::time::timeout(timeout, fetch_bytes_preview(state, &config, url)).await {
+                Ok(Ok(bytes)) => {
+                    return Some(bytes_response(bytes, &entry, "no-store"));
+                }
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => last_error = Some("segment timeout".to_string()),
+            }
+            if let Some(round) = plan.sleep {
+                tokio::time::sleep(retry_delay(&dash, round as u32)).await;
+            }
+        }
+        warn!(
+            sid,
+            path = rest,
+            error = last_error.as_deref().unwrap_or("no url"),
+            "预览 DASH 切片抓取失败"
+        );
+        state.stats.record_upstream_failure();
+        Some((StatusCode::BAD_GATEWAY, "Upstream Error").into_response())
+    }
+
+    /// 删除预览 DASH 会话。
+    pub fn preview_remove(&self, sid: &str) {
+        self.preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sid);
+    }
+
+    fn preview_touch(&self, sid: &str) -> Option<PreviewDashConfig> {
+        let now = Instant::now();
+        let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = preview.get(sid).is_some_and(|session| {
+            now.saturating_duration_since(session.last) > crate::preview::SESSION_TTL
+        });
+        if expired {
+            preview.remove(sid);
+            return None;
+        }
+        let session = preview.get_mut(sid)?;
+        session.last = now;
+        Some(session.config.clone())
+    }
+
+    fn preview_entry(&self, sid: &str, rest: &str) -> Option<Entry> {
+        self.preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sid)
+            .and_then(|session| session.entries.get(rest).cloned())
+    }
+
+    fn preview_set_entries(&self, sid: &str, entries: Vec<(String, Entry)>) {
+        let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = preview.get_mut(sid) {
+            session.entries.clear();
+            session.entries.extend(entries);
+            session.last = Instant::now();
+        }
+    }
+
+    /// 只替换某条轨道的条目，保留其他轨道已登记的切片。
+    fn preview_set_track_entries(&self, sid: &str, track: &str, entries: Vec<(String, Entry)>) {
+        let prefix = format!("{track}/");
+        let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = preview.get_mut(sid) {
+            session.entries.retain(|key, _| !key.starts_with(&prefix));
+            session.entries.extend(entries);
+            session.last = Instant::now();
+        }
+    }
+
     /// 生成 HLS 主清单，并登记会话。
     pub async fn master(
         self: &Arc<Self>,
@@ -508,6 +772,7 @@ impl Manager {
                 &presentation,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid,
                     cid,
                     self_base,
@@ -564,6 +829,7 @@ impl Manager {
                             &presentation,
                             stream,
                             MediaOptions {
+                            preview: false,
                                 gid,
                                 cid,
                                 self_base,
@@ -687,6 +953,24 @@ pub fn render_master(
     self_base: &str,
     slice: &str,
 ) -> String {
+    render_master_with(presentation, gid, cid, self_base, slice, false)
+}
+
+fn render_master_with(
+    presentation: &Presentation,
+    gid: &str,
+    cid: &str,
+    self_base: &str,
+    slice: &str,
+    preview: bool,
+) -> String {
+    let stream_url = |stream: &Stream| {
+        if preview {
+            preview_media_url(self_base, cid, &format!("{}/index.txt", stream.name))
+        } else {
+            media_url(self_base, gid, cid, &stream.name, slice)
+        }
+    };
     let audio: Vec<&Stream> = presentation
         .streams
         .iter()
@@ -710,7 +994,7 @@ pub fn render_master(
         }
         body.push_str(&format!(
             ",URI=\"{}\"\n",
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
     for (index, stream) in text.iter().enumerate() {
@@ -719,7 +1003,7 @@ pub fn render_master(
             escape(stream.lang.as_deref().unwrap_or("und")),
             escape(&audio_label(stream)),
             if index == 0 { "YES" } else { "NO" },
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
 
@@ -766,7 +1050,7 @@ pub fn render_master(
         body.push_str(&format!(
             "#EXT-X-STREAM-INF:{}\n{}\n",
             attrs.join(","),
-            media_url(self_base, gid, cid, &stream.name, slice)
+            stream_url(stream)
         ));
     }
     body
@@ -774,6 +1058,8 @@ pub fn render_master(
 
 /// 媒体清单渲染参数。
 struct MediaOptions<'a> {
+    /// 预览模式：媒体地址改用 `/api/preview/{sid}/media/...`。
+    preview: bool,
     gid: &'a str,
     cid: &'a str,
     self_base: &'a str,
@@ -795,6 +1081,7 @@ fn render_media(
     options: MediaOptions<'_>,
 ) -> RenderedMedia {
     let MediaOptions {
+        preview,
         gid,
         cid,
         self_base,
@@ -859,7 +1146,7 @@ fn render_media(
         ));
         body.push_str(&format!(
             "#EXT-X-MAP:URI=\"{}\"\n",
-            media_file_url(self_base, gid, cid, &path, slice)
+            media_file_url_for(preview, self_base, gid, cid, &path, slice)
         ));
     }
     for (index, segment) in picked.iter().enumerate() {
@@ -884,7 +1171,7 @@ fn render_media(
         body.push_str(&format!(
             "#EXTINF:{:.6},\n{}\n",
             segment.duration.max(0.001),
-            media_file_url(self_base, gid, cid, &path, slice)
+            media_file_url_for(preview, self_base, gid, cid, &path, slice)
         ));
     }
     if !is_live {
@@ -1011,8 +1298,32 @@ fn short_hash(url: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+/// 预览媒体地址：统一挂在 `/api/preview/{sid}/media/...` 下。
+fn preview_media_url(self_base: &str, sid: &str, rest: &str) -> String {
+    format!(
+        "{}/api/preview/{sid}/media/{}",
+        self_base.trim_end_matches('/'),
+        rest.trim_start_matches('/')
+    )
+}
+
 fn media_url(self_base: &str, gid: &str, cid: &str, track: &str, slice: &str) -> String {
     crate::paths::play_url(self_base, gid, cid, slice, &format!("{track}/index.txt"))
+}
+
+fn media_file_url_for(
+    preview: bool,
+    self_base: &str,
+    gid: &str,
+    cid: &str,
+    rest: &str,
+    slice: &str,
+) -> String {
+    if preview {
+        preview_media_url(self_base, cid, rest)
+    } else {
+        media_file_url(self_base, gid, cid, rest, slice)
+    }
 }
 
 fn media_file_url(self_base: &str, gid: &str, cid: &str, rest: &str, slice: &str) -> String {
@@ -1159,6 +1470,77 @@ fn effective_keep(group_keep: u64, playlist_min_secs: f64) -> u64 {
     }
 }
 
+/// 预览直播窗口：上限 30 秒，下限 1 秒。
+fn preview_window(keep_seconds: u64, playlist_min_secs: f64) -> u64 {
+    effective_keep(keep_seconds, playlist_min_secs).clamp(1, 30)
+}
+
+fn preview_client(state: &Arc<AppState>, config: &PreviewDashConfig) -> reqwest::Client {
+    match config.proxy.as_ref() {
+        Some(proxy) => state.client_for_proxy(proxy),
+        None => state.http.clone(),
+    }
+}
+
+async fn preview_get(
+    state: &Arc<AppState>,
+    config: &PreviewDashConfig,
+    url: &str,
+) -> Result<(String, Vec<u8>), String> {
+    let client = preview_client(state, config);
+    let mut request = client.get(url);
+    for (name, value) in &config.headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let final_url = response.url().to_string();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| error.to_string())?
+        .to_vec();
+    Ok((final_url, bytes))
+}
+
+async fn fetch_mpd_preview(
+    state: &Arc<AppState>,
+    config: &PreviewDashConfig,
+    dash: &crate::config::model::CacheDashCfg,
+) -> Result<(String, String), String> {
+    let timeout = Duration::from_secs(dash.mpd_timeout_secs.clamp(1, 120));
+    let attempts = dash.retry_max.min(32);
+    let mut last_error = String::new();
+    for attempt in 0..=attempts {
+        match tokio::time::timeout(timeout, preview_get(state, config, &config.upstream)).await {
+            Ok(Ok((final_url, bytes))) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                return Ok((text, final_url));
+            }
+            Ok(Err(error)) => last_error = error,
+            Err(_) => last_error = "MPD timeout".to_string(),
+        }
+        if attempt < attempts {
+            tokio::time::sleep(retry_delay(dash, attempt)).await;
+        }
+    }
+    Err(format!("Upstream Error: {last_error}"))
+}
+
+async fn fetch_bytes_preview(
+    state: &Arc<AppState>,
+    config: &PreviewDashConfig,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    preview_get(state, config, url)
+        .await
+        .map(|(_, bytes)| bytes)
+}
+
 /// 拉取 MPD，按 `[cache.dash]` 的超时与重试参数执行。
 async fn fetch_mpd(
     state: &Arc<AppState>,
@@ -1253,6 +1635,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1282,6 +1665,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "http://self",
@@ -1327,6 +1711,7 @@ mod tests {
                 &presentation,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "http://self",
@@ -1378,6 +1763,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1419,6 +1805,7 @@ mod tests {
                 &p,
                 stream,
                 MediaOptions {
+                preview: false,
                     gid: "g",
                     cid: "c",
                     self_base: "",
@@ -1698,6 +2085,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1724,6 +2112,7 @@ mod tests {
             &p,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1758,6 +2147,7 @@ mod tests {
             &live,
             stream,
             MediaOptions {
+            preview: false,
                 gid: "g",
                 cid: "c",
                 self_base: "",
@@ -1784,6 +2174,28 @@ mod tests {
         let mut config = config;
         config.min_request_interval_ms = 500;
         assert_eq!(retry_delay(&config, 0).as_millis(), 500);
+    }
+
+    #[test]
+    fn preview_touch_rejects_expired_session() {
+        let manager = Manager::new();
+        let config = PreviewDashConfig {
+            upstream: "http://up/live.mpd".to_string(),
+            headers: Vec::new(),
+            proxy: None,
+            keep_seconds: 30,
+            pool: 1,
+        };
+        manager.preview.lock().unwrap().insert(
+            "sid".to_string(),
+            PreviewSession {
+                config,
+                entries: HashMap::new(),
+                last: Instant::now() - crate::preview::SESSION_TTL - Duration::from_secs(1),
+            },
+        );
+        assert!(manager.preview_touch("sid").is_none());
+        assert!(manager.preview.lock().unwrap().is_empty());
     }
 
     #[test]

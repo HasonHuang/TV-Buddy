@@ -24,6 +24,8 @@ import { QualityBadges } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
 import { ScriptManagerModal } from './scripts';
+import { ChannelPreviewModal } from './player/ChannelPreviewModal';
+import { PreviewButton, type PreviewRequest } from './player/PreviewButton';
 import { SortViewDialog } from './sort-view';
 import {
   Badge,
@@ -847,6 +849,8 @@ export function GroupsPage({
     data: QualityEffective | null;
   } | null>(null);
   const [tracks, setTracks] = useState<{ gid: string; cid: string; body: string } | null>(null);
+  /** 正在预览的频道。空表示未打开预览弹窗。 */
+  const [previewRequest, setPreviewRequest] = useState<PreviewRequest | null>(null);
   /** 多选：批量删除与批量导出。 */
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
@@ -2873,6 +2877,25 @@ export function GroupsPage({
                               </button>
                             </div>
                           )}
+                          <PreviewButton
+                            request={{
+                              kind: 'channel',
+                              gid: group.id,
+                              cid: channel.id,
+                              name: channel.name || channel.id,
+                              mode:
+                                typeof effectiveMode === 'string'
+                                  ? effectiveMode
+                                  : undefined,
+                              groupName: group.name,
+                              archived: group.access === 'archived',
+                            }}
+                            onOpen={setPreviewRequest}
+                            disabled={channel.url.trim() === ''}
+                            reason={
+                              channel.url.trim() === '' ? '该频道没有地址' : undefined
+                            }
+                          />
                           <button
                             className="chip icon-only"
                             title="复制播放地址"
@@ -3803,6 +3826,11 @@ export function GroupsPage({
           onDirtyChange={onDirtyChange}
         />
       )}
+
+      <ChannelPreviewModal
+        request={previewRequest}
+        onClose={() => setPreviewRequest(null)}
+      />
 
       {node}
     </>
