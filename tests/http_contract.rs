@@ -325,6 +325,21 @@ async fn upstream_file(
                 .into_response();
         }
     }
+    // 预览请求头校验：缺少 X-Token 时返回 404。
+    if path == "dash/header.mpd" {
+        let ok = incoming
+            .get("x-token")
+            .and_then(|value| value.to_str().ok())
+            == Some("preview-token");
+        if !ok {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_MPD.as_bytes(),
+        )
+            .into_response();
+    }
     // 重定向 MPD：入口先 307 到 /proxy/jump-dir/live.mpd，清单内 BaseURL 为相对地址。
     if path == "jump-mpd" {
         return (
@@ -7641,6 +7656,66 @@ async fn proxy_mode_rewrites_mpd_base_url_and_proxies_segments() {
         segment.bytes().await.expect("读切片").as_ref(),
         b"dash-base-segment"
     );
+}
+
+#[tokio::test]
+async fn preview_dash_master_keeps_static_segments_and_forwards_headers() {
+    let fixture = fixture().await;
+    let config = tv_buddy::dash_hls::PreviewDashConfig {
+        upstream: format!("{}/dash/header.mpd", fixture.upstream),
+        headers: vec![("X-Token".to_string(), "preview-token".to_string())],
+        proxy: None,
+        keep_seconds: 2,
+        pool: 1,
+    };
+    let master = fixture
+        .state
+        .dash_hls
+        .preview_master(&fixture.state, "sid1", config, &fixture.base)
+        .await
+        .expect("主清单");
+    assert!(
+        master.contains("/api/play/preview/sid1/video_720p/index.txt"),
+        "{master}"
+    );
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(
+            &fixture.state,
+            "sid1",
+            "video_720p/index.txt",
+            &fixture.base,
+        )
+        .await
+        .expect("媒体清单");
+    let media = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("正文");
+    let media = String::from_utf8_lossy(&media);
+    // 静态 MPD 不做直播窗口截断：keep_seconds=2 仍保留全部 4 段。
+    assert_eq!(media.matches("#EXTINF:").count(), 4, "{media}");
+    assert!(media.contains("/media/preview/sid1/video_720p/"), "{media}");
+    let segment = media
+        .lines()
+        .find(|line| !line.starts_with('#') && line.contains("/media/preview/sid1/video_720p/"))
+        .expect("切片地址");
+    let rest = segment
+        .split("/media/preview/sid1/")
+        .nth(1)
+        .expect("切片路径");
+    let response = fixture
+        .state
+        .dash_hls
+        .preview_serve(&fixture.state, "sid1", rest, &fixture.base)
+        .await
+        .expect("切片响应");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("切片正文");
+    assert_eq!(bytes.as_ref(), b"dash-segment");
+    // 预览会话不进入普通 DASH 会话表与状态视图。
+    assert!(fixture.state.dash_hls.status().is_empty());
 }
 
 #[tokio::test]

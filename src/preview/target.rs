@@ -17,7 +17,10 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionTarget {
-    Channel { gid: String, cid: String },
+    Channel {
+        gid: String,
+        cid: String,
+    },
     Url {
         url: String,
         #[serde(default)]
@@ -139,8 +142,7 @@ pub fn parse_header_lines(lines: &[String]) -> Vec<(String, String)> {
             let (name, value) = raw.split_once(':')?;
             let name = name.trim();
             let value = value.trim();
-            (!name.is_empty() && !value.is_empty())
-                .then(|| (name.to_string(), value.to_string()))
+            (!name.is_empty() && !value.is_empty()).then(|| (name.to_string(), value.to_string()))
         })
         .collect()
 }
@@ -247,9 +249,18 @@ mod tests {
     fn validates_http_urls_only() {
         assert!(validate_http_url("https://example.com/a.m3u8").is_ok());
         assert!(validate_http_url("http://example.com/a.mpd").is_ok());
-        for raw in ["", "   ", "ftp://example.com/a", "file:///etc/passwd", "not a url"] {
+        for raw in [
+            "",
+            "   ",
+            "ftp://example.com/a",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
             let error = validate_http_url(raw).unwrap_err();
-            assert!(matches!(error, ResolveError::BadRequest(_, _)), "{raw}: {error:?}");
+            assert!(
+                matches!(error, ResolveError::BadRequest(_, _)),
+                "{raw}: {error:?}"
+            );
         }
     }
 

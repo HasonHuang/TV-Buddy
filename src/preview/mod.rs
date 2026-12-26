@@ -148,9 +148,7 @@ impl Manager {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, session| {
-                now.saturating_duration_since(session.last_seen()) <= SESSION_TTL
-            });
+            .retain(|_, session| now.saturating_duration_since(session.last_seen()) <= SESSION_TTL);
     }
 }
 
@@ -180,9 +178,7 @@ mod tests {
     fn rejects_over_limit() {
         let manager = Manager::new();
         for _ in 0..MAX_SESSIONS {
-            manager
-                .create(SessionKind::Hls, |_| String::new())
-                .unwrap();
+            manager.create(SessionKind::Hls, |_| String::new()).unwrap();
         }
         assert_eq!(
             manager
@@ -196,9 +192,7 @@ mod tests {
     #[test]
     fn prunes_expired_sessions() {
         let manager = Manager::new();
-        let meta = manager
-            .create(SessionKind::Hls, |_| String::new())
-            .unwrap();
+        let meta = manager.create(SessionKind::Hls, |_| String::new()).unwrap();
         manager.prune(Instant::now() + SESSION_TTL + Duration::from_secs(1));
         assert!(manager.get(&meta.id).is_none());
         assert_eq!(manager.count(), 0);
@@ -207,9 +201,7 @@ mod tests {
     #[test]
     fn removes_session_and_reports_missing() {
         let manager = Manager::new();
-        let meta = manager
-            .create(SessionKind::Hls, |_| String::new())
-            .unwrap();
+        let meta = manager.create(SessionKind::Hls, |_| String::new()).unwrap();
         assert!(manager.remove(&meta.id));
         assert!(!manager.remove(&meta.id));
         assert!(manager.get(&meta.id).is_none());

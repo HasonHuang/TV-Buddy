@@ -84,9 +84,7 @@ pub struct ItemResult {
 
 /// 判定正文属于 HLS、DASH 还是直链媒体。
 pub fn classify_manifest(body: &str) -> ManifestKind {
-    let trimmed = body
-        .trim_start_matches('\u{feff}')
-        .trim_start();
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("#EXTM3U") {
         return ManifestKind::Hls;
     }
@@ -360,10 +358,7 @@ pub async fn fetch_item(
         });
     }
     Ok(ItemResult {
-        content_type: content_type_for(
-            &ext.to_ascii_lowercase(),
-            upstream_type.as_deref(),
-        ),
+        content_type: content_type_for(&ext.to_ascii_lowercase(), upstream_type.as_deref()),
         body: bytes.to_vec(),
     })
 }
@@ -391,7 +386,10 @@ mod tests {
             "http://self/",
             "abc",
         );
-        assert!(out.contains("http://self/api/play/preview/abc/item/"), "{out}");
+        assert!(
+            out.contains("http://self/api/play/preview/abc/item/"),
+            "{out}"
+        );
         assert!(!out.contains("URI=\"init.mp4\""), "{out}");
         assert!(!out.contains("URI=\"key.bin\""), "{out}");
         assert!(!out.contains("\nseg-1.ts\n"), "{out}");
