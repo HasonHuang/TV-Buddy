@@ -52,9 +52,10 @@ pub fn mode_for_source(source_mode: &str, dash: bool) -> String {
 pub fn source_mode_marker(source_mode: &str) -> String {
     match source_mode.trim() {
         "" | "auto" => "sync:auto".to_string(),
-        value if matches!(value, "proxy" | "remux" | "dash" | "redirect" | "rewrite") => {
-            format!("sync:{value}")
-        }
+        value if matches!(
+            value,
+            "proxy" | "remux" | "dash" | "redirect" | "rewrite" | "passthrough"
+        ) => format!("sync:{value}"),
         _ => MODE_SOURCE_MANUAL.to_string(),
     }
 }
@@ -2056,6 +2057,11 @@ mod tests {
         assert_eq!(channel.mode_source(), "sync:auto");
         channel.clear_mode_source();
         assert_eq!(channel.mode_source(), "");
+    }
+
+    #[test]
+    fn source_mode_marker_accepts_passthrough() {
+        assert_eq!(source_mode_marker("passthrough"), "sync:passthrough");
     }
 
     #[test]
