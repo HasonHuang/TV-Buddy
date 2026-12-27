@@ -19,7 +19,7 @@ import {
 } from './api';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
-import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
+import { channelModeOptions, modeCode, modeOptions, modeTip, syncModeOptions } from './modes';
 import { QualityBadges } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
@@ -211,6 +211,8 @@ export type ChannelsPage = {
 
 /** 每组每页 200 条频道。 */
 const CHANNEL_PAGE_SIZE = 200;
+/** 批量改模式里「不改这一类」的选项值；空串另有含义（频道跟随分组）。 */
+const BATCH_NONE = '__none__';
 /** 展开加载的并发上限。 */
 const CHANNEL_LOAD_CONCURRENCY = 4;
 
@@ -817,6 +819,9 @@ export function GroupsPage({
   /** 正在读取频道详情时的 `gid/cid`。 */
   const [openingChannel, setOpeningChannel] = useState('');
   const [confirmBatch, setConfirmBatch] = useState(false);
+  /** 批量改模式弹窗草稿。 */
+  const [batchMode, setBatchMode] = useState<{ group: string; channel: string } | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [removing, setRemoving] = useState<
     {
       kind: 'group' | 'channel';
@@ -2107,6 +2112,94 @@ export function GroupsPage({
     .filter(Boolean)
     .join('、');
 
+  /** 所选频道在已加载列表里的摘要，用来判断是否同步频道。 */
+  const batchChannelItems = useMemo(() => {
+    const map = new Map<string, ChannelItem>();
+    for (const state of Object.values(channelCache)) {
+      for (const item of state.items) map.set(`${item.gid}/${item.id}`, item);
+    }
+    for (const item of activeQuery?.items ?? []) {
+      map.set(`${item.gid}/${item.id}`, item);
+    }
+    return map;
+  }, [channelCache, activeQuery?.items]);
+
+  /** 同步频道或来源未知的频道不能改为直通，按含同步频道保守处理。 */
+  const batchChannelHasSync = selectedChannels.some((item) => {
+    const info = batchChannelItems.get(`${item.gid}/${item.cid}`);
+    return !info || (info.source_id ?? '') !== '';
+  });
+
+  /** 所选分组里含未设置模式的同步频道的分组数。这些分组不能直接改直通。 */
+  const batchUnsafeGroups = groups.filter(
+    (group) => selected.includes(group.id) && group.mode_summary.unsafe_channels > 0,
+  ).length;
+
+  const batchGroupOptions = [
+    {
+      value: BATCH_NONE,
+      label: '不修改分组工作模式',
+      desc: '保持所选分组的当前模式。',
+    },
+    ...modeOptions(),
+  ];
+
+  const batchChannelOptions = [
+    {
+      value: BATCH_NONE,
+      label: '不修改频道工作模式',
+      desc: '保持所选频道的当前设置。',
+    },
+    {
+      value: '',
+      label: '跟随分组',
+      desc: '清除频道单独设置的工作模式。',
+    },
+    ...(batchChannelHasSync ? syncModeOptions() : modeOptions()),
+  ];
+
+  const batchGroupPassthroughBlocked =
+    batchMode?.group === 'passthrough' && batchUnsafeGroups > 0;
+
+  const batchModeChanged =
+    batchMode !== null &&
+    ((selected.length > 0 && batchMode.group !== BATCH_NONE) ||
+      (selectedChannels.length > 0 && batchMode.channel !== BATCH_NONE));
+
+  const applyBatchMode = async () => {
+    if (!batchMode || batchBusy) return;
+    const groupIds = batchMode.group === BATCH_NONE ? [] : selected;
+    const channelTargets = batchMode.channel === BATCH_NONE ? [] : selectedChannels;
+    if (groupIds.length === 0 && channelTargets.length === 0) return;
+    setBatchBusy(true);
+    try {
+      for (const gid of groupIds) {
+        await api('PUT', `/groups/${gid}`, { mode: batchMode.group });
+      }
+      for (const item of channelTargets) {
+        await api('PUT', `/groups/${item.gid}/channels/${item.cid}`, {
+          mode: batchMode.channel === '' ? null : batchMode.channel,
+        });
+      }
+      const changed = [
+        groupIds.length > 0 ? `${groupIds.length} 个分组` : '',
+        channelTargets.length > 0 ? `${channelTargets.length} 个频道` : '',
+      ]
+        .filter(Boolean)
+        .join('、');
+      ok(`已修改 ${changed} 的工作模式`);
+      setBatchMode(null);
+      setSelected([]);
+      setSelectedChannels([]);
+      await reloadAll();
+    } catch (error) {
+      err(error instanceof Error ? error.message : String(error));
+      await reloadAll();
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const head = (
       <PageHead icon="groups" title="分组管理" sub="管理直播分组与频道">
         <button
@@ -2161,7 +2254,7 @@ export function GroupsPage({
         </button>
         <button
           className="ghost"
-          title={multi ? '退出批量选择模式' : '进入批量选择模式，可批量删除分组或频道'}
+          title={multi ? '退出批量选择模式' : '进入批量选择模式，可批量改模式、导出或删除'}
           aria-pressed={multi}
           onClick={() => {
             setMulti(!multi);
@@ -3077,6 +3170,14 @@ export function GroupsPage({
               </button>
             )}
             <button
+              className="chip"
+              title="批量修改所选分组或频道的工作模式"
+              onClick={() => setBatchMode({ group: BATCH_NONE, channel: BATCH_NONE })}
+            >
+              <Icon name="edit" size={12} />
+              修改工作模式
+            </button>
+            <button
               className="chip danger-text"
               title="删除已选分组与频道"
               onClick={() => setConfirmBatch(true)}
@@ -3751,6 +3852,79 @@ export function GroupsPage({
           <pre className="mono" style={{ whiteSpace: 'pre-wrap' }}>
             {tracks.body}
           </pre>
+        </Modal>
+      )}
+
+      {batchMode && (
+        <Modal
+          title="批量修改工作模式"
+          onClose={() => {
+            if (!batchBusy) setBatchMode(null);
+          }}
+          footer={
+            <>
+              <button
+                className="ghost"
+                disabled={batchBusy}
+                onClick={() => setBatchMode(null)}
+              >
+                取消
+              </button>
+              <button
+                disabled={batchBusy || batchGroupPassthroughBlocked || !batchModeChanged}
+                onClick={() => void applyBatchMode()}
+              >
+                {batchBusy ? '保存中…' : '应用修改'}
+              </button>
+            </>
+          }
+        >
+          <p className="muted">已选 {selectionText}。修改会立即保存。</p>
+          {selected.length > 0 && (
+            <Field
+              label="分组工作模式"
+              tip="所选分组统一改为这个模式。组内频道的单独工作模式不会随之改动。"
+            >
+              <Select
+                ariaLabel="批量修改分组工作模式"
+                value={batchMode.group}
+                options={batchGroupOptions}
+                onChange={(group) =>
+                  setBatchMode({ ...batchMode, group })
+                }
+                disabled={batchBusy}
+                width={280}
+              />
+            </Field>
+          )}
+          {selectedChannels.length > 0 && (
+            <Field
+              label="频道工作模式"
+              tip="所选频道统一改为这个模式。选择「跟随分组」会清除频道单独设置。"
+            >
+              <Select
+                ariaLabel="批量修改频道工作模式"
+                value={batchMode.channel}
+                options={batchChannelOptions}
+                onChange={(channel) =>
+                  setBatchMode({ ...batchMode, channel })
+                }
+                disabled={batchBusy}
+                width={280}
+              />
+            </Field>
+          )}
+          {batchGroupPassthroughBlocked && (
+            <p className="msg warn">
+              所选分组中有 {batchUnsafeGroups}{' '}
+              个含未设置模式的同步频道。请先为这些频道设置工作模式，再把分组改为直通。
+            </p>
+          )}
+          {selectedChannels.length > 0 && batchChannelHasSync && (
+            <p className="hint">
+              所选频道含同步频道，不能改为原样直通；其他模式可选。
+            </p>
+          )}
         </Modal>
       )}
 
