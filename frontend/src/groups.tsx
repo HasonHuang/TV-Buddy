@@ -19,7 +19,7 @@ import {
 } from './api';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
-import { channelModeOptions, modeCode, modeOptions, modeTip, syncModeOptions } from './modes';
+import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
 import { QualityBadges } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import { qualityModeOf, qualityWithEnabled, type QualityMode } from './quality-override';
@@ -176,9 +176,6 @@ export type GroupSummary = {
   };
   mode_summary: {
     explicit: number;
-    unsafe_channels: number;
-    unsafe_manual: number;
-    unsafe_backfill: number;
   };
   [key: string]: unknown;
 };
@@ -2112,29 +2109,6 @@ export function GroupsPage({
     .filter(Boolean)
     .join('、');
 
-  /** 所选频道在已加载列表里的摘要，用来判断是否同步频道。 */
-  const batchChannelItems = useMemo(() => {
-    const map = new Map<string, ChannelItem>();
-    for (const state of Object.values(channelCache)) {
-      for (const item of state.items) map.set(`${item.gid}/${item.id}`, item);
-    }
-    for (const item of activeQuery?.items ?? []) {
-      map.set(`${item.gid}/${item.id}`, item);
-    }
-    return map;
-  }, [channelCache, activeQuery?.items]);
-
-  /** 同步频道或来源未知的频道不能改为直通，按含同步频道保守处理。 */
-  const batchChannelHasSync = selectedChannels.some((item) => {
-    const info = batchChannelItems.get(`${item.gid}/${item.cid}`);
-    return !info || (info.source_id ?? '') !== '';
-  });
-
-  /** 所选分组里含未设置模式的同步频道的分组数。这些分组不能直接改直通。 */
-  const batchUnsafeGroups = groups.filter(
-    (group) => selected.includes(group.id) && group.mode_summary.unsafe_channels > 0,
-  ).length;
-
   const batchGroupOptions = [
     {
       value: BATCH_NONE,
@@ -2155,11 +2129,8 @@ export function GroupsPage({
       label: '跟随分组',
       desc: '清除频道单独设置的工作模式。',
     },
-    ...(batchChannelHasSync ? syncModeOptions() : modeOptions()),
+    ...modeOptions(),
   ];
-
-  const batchGroupPassthroughBlocked =
-    batchMode?.group === 'passthrough' && batchUnsafeGroups > 0;
 
   const batchModeChanged =
     batchMode !== null &&
@@ -3261,22 +3232,11 @@ export function GroupsPage({
           {(() => {
             const current = groups.find((group) => group.id === groupForm.form.id);
             const explicit = current?.mode_summary.explicit ?? 0;
-            const unsafeChannels = current?.mode_summary.unsafe_channels ?? 0;
-            const unsafeManual = current?.mode_summary.unsafe_manual ?? 0;
-            const unsafeBackfill = current?.mode_summary.unsafe_backfill ?? 0;
             return (
               <>
                 {explicit > 0 && (
                   <p className="hint">
                     {explicit} 个频道使用单独设置的模式，不受分组修改影响。
-                  </p>
-                )}
-                {groupForm.form.mode === 'passthrough' && unsafeChannels > 0 && (
-                  <p className="msg warn">
-                    组内有 {unsafeChannels} 个同步频道未设置工作模式，直通会绕过凭证。
-                    {unsafeBackfill > 0 && ` 其中 ${unsafeBackfill} 个可按源默认回填。`}
-                    {unsafeManual > 0 &&
-                      ` 另有 ${unsafeManual} 个已选择跟随分组，请为它们设置非直通的显式模式。`}
                   </p>
                 )}
               </>
@@ -3586,12 +3546,6 @@ export function GroupsPage({
               value={channelForm.form.mode}
               options={channelModeOptions(
                 groups.find((group) => group.id === channelForm.gid)?.mode ?? 'proxy',
-                channelForm.form.sourceId !== '',
-                !(
-                  channelForm.form.sourceId !== '' &&
-                  (groups.find((group) => group.id === channelForm.gid)?.mode ?? 'proxy') ===
-                    'passthrough'
-                ),
               )}
               onChange={(next) =>
                 setChannelForm({
@@ -3871,7 +3825,7 @@ export function GroupsPage({
                 取消
               </button>
               <button
-                disabled={batchBusy || batchGroupPassthroughBlocked || !batchModeChanged}
+                disabled={batchBusy || !batchModeChanged}
                 onClick={() => void applyBatchMode()}
               >
                 {batchBusy ? '保存中…' : '应用修改'}
@@ -3913,17 +3867,6 @@ export function GroupsPage({
                 width={280}
               />
             </Field>
-          )}
-          {batchGroupPassthroughBlocked && (
-            <p className="msg warn">
-              所选分组中有 {batchUnsafeGroups}{' '}
-              个含未设置模式的同步频道。请先为这些频道设置工作模式，再把分组改为直通。
-            </p>
-          )}
-          {selectedChannels.length > 0 && batchChannelHasSync && (
-            <p className="hint">
-              所选频道含同步频道，不能改为原样直通；其他模式可选。
-            </p>
           )}
         </Modal>
       )}

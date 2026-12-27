@@ -2037,7 +2037,7 @@ async fn channel_mode_override_and_clear() {
 }
 
 #[tokio::test]
-async fn invalid_and_sync_passthrough_modes_are_rejected() {
+async fn invalid_channel_mode_is_rejected_and_sync_passthrough_is_allowed() {
     let fixture = fixture_with_extra(
         r#"{
             "playlist": {"sources": [{"id":"s1","name":"源","url":"http://up/a.m3u","mode":"sync","playback_mode":"redirect"}]},
@@ -2059,34 +2059,16 @@ async fn invalid_and_sync_passthrough_modes_are_rejected() {
             .send()
     };
 
-    let response = put(
-        "/api/panel/groups/sg/channels/c1",
-        json!({ "mode": "magic" }),
-    )
-    .await
-    .expect("请求");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = put(
-        "/api/panel/groups/sg/channels/c1",
-        json!({ "mode": "passthrough" }),
-    )
-    .await
-    .expect("请求");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = put("/api/panel/groups/sg", json!({ "mode": "passthrough" }))
+    let response = put("/api/panel/groups/sg/channels/c1", json!({ "mode": "magic" }))
         .await
         .expect("请求");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    let response = put(
-        "/api/panel/groups/sg/channels/c1",
-        json!({ "mode": "redirect" }),
-    )
-    .await
-    .expect("请求");
+    let response = put("/api/panel/groups/sg/channels/c1", json!({ "mode": "passthrough" }))
+        .await
+        .expect("请求");
     assert_eq!(response.status(), StatusCode::OK);
+
     let response = put("/api/panel/groups/sg", json!({ "mode": "passthrough" }))
         .await
         .expect("请求");
@@ -2095,7 +2077,31 @@ async fn invalid_and_sync_passthrough_modes_are_rejected() {
     let response = put("/api/panel/groups/sg/channels/c1", json!({ "mode": null }))
         .await
         .expect("请求");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK, "允许继承直通分组");
+}
+
+#[tokio::test]
+async fn sync_source_accepts_passthrough_playback_mode() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let source = json!({
+        "id": "s-pass",
+        "name": "直通源",
+        "url": "http://up/a.m3u",
+        "mode": "sync",
+        "playback_mode": "passthrough"
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/playlist/sources", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(source.to_string())
+        .send()
+        .await
+        .expect("创建源");
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -3536,11 +3542,14 @@ async fn group_import_skips_synced_before_validation() {
     assert_eq!(result["imported"], 0);
     assert_eq!(result["skipped"], 1);
 
-    // 显式包含同步分组时才校验，并返回 400。
+    // 显式包含同步分组时导入，同步频道可以使用直通。
     let response = post("/api/panel/groups/import?include_synced=1")
         .await
         .expect("请求");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["imported"], 1);
 }
 
 #[tokio::test]
@@ -3586,7 +3595,51 @@ async fn group_interface_validates_embedded_channels() {
 }
 
 #[tokio::test]
-async fn put_config_rejects_unsafe_repair_with_400() {
+async fn groups_mode_summary_only_reports_explicit_count() {
+    let fixture = fixture_with_extra(
+        r#"{
+            "groups": [{
+                "id": "g",
+                "name": "G",
+                "mode": "proxy",
+                "access": "public",
+                "channels": [
+                    {"id": "c1", "name": "C1", "url": "http://up/1.m3u8"},
+                    {"id": "c2", "name": "C2", "url": "http://up/2.m3u8", "mode": "redirect"}
+                ]
+            }]
+        }"#,
+    )
+    .await;
+    let session = login(&fixture).await;
+    let body: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/groups", fixture.base))
+            .header("authorization", format!("Bearer {session}"))
+            .send()
+            .await
+            .expect("请求")
+            .text()
+            .await
+            .expect("读正文"),
+    )
+    .expect("JSON");
+    let group = body["items"]
+        .as_array()
+        .expect("分组列表")
+        .iter()
+        .find(|item| item["id"] == "g")
+        .expect("分组 g");
+    let summary = &group["mode_summary"];
+    assert_eq!(summary["explicit"], 1);
+    assert!(summary.get("unsafe_channels").is_none());
+    assert!(summary.get("unsafe_manual").is_none());
+    assert!(summary.get("unsafe_backfill").is_none());
+}
+
+#[tokio::test]
+async fn put_config_accepts_sync_channel_in_passthrough_group() {
     let fixture = fixture_with_extra(
         r#"{
             "playlist": {"sources": [{"id":"s1","name":"源","url":"http://up/a.m3u","mode":"sync","playback_mode":"redirect"}]},
@@ -3627,11 +3680,7 @@ async fn put_config_rejects_unsafe_repair_with_400() {
         .send()
         .await
         .expect("保存配置");
-    assert_eq!(
-        response.status(),
-        StatusCode::BAD_REQUEST,
-        "不安全组合不能被 normalize 静默修复"
-    );
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

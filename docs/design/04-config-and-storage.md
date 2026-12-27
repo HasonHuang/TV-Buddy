@@ -88,7 +88,7 @@
 | `sync_interval_secs` | 0 | 0 继承全局 |
 | `sync_daily_times` | 空 | `HH:MM` 数组。空继承全局；最多 24 个 |
 | `group_prefix` | 空 | 新分组前缀。空值 = 保留原名 |
-| `playback_mode` | `auto` | 托管源禁止 `passthrough` |
+| `playback_mode` | `auto` | `auto` / `proxy` / `remux` / `dash` / `redirect` / `rewrite` / `passthrough` |
 | `format` | `auto` | `auto` / `hls` / `mpd` |
 | `position` | 空 | `top` / `bottom`。空继承 `merge_position` |
 | `headers` | 空 | 抓取请求头，`名称: 值` |
@@ -132,8 +132,10 @@
 
 同步源创建频道时把源的工作模式写成频道显式值，并写 `mode_source`。
 `sync:auto` 表示创建时源为 `auto`；只有源仍为 `auto` 时，URL 类型变化才重算。
+`sync:passthrough` 表示创建时源为直通。
 管理员在频道上设置或清空模式时写 `manual`。回填只处理没有 `manual` 标记的频道。
-同步频道的有效模式不能是 `passthrough`。
+同步频道可以显式或继承使用 `passthrough`，加载时不再自动改写为其他模式。
+`quality.probe_passthrough` 已废弃；质量参与只看全局质量开关与免检层。
 
 「探测失败下线」只在 `[health].enabled = true` 时生效。
 

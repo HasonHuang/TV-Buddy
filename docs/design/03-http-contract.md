@@ -342,7 +342,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | PUT | `/api/panel/groups/{gid}/channels/{cid}` | 局部字段 | `{"ok":true}` | F-004 |
 | DELETE | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"ok":true}`；缺 → `404` `Channel not found` | F-013 §5 |
 | POST | `/api/panel/subs/{id}/backfill-mode` | — | `{"ok":true,"updated":n,"modes":{"<模式>":n}}`；只回填未设置模式且 `mode_source != "manual"` 的同步频道 | 本实现扩展 |
-| GET | `/api/panel/groups` | 可选筛选由前端处理分组织；无组级请求参数 | `{"meta":{"quality_enabled","health_enabled","last_quality_run_id","revision","play_token","sources":[{"id","name","enabled"}]},"items":[{分组配置（不含 `channels`）,"channel_total","quality_summary":{"tested","valid","exempt","exempt_layers"},"view_summary":{"has_view","item_count","matched_channels","remainder_channels","total_channels","unmatched_items"},"mode_summary":{"explicit","unsafe_channels","unsafe_manual","unsafe_backfill"}}]}`；供分组管理页首屏 | 本实现扩展 |
+| GET | `/api/panel/groups` | 可选筛选由前端处理分组织；无组级请求参数 | `{"meta":{"quality_enabled","health_enabled","last_quality_run_id","revision","play_token","sources":[{"id","name","enabled"}]},"items":[{分组配置（不含 `channels`）,"channel_total","quality_summary":{"tested","valid","exempt","exempt_layers"},"view_summary":{"has_view","item_count","matched_channels","remainder_channels","total_channels","unmatched_items"},"mode_summary":{"explicit"}}]}`；供分组管理页首屏 | 本实现扩展 |
 | GET | `/api/panel/channels` | `gid`、`q`、`probe`（`ok\|error\|exempt\|none`）、`source_id`、`access`（`public\|archived`）、`order`（`effective` 默认或 `base`）、`offset`（默认 0）、`limit`（默认 200，最大 500） | `{"items":[{"gid","id","cid","name","source_name","url","play_url","source_id","sync_follow","livestream","effective_mode","mode_differs","all_tracks","has_tvg_id","has_logo","prefetch","view_role","probe":{"state","source","exempt_layer","offline","quality","health"}}],"total","offset","limit","has_more","order","facets":{"groups":[{"id","matched"}],"total_groups"}}`；列表不返回完整编辑字段；`total` 是全部匹配数，不暗中截断 | 本实现扩展 |
 | GET | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"channel":{完整频道配置},"effective":{生效质量设置}}`；仅编辑弹窗打开时调用 | 本实现扩展 |
 | POST | `/api/panel/groups/{gid}/order` | `{"action":"top\|up\|down\|before\|after","anchor":"<gid>"}`；`before`/`after` 需 `anchor` | `{"ok":true}`；缺组 → `404`；缺锚点 → `400` | 本实现扩展 |
@@ -357,7 +357,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | POST | `/api/panel/logo/rename` | — | 体 `{"file","name"}`；保留扩展名；`{"ok":true,"logo":{…}}`；缺文件 → `404`，目标已存在 → `400` | F-012（形状自定） |
 | POST | `/api/panel/logo/restore` | — | 体 `{"file"}`；用 `<cache>/logos/.orig/` 备份覆盖当前文件；`{"ok":true}`；无备份 → `400` | F-012 |
 
-频道字段 `mode` 可设为六种模式或 `null`。`null` 表示继承分组。同步频道的有效模式不能是 `passthrough`；分组 `mode = "passthrough"` 时，组内不能有未设置模式的同步频道，否则接口返回 `400`。
+频道字段 `mode` 可设为六种模式或 `null`。`null` 表示继承分组。同步频道与其他频道使用同一模式规则，可以显式设置 `passthrough`，也可以继承直通分组。
 | POST | `/api/panel/logo/animate` | — | 体 `{"file","effect","quality":"<1..100>"}`；`effect` ∈ `diagonal/vertical/bounce/spot/glow/breathe`；返回 `{"ok":true,"frames":10,"width","height","total_ms":2220,"bytes_before","bytes_after","dirty_ratio"}`；输出动画 WebP（扩展名不变）；PNG/WebP 纯 Rust 解码，其他格式回退 `ffmpeg`；已动画源图 → `400` | F-012 |
 | GET | `/api/panel/logo/match-report` | — | `{"channels","missing","broken","unused","missing_channels":[…],"broken_logos":[…],"unused_logos":[…]}` | F-012（形状自定） |
 | POST | `/api/panel/logo/apply` | — | 体 `{"gid","cid","file"}`；把 `/static/logo/<file>` 写入频道 `logo`；`404` 用于缺文件或未知分组/频道 | F-012（形状自定） |

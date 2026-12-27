@@ -3295,15 +3295,13 @@ mod tests {
             all_work.into_iter().collect();
         assert!(all_slots.contains_key(&SlotKey::Source("s1".into())));
         assert!(!all_slots.contains_key(&SlotKey::Source("s_off".into())));
-        assert!(
-            all_slots
-                .get(&SlotKey::ManualChannel {
-                    gid: "g_pass".into(),
-                    cid: "m_pass".into(),
-                })
-                .is_none_or(|items| items.is_empty()),
-            "passthrough 手动频道不产生工作项"
-        );
+        let pass_work = all_slots
+            .get(&SlotKey::ManualChannel {
+                gid: "g_pass".into(),
+                cid: "m_pass".into(),
+            })
+            .map_or(0, Vec::len);
+        assert_eq!(pass_work, 1, "直通手动频道必须产生工作项");
         let manual_slot = SlotKey::ManualChannel {
             gid: "g_manual".into(),
             cid: "m1".into(),

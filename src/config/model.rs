@@ -52,9 +52,10 @@ pub fn mode_for_source(source_mode: &str, dash: bool) -> String {
 pub fn source_mode_marker(source_mode: &str) -> String {
     match source_mode.trim() {
         "" | "auto" => "sync:auto".to_string(),
-        value if matches!(value, "proxy" | "remux" | "dash" | "redirect" | "rewrite") => {
-            format!("sync:{value}")
-        }
+        value if matches!(
+            value,
+            "proxy" | "remux" | "dash" | "redirect" | "rewrite" | "passthrough"
+        ) => format!("sync:{value}"),
         _ => MODE_SOURCE_MANUAL.to_string(),
     }
 }
@@ -228,47 +229,6 @@ impl Config {
         self.playlist.sync_daily_times =
             normalize_daily_times(std::mem::take(&mut self.playlist.sync_daily_times));
         strip_legacy(&mut self.playlist.extra, &["sync_daily_at"]);
-        let source_modes: std::collections::HashMap<String, String> = self
-            .playlist
-            .sources
-            .iter()
-            .map(|source| (source.id.clone(), source.playback_mode.clone()))
-            .collect();
-        for group in &mut self.groups {
-            let group_passthrough = group.mode == "passthrough";
-            let gid = group.id.clone();
-            for channel in &mut group.channels {
-                if channel.source_id.is_empty() {
-                    continue;
-                }
-                let explicit_passthrough = channel.mode.as_deref() == Some("passthrough");
-                let inherits_passthrough = group_passthrough && channel.mode.is_none();
-                if !explicit_passthrough && !inherits_passthrough {
-                    continue;
-                }
-                let source_mode = source_modes
-                    .get(&channel.source_id)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let mode = match source_mode {
-                    "proxy" | "remux" | "dash" | "redirect" | "rewrite" => source_mode.to_string(),
-                    _ => "redirect".to_string(),
-                };
-                channel.mode = Some(mode.clone());
-                channel.set_mode_source(&source_mode_marker(source_mode));
-                tracing::warn!(
-                    group = %gid,
-                    channel = %channel.id,
-                    mode,
-                    reason = if explicit_passthrough {
-                        "同步频道不能使用直通"
-                    } else {
-                        "分组为直通，同步频道缺少工作模式"
-                    },
-                    "已写入安全模式"
-                );
-            }
-        }
     }
 
     /// 管理员全量保存配置时，把真正改过的频道模式标成手工。
@@ -1141,6 +1101,7 @@ pub struct QualityCfg {
     pub budget_mb_per_run: u64,
     pub max_channels_per_run: u64,
     pub stale_keep_secs: u64,
+    /// 已废弃；保留字段以兼容旧配置。质量参与只看全局开关与免检。
     pub probe_passthrough: bool,
     pub rules: QualityRules,
     #[serde(flatten)]
@@ -2099,7 +2060,12 @@ mod tests {
     }
 
     #[test]
-    fn normalize_repairs_sync_channel_in_passthrough_group() {
+    fn source_mode_marker_accepts_passthrough() {
+        assert_eq!(source_mode_marker("passthrough"), "sync:passthrough");
+    }
+
+    #[test]
+    fn normalize_keeps_sync_channel_in_passthrough_group() {
         let mut config = Config::default();
         config.playlist.sources.push(PlaylistSource {
             id: "s1".into(),
@@ -2123,12 +2089,12 @@ mod tests {
         config.normalize();
 
         let channel = &config.groups[0].channels[0];
-        assert_eq!(channel.mode.as_deref(), Some("redirect"));
-        assert_eq!(channel.mode_source(), "sync:redirect");
+        assert_eq!(channel.mode, None, "同步频道继承直通分组时应保持继承");
+        assert_eq!(channel.mode_source(), "");
     }
 
     #[test]
-    fn normalize_uses_redirect_when_source_is_auto() {
+    fn normalize_keeps_inherited_passthrough_when_source_is_auto() {
         let mut config = Config::default();
         config.playlist.sources.push(PlaylistSource {
             id: "s1".into(),
@@ -2150,14 +2116,11 @@ mod tests {
         });
 
         config.normalize();
-        assert_eq!(
-            config.groups[0].channels[0].mode.as_deref(),
-            Some("redirect")
-        );
+        assert_eq!(config.groups[0].channels[0].mode, None);
     }
 
     #[test]
-    fn normalize_repairs_explicit_passthrough_on_sync_channel() {
+    fn normalize_keeps_explicit_passthrough_on_sync_channel() {
         let mut config = Config::default();
         config.playlist.sources.push(PlaylistSource {
             id: "s1".into(),
@@ -2182,8 +2145,7 @@ mod tests {
         config.normalize();
 
         let channel = &config.groups[0].channels[0];
-        assert_eq!(channel.mode.as_deref(), Some("proxy"));
-        assert_eq!(channel.mode_source(), "sync:proxy");
+        assert_eq!(channel.mode.as_deref(), Some("passthrough"));
     }
 
     #[test]

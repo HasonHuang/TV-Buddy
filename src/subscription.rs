@@ -3910,6 +3910,42 @@ mod tests {
     }
 
     #[test]
+    fn sync_creates_passthrough_channel_and_group() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.playback_mode = "passthrough".into();
+        let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
+        run(&mut config, &source, &entries);
+
+        assert_eq!(config.groups[0].mode, "passthrough");
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.mode.as_deref(), Some("passthrough"));
+        assert_eq!(channel.mode_source(), "sync:passthrough");
+    }
+
+    #[test]
+    fn passthrough_source_does_not_rewrite_existing_channel_mode() {
+        let mut config = config_with_source();
+        let mut source = source();
+        run(
+            &mut config,
+            &source,
+            &urls(&[("c1", "央视", "http://up/c1.m3u8")]),
+        );
+        assert_eq!(config.groups[0].channels[0].mode.as_deref(), Some("proxy"));
+
+        source.playback_mode = "passthrough".into();
+        run(
+            &mut config,
+            &source,
+            &urls(&[("c1", "央视", "http://up/c1.m3u8")]),
+        );
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.mode.as_deref(), Some("proxy"));
+        assert_eq!(channel.mode_source(), "sync:auto");
+    }
+
+    #[test]
     fn auto_mode_recomputes_only_on_url_type_change() {
         let mut config = config_with_source();
         let mut source = source();
@@ -4035,6 +4071,34 @@ mod tests {
         let channel = &config.groups[0].channels[0];
         assert_eq!(channel.mode_source(), "manual");
         assert!(channel.mode.is_some());
+    }
+
+    #[test]
+    fn backfill_passthrough_stamps_unset_channels() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.playback_mode = "passthrough".into();
+        config.playlist.sources = vec![source];
+        config.groups.push(Group {
+            id: "g".into(),
+            mode: "rewrite".into(),
+            channels: vec![Channel {
+                id: "unset".into(),
+                url: "http://up/a.m3u8".into(),
+                source_id: "s1".into(),
+                sync_follow: true,
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+
+        let (updated, modes) = backfill_modes(&mut config, "s1");
+
+        assert_eq!(updated, 1);
+        assert_eq!(modes.get("passthrough"), Some(&1));
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.mode.as_deref(), Some("passthrough"));
+        assert_eq!(channel.mode_source(), "sync:passthrough");
     }
 
     #[test]

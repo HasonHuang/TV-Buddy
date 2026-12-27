@@ -1154,9 +1154,9 @@ mod tests {
         (std::sync::Arc::new(state), dir)
     }
 
-    /// 内存快照必须与落库结果一致：不安全组合在替换前也已修复。
+    /// 内存快照必须与落库结果一致：直通同步频道保持继承。
     #[tokio::test]
-    async fn mutate_admission_replaces_normalized_config() {
+    async fn mutate_admission_keeps_inherited_passthrough_config() {
         let (state, dir) = test_state();
         state
             .mutate_admission_full(&[], |config| {
@@ -1185,7 +1185,7 @@ mod tests {
             .unwrap();
         let snapshot = state.snapshot();
         let group = snapshot.group("g").expect("分组");
-        assert_eq!(group.channels[0].mode.as_deref(), Some("redirect"));
+        assert_eq!(group.channels[0].mode, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

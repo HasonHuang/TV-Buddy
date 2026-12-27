@@ -348,7 +348,7 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
 | `auto_disable_after_fails` | u32 | `3` | 源连续抓取失败多少次后自动停用。`0` 表示关闭。 |
 | `cleanup_fail_threshold` | u32 | `3` | 清理失效频道所需连续 `unreachable` 次数。 |
 | `ffprobe` | bool | `false` | 启用分辨率识别。只在 `full` 档、清单无完整分辨率时运行。关闭时是硬上限。 |
-| `probe_passthrough` | bool | `false` | 是否探测 `passthrough` 分组。 |
+| `probe_passthrough` | bool | `false` | 已废弃；保留字段兼容旧配置，不再影响行为。 |
 | `rules.*` | object | 见下 | 判定阈值。 |
 
 `rules` 字段：
@@ -891,12 +891,11 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 判定顺序：
 
 1. `quality.enabled=false` → 不隐藏。
-2. 分组为 `passthrough` 且 `probe_passthrough=false` → 不隐藏。
-3. 管理员固定 `keep` → 不隐藏。
-4. 管理员固定 `hide` → 隐藏。
-5. 没有结果、结果与当前 `url_hash` 不一致、`probe_error` → 不隐藏。
-6. 结果为 `pass` → 不隐藏。
-7. 结果为失败，且 `now - first_fail_at >= stale_keep_secs` → 隐藏。没有 `first_fail_at` 时用 `checked_at`。
+2. 管理员固定 `keep` → 不隐藏。
+3. 管理员固定 `hide` → 隐藏。
+4. 没有结果、结果与当前 `url_hash` 不一致、`probe_error` → 不隐藏。
+5. 结果为 `pass` → 不隐藏。
+6. 结果为失败，且 `now - first_fail_at >= stale_keep_secs` → 隐藏。没有 `first_fail_at` 时用 `checked_at`。
 
 `render_user`、`render_user_group`、`user_view` 共用该判定。避免两处规则漂移。
 
@@ -1196,7 +1195,7 @@ fn hidden(config: &Config, quality: Option<&QualityState>, group: &Group, channe
 - 轮次：
   1. 选择 `quality.enabled` 的分组与频道。
   2. 跳过 `next_check_at > now` 的频道。
-  3. 跳过 `quality.enabled=false` 的范围、归档组、`probe_passthrough=false` 的直通组。
+  3. 跳过 `quality.enabled=false` 的范围、归档组。质量参与只看全局开关与免检层，不按工作模式跳过。
   4. 按 `next_check_at` 升序排序，保证公平轮转。
   5. 应用 `max_channels_per_run`。
   6. 执行探测。

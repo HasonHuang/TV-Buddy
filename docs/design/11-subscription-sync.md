@@ -60,7 +60,7 @@
 | `sync_interval_secs` | u64 | 0 | 0 继承全局。非零范围 300–2592000 |
 | `sync_daily_times` | Vec\<string\> | 空 | `HH:MM` 数组。空继承全局；最多 24 个 |
 | `group_prefix` | string | 空 | 新分组名前缀。空值 = 保留原名 |
-| `playback_mode` | string | `auto` | `auto` / `proxy` / `remux` / `dash` / `redirect` / `rewrite`。托管源禁止 `passthrough` |
+| `playback_mode` | string | `auto` | `auto` / `proxy` / `remux` / `dash` / `redirect` / `rewrite` / `passthrough` |
 | `format` | string | `auto` | `auto` / `hls` / `mpd` |
 | `position` | string | 空 | `top` / `bottom`。空继承 `playlist.merge_position` |
 | `headers` | Vec\<string\> | 空 | 抓取请求头，格式 `名称: 值` |
@@ -80,7 +80,7 @@
 
 规则键与匹配顺序见 [`03-http-contract.md`](03-http-contract.md) §6.16。频道侧用 `source_name` 保存上游原名。删除频道时，先清除该频道的覆盖，再用 `source_name` 写排除键。因此旧的 `keep` 不会让删除的频道回流。
 
-`playback_mode` 与 `format` 用于**新建**同步分组与**新建**同步频道；已有分组与频道保持原值。新建同步频道把源模式写成频道的显式模式，之后管理员可单条覆盖，同步不再改写。
+`playback_mode` 与 `format` 用于**新建**同步分组与**新建**同步频道；已有分组与频道保持原值。新建同步频道把源模式写成频道的显式模式，之后管理员可单条覆盖，同步不再改写。源模式为 `passthrough` 时，频道写入显式 `passthrough` 与 `mode_source = "sync:passthrough"`。
 
 已有同步频道可用 `POST /api/panel/subs/{id}/backfill-mode` 按源默认回填。回填只处理未设置模式、仍在跟随来源、且 `mode_source != "manual"` 的频道。`playback_mode = auto` 时按频道 URL 解析：`.mpd` → `dash`，其他 → `proxy`。
 
@@ -90,7 +90,7 @@
 - `mode` ∈ `aggregate` / `sync`。`schedule` ∈ `inherit` / `interval` / `daily`。
 - `sync_interval_secs` 为 0，或在 300–2592000 之间。
 - `sync_daily_times` 的每一项都是合法 `HH:MM`，最多 24 个。源级每天定时时，有效列表（源级或全局）不能为空。
-- `playback_mode` 不含 `passthrough` 时才允许托管源。
+- `playback_mode` 允许六种模式与 `auto`；托管源允许 `passthrough`。
 - `format` ∈ `auto` / `hls` / `mpd`。`position` ∈ 空 / `top` / `bottom`。
 - `merge_into` 的键与值都不能为空。
 - `merge_new` 的键与值都不能为空。
@@ -227,6 +227,7 @@
 6. 新分组属性：
    - `access=public`、`origin=sync`、`source_id`、`source_group`。
    - `playback_mode=auto`：URL 以 `.mpd` 结尾用 `dash`，否则用 `proxy`。
+   - `playback_mode=passthrough`：分组与新建频道模式为 `passthrough`，频道来源标记为 `sync:passthrough`。
    - `format=auto`：`.mpd` 用 `mpd`，否则用 `hls`。
    - `position=top` 插到第一个非同步分组之前；`bottom` 追加到末尾；空值用 `merge_position`。
 7. 计算名称与规则键：
