@@ -52,10 +52,14 @@ pub fn mode_for_source(source_mode: &str, dash: bool) -> String {
 pub fn source_mode_marker(source_mode: &str) -> String {
     match source_mode.trim() {
         "" | "auto" => "sync:auto".to_string(),
-        value if matches!(
-            value,
-            "proxy" | "remux" | "dash" | "redirect" | "rewrite" | "passthrough"
-        ) => format!("sync:{value}"),
+        value
+            if matches!(
+                value,
+                "proxy" | "remux" | "dash" | "redirect" | "rewrite" | "passthrough"
+            ) =>
+        {
+            format!("sync:{value}")
+        }
         _ => MODE_SOURCE_MANUAL.to_string(),
     }
 }

@@ -2059,14 +2059,20 @@ async fn invalid_channel_mode_is_rejected_and_sync_passthrough_is_allowed() {
             .send()
     };
 
-    let response = put("/api/panel/groups/sg/channels/c1", json!({ "mode": "magic" }))
-        .await
-        .expect("请求");
+    let response = put(
+        "/api/panel/groups/sg/channels/c1",
+        json!({ "mode": "magic" }),
+    )
+    .await
+    .expect("请求");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    let response = put("/api/panel/groups/sg/channels/c1", json!({ "mode": "passthrough" }))
-        .await
-        .expect("请求");
+    let response = put(
+        "/api/panel/groups/sg/channels/c1",
+        json!({ "mode": "passthrough" }),
+    )
+    .await
+    .expect("请求");
     assert_eq!(response.status(), StatusCode::OK);
 
     let response = put("/api/panel/groups/sg", json!({ "mode": "passthrough" }))

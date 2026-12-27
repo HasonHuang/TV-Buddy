@@ -1408,11 +1408,10 @@ mod tests {
         assert_eq!(due.len(), 1, "直通同步频道必须进入质量检测");
         assert_eq!(due[0].cid, "c");
 
-        config.playlist.sources[0].quality =
-            Some(crate::config::model::QualityOverride {
-                enabled: Some(false),
-                ..Default::default()
-            });
+        config.playlist.sources[0].quality = Some(crate::config::model::QualityOverride {
+            enabled: Some(false),
+            ..Default::default()
+        });
         let due = due_targets(
             &config,
             &store,
