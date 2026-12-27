@@ -25,7 +25,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::{
@@ -151,6 +150,15 @@ pub struct PreviewDashConfig {
     pub proxy: Option<crate::config::model::ProxyCfg>,
     pub keep_seconds: u64,
     pub pool: u32,
+}
+
+/// 预览主清单失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewMasterError {
+    /// 上游媒体已加密，预览不解密。
+    Encrypted,
+    /// 上游抓取或解析失败。
+    Upstream(String),
 }
 
 /// 一个临时预览 DASH 会话。
@@ -437,11 +445,18 @@ impl Manager {
         sid: &str,
         config: PreviewDashConfig,
         self_base: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, PreviewMasterError> {
         let dash = state.snapshot().cache.dash.clone();
-        let (xml, final_url) = fetch_mpd_preview(state, &config, &dash).await?;
+        let (xml, final_url) = fetch_mpd_preview(state, &config, &dash)
+            .await
+            .map_err(PreviewMasterError::Upstream)?;
         let presentation = dash::parse_presentation(&xml, &final_url)
-            .map_err(|error| format!("MPD 解析失败: {error:#}"))?;
+            .map_err(|error| PreviewMasterError::Upstream(format!("MPD 解析失败: {error:#}")))?;
+        if presentation.encrypted
+            || preview_init_encrypted(state, &config, &presentation, &dash).await
+        {
+            return Err(PreviewMasterError::Encrypted);
+        }
         let body = render_master_with(&presentation, "preview", sid, self_base, "", true);
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -658,7 +673,9 @@ impl Manager {
     fn preview_set_entries(&self, sid: &str, entries: Vec<(String, Entry)>) {
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = preview.get_mut(sid) {
-            session.entries.clear();
+            if session.entries.len() + entries.len() > PREVIEW_ENTRY_LIMIT {
+                session.entries.clear();
+            }
             session.entries.extend(entries);
             session.last = Instant::now();
         }
@@ -669,7 +686,9 @@ impl Manager {
         let prefix = format!("{track}/");
         let mut preview = self.preview.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = preview.get_mut(sid) {
-            session.entries.retain(|key, _| !key.starts_with(&prefix));
+            if session.entries.len() + entries.len() > PREVIEW_ENTRY_LIMIT {
+                session.entries.retain(|key, _| !key.starts_with(&prefix));
+            }
             session.entries.extend(entries);
             session.last = Instant::now();
         }
@@ -1130,7 +1149,7 @@ fn render_media(
     }
     body.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
     let mut entries = Vec::new();
-    let init_ext = pick_ext(formats, track_index);
+    let init_ext = pick_ext(formats, track_index as u64);
     if !stream.init.is_empty() {
         let init_name = format!("init.{init_ext}");
         let path = format!("{}/{init_name}", stream.name);
@@ -1146,22 +1165,24 @@ fn render_media(
             media_file_url_for(preview, self_base, gid, cid, &path, slice)
         ));
     }
-    for (index, segment) in picked.iter().enumerate() {
+    for segment in picked.iter() {
         if segment.urls.is_empty() {
             continue;
         }
-        let ext = pick_ext(formats, track_index + index + 1);
-        let name = format!(
-            "{}_{}.{}",
-            segment.number,
-            short_hash(&segment.urls[0]),
-            ext
-        );
+        // 文件名与扩展名只由段号决定。上游地址的令牌会变，窗口也会滑动；
+        // 同一段号在清单刷新时必须保持同一路径，否则 hls.js 报序号不匹配。
+        let ext = pick_ext(formats, track_index as u64 + segment.number);
+        let name = format!("{}.{}", segment.number, ext);
         let path = format!("{}/{name}", stream.name);
         entries.push((
             path.clone(),
             Entry {
-                urls: choose_urls(&segment.urls, &stream.kind, index, pool_size),
+                urls: choose_urls(
+                    &segment.urls,
+                    &stream.kind,
+                    segment.number as usize,
+                    pool_size,
+                ),
                 ext,
             },
         ));
@@ -1187,6 +1208,9 @@ fn render_media(
 /// 目标面板的池大小输入范围是 2–6（F-015）。配置值不校验，这里再钳一次，
 /// 防止异常 MPD 的 `<BaseURL>` 数量把单次请求的尝试次数拉高。
 const POOL_MAX: usize = 6;
+
+/// 预览会话保留的条目上限。
+const PREVIEW_ENTRY_LIMIT: usize = 8192;
 
 /// 生成一个切片的候选地址顺序。
 ///
@@ -1281,18 +1305,13 @@ fn sticky_fresh(at: Instant, now: Instant) -> bool {
     }
 }
 
-fn pick_ext(formats: &[String], index: usize) -> String {
+fn pick_ext(formats: &[String], index: u64) -> String {
     if formats.is_empty() {
         return "jpg".to_string();
     }
-    formats[index % formats.len()]
+    formats[(index % formats.len() as u64) as usize]
         .trim_start_matches('.')
         .to_ascii_lowercase()
-}
-
-fn short_hash(url: &str) -> String {
-    let digest = Sha256::digest(url.as_bytes());
-    hex::encode(&digest[..8])
 }
 
 /// 预览媒体地址：统一挂在 `/api/preview/{sid}/media/...` 下。
@@ -1536,6 +1555,84 @@ async fn fetch_bytes_preview(
     preview_get(state, config, url)
         .await
         .map(|(_, bytes)| bytes)
+}
+
+/// 探测上游 init 段是否带 CENC 加密标记。
+///
+/// MPD 常带 `<ContentProtection>`；缺少时再看首个音视频轨的 init 段。
+/// 探测失败不拦截预览，让后续取流照常报错。
+async fn preview_init_encrypted(
+    state: &Arc<AppState>,
+    config: &PreviewDashConfig,
+    presentation: &Presentation,
+    dash: &crate::config::model::CacheDashCfg,
+) -> bool {
+    let Some(url) = presentation
+        .streams
+        .iter()
+        .filter(|stream| stream.kind != "text")
+        .find_map(|stream| stream.init.first())
+    else {
+        return false;
+    };
+    let timeout = Duration::from_secs(dash.segment_timeout_secs.clamp(1, 10));
+    match tokio::time::timeout(timeout, preview_get(state, config, url)).await {
+        Ok(Ok((_, bytes))) => init_has_encryption(&bytes),
+        _ => false,
+    }
+}
+
+/// 在 fMP4 init 段中查找加密 box。
+///
+/// 命中 `encv`、`enca`、`sinf` 或 `tenc` 即判为加密。
+fn init_has_encryption(bytes: &[u8]) -> bool {
+    fn walk(bytes: &[u8], start: usize, end: usize, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let mut offset = start;
+        while offset + 8 <= end {
+            let Ok(size_bytes) = <[u8; 4]>::try_from(&bytes[offset..offset + 4]) else {
+                return false;
+            };
+            let size = u32::from_be_bytes(size_bytes) as usize;
+            let kind = &bytes[offset + 4..offset + 8];
+            let (header, size) = if size == 1 {
+                if offset + 16 > end {
+                    return false;
+                }
+                let Ok(large) = <[u8; 8]>::try_from(&bytes[offset + 8..offset + 16]) else {
+                    return false;
+                };
+                (
+                    16,
+                    usize::try_from(u64::from_be_bytes(large)).unwrap_or(usize::MAX),
+                )
+            } else if size == 0 {
+                (8, end - offset)
+            } else {
+                (8, size)
+            };
+            if size < header || offset.checked_add(size).is_none_or(|next| next > end) {
+                break;
+            }
+            if matches!(kind, b"encv" | b"enca" | b"sinf" | b"tenc") {
+                return true;
+            }
+            if matches!(
+                kind,
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"mvex" | b"stsd"
+            ) {
+                let child_start = offset + header + if kind == b"stsd" { 8 } else { 0 };
+                if walk(bytes, child_start, offset + size, depth + 1) {
+                    return true;
+                }
+            }
+            offset += size;
+        }
+        false
+    }
+    walk(bytes, 0, bytes.len(), 0)
 }
 
 /// 拉取 MPD，按 `[cache.dash]` 的超时与重试参数执行。
@@ -2124,7 +2221,7 @@ mod tests {
             },
         );
         assert!(rendered.body.contains("#EXT-X-MEDIA-SEQUENCE:1"));
-        assert!(rendered.body.contains("/media/g/c/video_720p/1_"));
+        assert!(rendered.body.contains("/media/g/c/video_720p/1."));
     }
 
     #[test]
@@ -2193,6 +2290,98 @@ mod tests {
         );
         assert!(manager.preview_touch("sid").is_none());
         assert!(manager.preview.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn segment_name_and_ext_stay_stable_across_reload() {
+        let make = |token: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" timeShiftBufferDepth="PT12S">
+  <BaseURL>http://origin.example/dash/?token={token}</BaseURL>
+  <Period>
+    <AdaptationSet contentType="video">
+      <SegmentTemplate timescale="1000" initialization="init.mp4" media="s-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="4000" r="2"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+            );
+            parse_presentation(&xml, "http://origin.example/live.mpd").expect("MPD")
+        };
+        let formats = vec!["jpg".to_string(), "png".to_string()];
+        let render = |presentation: &Presentation| {
+            let stream = &presentation.streams[0];
+            render_media(
+                presentation,
+                stream,
+                MediaOptions {
+                    preview: false,
+                    gid: "g",
+                    cid: "c",
+                    self_base: "http://self",
+                    slice: "",
+                    keep_seconds: 8,
+                    pool_size: 1,
+                    formats: &formats,
+                    track_index: 0,
+                    start_offset: 0.0,
+                    publish_delay_secs: 0.0,
+                    fetch_extra_segments: 0,
+                },
+            )
+        };
+        // 上游令牌变化，段号 2、3 仍在窗口内。
+        let first = render(&make("a"));
+        let second = render(&make("b"));
+        for rendered in [&first, &second] {
+            assert!(
+                rendered
+                    .body
+                    .contains("http://self/media/g/c/video_360p/2.jpg"),
+                "{}",
+                rendered.body
+            );
+            assert!(
+                rendered
+                    .body
+                    .contains("http://self/media/g/c/video_360p/3.png"),
+                "{}",
+                rendered.body
+            );
+            assert!(!rendered.body.contains("/2_"), "{}", rendered.body);
+            assert!(!rendered.body.contains("/3_"), "{}", rendered.body);
+        }
+    }
+
+    #[test]
+    fn detects_encryption_boxes_in_init() {
+        fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = (payload.len() + 8) as u32;
+            let mut out = size.to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        let stsd_with = |entry: Vec<u8>| {
+            let mut payload = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            payload.extend_from_slice(&entry);
+            let stsd = mp4_box(b"stsd", &payload);
+            let stbl = mp4_box(b"stbl", &stsd);
+            let minf = mp4_box(b"minf", &stbl);
+            let mdia = mp4_box(b"mdia", &minf);
+            let trak = mp4_box(b"trak", &mdia);
+            let moov = mp4_box(b"moov", &trak);
+            let mut out = mp4_box(b"ftyp", b"cmfc");
+            out.extend_from_slice(&moov);
+            out
+        };
+        assert!(!init_has_encryption(&stsd_with(mp4_box(b"avc1", b""))));
+        assert!(init_has_encryption(&stsd_with(mp4_box(b"encv", b""))));
+        assert!(init_has_encryption(&stsd_with(mp4_box(b"enca", b""))));
+        assert!(!init_has_encryption(b"not mp4"));
     }
 
     #[test]

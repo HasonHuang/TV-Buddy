@@ -65,6 +65,8 @@ pub struct Stream {
     pub height: Option<u64>,
     pub frame_rate: Option<String>,
     pub audio_channels: Option<String>,
+    /// 轨道带 `<ContentProtection>`。
+    pub encrypted: bool,
     /// 初始化段候选地址。
     pub init: Vec<String>,
     /// 媒体段。
@@ -76,6 +78,8 @@ pub struct Stream {
 pub struct Presentation {
     pub is_live: bool,
     pub duration: Option<f64>,
+    /// 任一轨道带 `<ContentProtection>`。
+    pub encrypted: bool,
     pub streams: Vec<Stream>,
 }
 
@@ -241,6 +245,7 @@ pub fn parse_presentation(xml: &str, mpd_url: &str) -> Result<Presentation> {
             let height = number(set.attribute("maxHeight"));
             let frame_rate = set.attribute("frameRate").map(str::to_string);
             let set_audio_channels = audio_channels(set);
+            let set_encrypted = !children(set, "ContentProtection").is_empty();
 
             for representation in children(set, "Representation") {
                 let rep_base = resolve_bases(&set_base, &base_urls(representation));
@@ -252,6 +257,8 @@ pub fn parse_presentation(xml: &str, mpd_url: &str) -> Result<Presentation> {
                 let template = merge_template(&set_template, find_template(representation));
                 let rep_id = representation.attribute("id").unwrap_or("").to_string();
                 let bandwidth = number(representation.attribute("bandwidth"));
+                let encrypted =
+                    set_encrypted || !children(representation, "ContentProtection").is_empty();
                 let mut segments = Vec::new();
                 let mut init = Vec::new();
 
@@ -317,6 +324,7 @@ pub fn parse_presentation(xml: &str, mpd_url: &str) -> Result<Presentation> {
                         .or_else(|| frame_rate.clone()),
                     audio_channels: audio_channels(representation)
                         .or_else(|| set_audio_channels.clone()),
+                    encrypted,
                     init,
                     segments,
                 });
@@ -328,9 +336,11 @@ pub fn parse_presentation(xml: &str, mpd_url: &str) -> Result<Presentation> {
         bail!("MPD 没有可转封装的轨道");
     }
     name_streams(&mut streams);
+    let encrypted = streams.iter().any(|stream| stream.encrypted);
     Ok(Presentation {
         is_live,
         duration,
+        encrypted,
         streams,
     })
 }
@@ -878,5 +888,45 @@ mod tests {
         assert_eq!(stream.name, "audio-0");
         assert_eq!(stream.segments.len(), 2);
         assert_eq!(stream.segments[1].urls[0], "http://origin.example/a-2.m4s");
+    }
+
+    #[test]
+    fn marks_content_protection_as_encrypted() {
+        let plain = parse_presentation(
+            r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <Period>
+    <AdaptationSet contentType="video">
+      <SegmentTemplate timescale="1000" media="s-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="0"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#,
+            "http://origin.example/plain.mpd",
+        )
+        .expect("MPD");
+        assert!(!plain.encrypted);
+        assert!(plain.streams.iter().all(|stream| !stream.encrypted));
+
+        let encrypted = parse_presentation(
+            r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <Period>
+    <AdaptationSet contentType="video">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+      <SegmentTemplate timescale="1000" media="s-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="0"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#,
+            "http://origin.example/enc.mpd",
+        )
+        .expect("MPD");
+        assert!(encrypted.encrypted);
+        assert!(encrypted.streams[0].encrypted);
     }
 }

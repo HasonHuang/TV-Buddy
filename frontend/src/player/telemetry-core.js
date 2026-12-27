@@ -68,6 +68,10 @@ const ERROR_TEXT = {
     title: '地址不可用',
     hint: '请检查地址格式与协议（仅支持 http/https）。',
   },
+  encrypted: {
+    title: '加密流不支持预览',
+    hint: '上游使用 DRM 加密，预览不解密。',
+  },
   missing_url: {
     title: '缺少地址',
     hint: '该频道没有地址，请先填写源地址。',
@@ -111,6 +115,7 @@ const REASON_KINDS = {
   archived: 'archived',
   not_found: 'not_found',
   invalid_url: 'invalid_url',
+  encrypted: 'encrypted',
   missing_url: 'missing_url',
   resolver_failed: 'resolver_failed',
   forbidden: 'forbidden',

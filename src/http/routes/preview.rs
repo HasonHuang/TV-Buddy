@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    dash_hls::PreviewDashConfig,
+    dash_hls::{PreviewDashConfig, PreviewMasterError},
     http::ext::{base_url, PanelUser},
     preview::{
         hls::{self, HlsError, ManifestKind},
@@ -74,6 +74,20 @@ fn resolve_error(error: ResolveError) -> Response {
 
 fn upstream_error() -> Response {
     preview_error(StatusCode::BAD_GATEWAY, "upstream_failed", "上游抓取失败")
+}
+
+fn preview_master_error(error: PreviewMasterError) -> Response {
+    match error {
+        PreviewMasterError::Encrypted => preview_error(
+            StatusCode::BAD_REQUEST,
+            "encrypted",
+            "上游使用 DRM 加密，预览不支持解密",
+        ),
+        PreviewMasterError::Upstream(error) => {
+            tracing::warn!(error = %error, "预览主清单失败");
+            upstream_error()
+        }
+    }
 }
 
 /// 判定正文是否已足够确定为非清单内容。
@@ -190,14 +204,13 @@ pub async fn create_session(
             keep_seconds: keep,
             pool: 1,
         };
-        if state
+        if let Err(error) = state
             .dash_hls
             .preview_master(&state, &meta.id, dash_config, &self_base)
             .await
-            .is_err()
         {
             state.preview.remove(&meta.id);
-            return upstream_error();
+            return preview_master_error(error);
         }
     }
     Json(json!({
@@ -289,7 +302,7 @@ async fn dash_master(
         .dash_hls
         .preview_master(state, &session.id, config, self_base)
         .await
-        .map_err(|_| upstream_error())
+        .map_err(preview_master_error)
 }
 
 /// `GET /api/preview/:file`：根清单（`{sid}.m3u8`）。

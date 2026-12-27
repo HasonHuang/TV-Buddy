@@ -992,6 +992,7 @@ mod tests {
             height: Some(720),
             frame_rate: None,
             audio_channels: None,
+            encrypted: false,
             init: vec!["http://up/init.mp4".into()],
             segments: Vec::new(),
         }

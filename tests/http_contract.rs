@@ -78,6 +78,35 @@ const DASH_MPD: &str = r#"<?xml version="1.0"?>
   </Period>
 </MPD>"#;
 
+/// 伪 DASH 清单：带 `<ContentProtection>` 的加密流。
+const DASH_ENCRYPTED_MPD: &str = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <Period>
+    <AdaptationSet contentType="video">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+      <SegmentTemplate timescale="1000" initialization="init-v0.mp4"
+        media="chunk-v0-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="0"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" codecs="avc1.4d401f" bandwidth="2500000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+/// 伪 DASH 清单：MPD 无 ContentProtection，但 init 段带 `encv`。
+const DASH_ENCRYPTED_INIT_MPD: &str = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <Period>
+    <AdaptationSet contentType="video">
+      <SegmentTemplate timescale="1000" initialization="enc/init.mp4"
+        media="chunk-v0-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S d="2000" r="0"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" codecs="avc1.4d401f" bandwidth="2500000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
 /// 伪 DASH 清单：视频与音频双轨静态 MPD，用于多轨预览。
 const DASH_MULTI_MPD: &str = r#"<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
@@ -98,6 +127,28 @@ const DASH_MULTI_MPD: &str = r#"<?xml version="1.0"?>
     </AdaptationSet>
   </Period>
 </MPD>"#;
+
+/// 带 `encv` 的 ftyp+moov 最小 init 段。
+static ENCRYPTED_INIT_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (payload.len() + 8) as u32;
+        let mut out = size.to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    let mut stsd_payload = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    stsd_payload.extend_from_slice(&mp4_box(b"encv", b""));
+    let stsd = mp4_box(b"stsd", &stsd_payload);
+    let stbl = mp4_box(b"stbl", &stsd);
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &minf);
+    let trak = mp4_box(b"trak", &mdia);
+    let moov = mp4_box(b"moov", &trak);
+    let mut out = mp4_box(b"ftyp", b"cmfc");
+    out.extend_from_slice(&moov);
+    out
+});
 
 /// 多轨预览 MPD 命中次数。
 static MULTI_MPD_HITS: AtomicUsize = AtomicUsize::new(0);
@@ -425,6 +476,20 @@ async fn upstream_file(
         )
             .into_response();
     }
+    if path == "dash/enc.mpd" {
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_ENCRYPTED_MPD.as_bytes(),
+        )
+            .into_response();
+    }
+    if path == "dash/enc-init.mpd" {
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            DASH_ENCRYPTED_INIT_MPD.as_bytes(),
+        )
+            .into_response();
+    }
     if path == "dash/multi.mpd" {
         MULTI_MPD_HITS.fetch_add(1, Ordering::SeqCst);
         return (
@@ -454,6 +519,7 @@ async fn upstream_file(
         "dash/multi/v-1.m4s" | "dash/multi/v-2.m4s" => ("video/mp4", b"multi-video"),
         "dash/multi/a-1.m4s" | "dash/multi/a-2.m4s" => ("video/mp4", b"multi-audio"),
         "dash/init-v0.mp4" => ("video/mp4", b"dash-init"),
+        "dash/enc/init.mp4" => ("video/mp4", &ENCRYPTED_INIT_BYTES[..]),
         "dash/sub/chunk-1.m4s" => ("video/mp4", b"dash-base-segment"),
         "dash/chunk-v0-1.m4s"
         | "dash/chunk-v0-2.m4s"
@@ -12921,6 +12987,26 @@ async fn preview_dash_refetch_failure_returns_502() {
         .expect("媒体清单请求");
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     PREVIEW_MPD_FAIL.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn preview_rejects_encrypted_dash_with_clear_reason() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    for path in ["dash/enc.mpd", "dash/enc-init.mpd"] {
+        let target = json!({
+            "target": {"type": "url", "url": format!("{}/{}", fixture.upstream, path)}
+        });
+        let (status, body) = preview_post(&fixture, Some(&admin), target).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["reason"], json!("encrypted"), "{path}: {body}");
+        assert_eq!(
+            body["error"],
+            json!("上游使用 DRM 加密，预览不支持解密"),
+            "{path}: {body}"
+        );
+    }
+    assert_eq!(fixture.state.preview.count(), 0, "加密会话不得残留");
 }
 
 #[tokio::test]

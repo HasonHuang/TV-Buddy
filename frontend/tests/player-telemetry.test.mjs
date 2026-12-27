@@ -55,6 +55,7 @@ test('classifyError 映射常见状态与原因', () => {
 
   assert.equal(classifyError({ reason: 'unsupported_scheme' }).kind, 'unsupported_scheme');
   assert.equal(classifyError({ reason: 'archived' }).kind, 'archived');
+  assert.equal(classifyError({ reason: 'encrypted' }).kind, 'encrypted');
   assert.equal(classifyError({ reason: 'not_found' }).kind, 'not_found');
   assert.equal(classifyError({ details: 'manifestLoadError' }).kind, 'network');
   assert.equal(classifyError({ details: 'fragParsingError' }).kind, 'decode');
