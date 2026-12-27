@@ -659,9 +659,6 @@ fn normalize_source(source: &mut PlaylistSource) -> Result<(), ApiError> {
     if source.id.trim().is_empty() {
         source.id = uuid::Uuid::new_v4().to_string();
     }
-    if source.mode == "sync" && source.playback_mode == "passthrough" {
-        return Err(ApiError::bad_request("托管源禁止 passthrough"));
-    }
     Ok(())
 }
 

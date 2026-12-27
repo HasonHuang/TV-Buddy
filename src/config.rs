@@ -112,16 +112,6 @@ pub fn validate_channel_mode(
         if !crate::config::model::valid_mode(mode) {
             bail!("频道 {}/{} 的 mode 不支持 {mode}", group.id, channel.id);
         }
-        if mode == "passthrough" && !channel.source_id.is_empty() {
-            bail!("同步频道 {}/{} 不能使用 passthrough", group.id, channel.id);
-        }
-    }
-    if !channel.source_id.is_empty() && channel.mode.is_none() && group.mode == "passthrough" {
-        bail!(
-            "分组 {} 使用 passthrough，但同步频道 {} 未设置工作模式",
-            group.id,
-            channel.id
-        );
     }
     Ok(())
 }
@@ -130,17 +120,6 @@ pub fn validate_channel_mode(
 pub fn validate_group_mode(group: &crate::config::model::Group) -> anyhow::Result<()> {
     if !crate::config::model::valid_mode(&group.mode) {
         bail!("分组 {} 的 mode 不支持 {}", group.id, group.mode);
-    }
-    if group.mode == "passthrough"
-        && group
-            .channels
-            .iter()
-            .any(|channel| !channel.source_id.is_empty() && channel.mode.is_none())
-    {
-        bail!(
-            "分组 {} 使用 passthrough，但组内有未设置模式的同步频道",
-            group.id
-        );
     }
     Ok(())
 }
@@ -401,11 +380,7 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
             );
         }
         match source.playback_mode.as_str() {
-            "auto" | "proxy" | "remux" | "dash" | "redirect" | "rewrite" => {}
-            "passthrough" if source.mode == "sync" => {
-                bail!("同步源 {} 禁止 passthrough", source.id);
-            }
-            "passthrough" => {}
+            "auto" | "proxy" | "remux" | "dash" | "redirect" | "rewrite" | "passthrough" => {}
             other => bail!("订阅源 {} 的 playback_mode 不支持 {other}", source.id),
         }
         match source.format.as_str() {
@@ -618,17 +593,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_sync_channel_passthrough() {
+    fn validate_allows_sync_channel_passthrough() {
         let config = group_with_channel("proxy", Some("passthrough"), "s1");
-        let error = validate(&config).expect_err("同步频道直通应拒绝");
-        assert!(error.to_string().contains("passthrough"), "{error}");
+        validate(&config).expect("同步频道允许直通");
     }
 
     #[test]
-    fn validate_rejects_passthrough_group_with_unset_sync_channel() {
+    fn validate_allows_passthrough_group_with_unset_sync_channel() {
         let config = group_with_channel("passthrough", None, "s1");
-        let error = validate(&config).expect_err("同步频道继承直通应拒绝");
-        assert!(error.to_string().contains("passthrough"), "{error}");
+        validate(&config).expect("直通分组允许继承的同步频道");
     }
 
     #[test]
@@ -656,11 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn sync_source_rejects_passthrough() {
+    fn sync_source_allows_passthrough() {
         let mut source = source("sync");
         source.playback_mode = "passthrough".into();
-        let error = validate(&config_with_source(source)).expect_err("应拒绝");
-        assert!(error.to_string().contains("passthrough"), "{error}");
+        validate(&config_with_source(source)).expect("托管源允许直通");
     }
 
     #[test]
