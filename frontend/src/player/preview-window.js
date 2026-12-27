@@ -1,10 +1,10 @@
-/** 预览新标签地址的生成与解析。纯函数，便于测试。 */
+/** 预览新窗口地址的生成与解析。纯函数，便于测试。 */
 
 const SESSION_ID = /^[0-9a-f]{32}$/;
 const SESSION_NOTE = '临时预览，不修改配置';
 
-/** 生成新标签播放地址：复用同一个预览会话与面板哈希路由。 */
-export function buildPreviewTabUrl(session, title, currentHref) {
+/** 生成新窗口播放地址：复用同一个预览会话与面板哈希路由。 */
+export function buildPreviewWindowUrl(session, title, currentHref) {
   const params = new URLSearchParams();
   params.set('session', session.id);
   params.set('play_url', session.playUrl);
@@ -23,7 +23,7 @@ export function buildPreviewTabUrl(session, title, currentHref) {
  *
  * 只接受 32 位小写十六进制会话号与同源预览地址。无效返回 `null`。
  */
-export function parsePreviewTab(hash, origin) {
+export function parsePreviewWindow(hash, origin) {
   const text = typeof hash === 'string' ? hash : '';
   const queryStart = text.indexOf('?');
   if (!text.startsWith('#/play') || queryStart < 0) return null;

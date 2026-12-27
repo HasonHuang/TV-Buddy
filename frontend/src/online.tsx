@@ -12,10 +12,10 @@ import {
   createPreviewSession,
   deletePreviewSession,
   errorReason,
-  openPreviewTab,
+  openPreviewWindow,
   type PreviewSession,
 } from './player/session';
-import { parsePreviewTab } from './player/preview-tab.js';
+import { parsePreviewWindow } from './player/preview-window.js';
 import { classifyError } from './player/telemetry-core.js';
 
 const RECENT_KEY = 'tv-buddy.online.recent';
@@ -40,7 +40,7 @@ type SharedPlay = {
 
 /** 从哈希读取共享会话，并把协议收窄为播放器支持的两种。 */
 function readSharedPlay(): SharedPlay | null {
-  const parsed = parsePreviewTab(window.location.hash, window.location.origin);
+  const parsed = parsePreviewWindow(window.location.hash, window.location.origin);
   if (!parsed) return null;
   return {
     session: {
@@ -120,7 +120,7 @@ export function OnlinePlayPage() {
   const [sharedReload, setSharedReload] = useState(0);
   const requestSeqRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  /** 会话已交给另一个标签页；本页卸载时不再删除。 */
+  /** 会话已交给另一个窗口；本页卸载时不再删除。 */
   const transferredRef = useRef(false);
 
   const parsedHeaders = parseHeaderText(headersText);
@@ -245,11 +245,11 @@ export function OnlinePlayPage() {
     else err('复制失败，请手动选取');
   };
 
-  const openTab = () => {
+  const openWindow = () => {
     const current = shared?.session ?? session;
     if (!current) return;
     const title = shared?.title || (request ? recentName(request.url) : '在线播放');
-    if (openPreviewTab(current, title)) transferredRef.current = true;
+    if (openPreviewWindow(current, title)) transferredRef.current = true;
   };
 
   if (shared) {
@@ -269,11 +269,11 @@ export function OnlinePlayPage() {
               <button
                 type="button"
                 className="chip"
-                onClick={openTab}
-                title="在新标签页播放"
+                onClick={openWindow}
+                title="在新窗口播放"
               >
                 <Icon name="external" size={13} />
-                新标签播放
+                新窗口播放
               </button>
               <button type="button" className="ghost" onClick={stopShared}>
                 <Icon name="close" size={14} />
@@ -393,12 +393,12 @@ export function OnlinePlayPage() {
               <button
                 type="button"
                 className="chip"
-                onClick={openTab}
+                onClick={openWindow}
                 disabled={!session}
-                title="在新标签页播放"
+                title="在新窗口播放"
               >
                 <Icon name="external" size={13} />
-                新标签播放
+                新窗口播放
               </button>
               <button type="button" className="ghost" onClick={stop}>
                 <Icon name="close" size={14} />

@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  buildPreviewTabUrl,
-  parsePreviewTab,
-} from '../src/player/preview-tab.js';
+  buildPreviewWindowUrl,
+  parsePreviewWindow,
+} from '../src/player/preview-window.js';
 
 const SESSION = {
   id: '0123456789abcdef0123456789abcdef',
@@ -14,13 +14,13 @@ const SESSION = {
   note: '临时预览，不修改配置',
 };
 
-test('buildPreviewTabUrl 保留面板路径并写入会话参数', () => {
+test('buildPreviewWindowUrl 保留面板路径并写入会话参数', () => {
   const url = new URL(
-    buildPreviewTabUrl(SESSION, '频道 A', 'https://tv.example/panel#/groups'),
+    buildPreviewWindowUrl(SESSION, '频道 A', 'https://tv.example/panel#/groups'),
   );
   assert.equal(url.pathname, '/panel');
   assert.ok(url.hash.startsWith('#/play?'));
-  const built = buildPreviewTabUrl(
+  const built = buildPreviewWindowUrl(
     SESSION,
     '频道 A',
     'https://tv.example/panel#/groups',
@@ -31,15 +31,15 @@ test('buildPreviewTabUrl 保留面板路径并写入会话参数', () => {
   );
 });
 
-test('parsePreviewTab 还原共享会话', () => {
-  const built = buildPreviewTabUrl(
+test('parsePreviewWindow 还原共享会话', () => {
+  const built = buildPreviewWindowUrl(
     SESSION,
     '频道 A',
     'https://tv.example/panel#/groups',
   );
-  const parsed = parsePreviewTab(new URL(built).hash, 'https://tv.example');
+  const parsed = parsePreviewWindow(new URL(built).hash, 'https://tv.example');
   assert.deepEqual(parsed, { session: SESSION, title: '频道 A' });
-  const bare = parsePreviewTab(
+  const bare = parsePreviewWindow(
     '#/play?session=0123456789abcdef0123456789abcdef&play_url=%2Fapi%2Fpreview%2F0123456789abcdef0123456789abcdef.m3u8&protocol=hls',
     'https://tv.example',
   );
@@ -47,16 +47,16 @@ test('parsePreviewTab 还原共享会话', () => {
   assert.equal(bare?.title, '');
 });
 
-test('parsePreviewTab 拒绝非法输入', () => {
+test('parsePreviewWindow 拒绝非法输入', () => {
   const ok =
     '#/play?session=0123456789abcdef0123456789abcdef&play_url=https%3A%2F%2Ftv.example%2Fapi%2Fpreview%2F0123456789abcdef0123456789abcdef.m3u8&protocol=hls';
   assert.equal(
-    parsePreviewTab(ok, 'https://evil.example'),
+    parsePreviewWindow(ok, 'https://evil.example'),
     null,
     '不同源拒绝',
   );
   assert.equal(
-    parsePreviewTab(
+    parsePreviewWindow(
       ok.replace('0123456789abcdef0123456789abcdef', 'XYZ'),
       'https://tv.example',
     ),
@@ -64,7 +64,7 @@ test('parsePreviewTab 拒绝非法输入', () => {
     '非法会话号拒绝',
   );
   assert.equal(
-    parsePreviewTab(
+    parsePreviewWindow(
       ok.replace(
         'https%3A%2F%2Ftv.example%2Fapi%2Fpreview%2F0123456789abcdef0123456789abcdef.m3u8',
         'https%3A%2F%2Ftv.example%2Fother.m3u8',
@@ -74,6 +74,6 @@ test('parsePreviewTab 拒绝非法输入', () => {
     null,
     '非预览路径拒绝',
   );
-  assert.equal(parsePreviewTab('#/groups?session=x', 'https://tv.example'), null);
-  assert.equal(parsePreviewTab('', 'https://tv.example'), null);
+  assert.equal(parsePreviewWindow('#/groups?session=x', 'https://tv.example'), null);
+  assert.equal(parsePreviewWindow('', 'https://tv.example'), null);
 });

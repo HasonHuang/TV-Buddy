@@ -1,7 +1,7 @@
 /** 临时预览会话接口。 */
 
 import { ApiError, api } from '../api';
-import { buildPreviewTabUrl } from './preview-tab.js';
+import { buildPreviewWindowUrl } from './preview-window.js';
 
 export type PreviewTarget =
   | { kind: 'channel'; gid: string; cid: string }
@@ -77,10 +77,15 @@ export async function deletePreviewSession(id: string): Promise<void> {
   }
 }
 
-/** 在新标签页打开同一预览会话。弹窗被拦截时返回 `false`。 */
-export function openPreviewTab(session: PreviewSession, title?: string): boolean {
-  const url = buildPreviewTabUrl(session, title, window.location.href);
-  const opened = window.open(url, '_blank');
+/** 在新窗口打开同一预览会话。弹窗被拦截时返回 `false`。 */
+export function openPreviewWindow(session: PreviewSession, title?: string): boolean {
+  const url = buildPreviewWindowUrl(session, title, window.location.href);
+  const width = Math.min(1440, Math.max(960, window.screen.availWidth - 120));
+  const height = Math.min(960, Math.max(600, window.screen.availHeight - 120));
+  const left = Math.max(0, Math.round((window.screen.availWidth - width) / 2));
+  const top = Math.max(0, Math.round((window.screen.availHeight - height) / 2));
+  const features = `popup=yes,width=${width},height=${height},left=${left},top=${top}`;
+  const opened = window.open(url, '_blank', features);
   if (!opened) return false;
   opened.opener = null;
   return true;

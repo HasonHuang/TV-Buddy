@@ -11,7 +11,7 @@ import {
   createPreviewSession,
   deletePreviewSession,
   errorReason,
-  openPreviewTab,
+  openPreviewWindow,
   type PreviewSession,
   type PreviewTarget,
 } from './session';
@@ -63,7 +63,7 @@ export function ChannelPreviewModal({
   const [error, setError] = useState<PreviewError | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
-  /** 会话已交给新标签页；本弹窗卸载时不再删除。 */
+  /** 会话已交给新窗口；本弹窗卸载时不再删除。 */
   const transferredRef = useRef(false);
 
   useEffect(() => {
@@ -129,9 +129,9 @@ export function ChannelPreviewModal({
   if (!request) return null;
 
   const reload = () => setReloadNonce((value) => value + 1);
-  const openTab = () => {
+  const openWindow = () => {
     if (!session) return;
-    if (openPreviewTab(session, request.name)) {
+    if (openPreviewWindow(session, request.name)) {
       transferredRef.current = true;
     }
   };
@@ -174,12 +174,12 @@ export function ChannelPreviewModal({
           <button
             type="button"
             className="chip"
-            onClick={openTab}
+            onClick={openWindow}
             disabled={!session}
-            title="在新标签页播放"
+            title="在新窗口播放"
           >
             <Icon name="external" size={13} />
-            新标签播放
+            新窗口播放
           </button>
           <button
             type="button"
