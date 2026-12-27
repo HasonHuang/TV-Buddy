@@ -4,8 +4,6 @@ export type Mode = {
   code: string;
   label: string;
   desc: string;
-  /** 只用于聚合源。托管源会落盘为本地分组，后端拒绝这个模式（`src/config.rs`）。 */
-  aggregateOnly?: boolean;
 };
 
 export type ModeOption = { value: string; label: string; desc: string };
@@ -21,7 +19,6 @@ export const MODES: Mode[] = [
     code: 'PASSTHROUGH',
     label: '原样直通',
     desc: '直接使用源地址。不经过本机。',
-    aggregateOnly: true,
   },
 ];
 
@@ -34,27 +31,16 @@ export function modeOptions(): ModeOption[] {
   return MODES.map(optionOf);
 }
 
-/** 同步源可选的工作模式。标记 `aggregateOnly` 的模式不出现。 */
-export function syncModeOptions(): ModeOption[] {
-  return MODES.filter((mode) => !mode.aggregateOnly).map(optionOf);
-}
-
-/** 频道模式选项：首项继承分组；同步频道不显示 passthrough。 */
-export function channelModeOptions(
-  groupMode: string,
-  sync: boolean,
-  allowInherit = true,
-): ModeOption[] {
-  const inherited: ModeOption[] = allowInherit
-    ? [
-        {
-          value: '',
-          label: `跟随分组（${modeText(groupMode)}）`,
-          desc: '使用分组的工作模式。',
-        },
-      ]
-    : [];
-  return [...inherited, ...(sync ? syncModeOptions() : modeOptions())];
+/** 频道模式选项：首项继承分组。 */
+export function channelModeOptions(groupMode: string): ModeOption[] {
+  return [
+    {
+      value: '',
+      label: `跟随分组（${modeText(groupMode)}）`,
+      desc: '使用分组的工作模式。',
+    },
+    ...modeOptions(),
+  ];
 }
 
 /** 中文名加短标识，如「服务器转发（PROXY）」。名称已含标识时不重复添加。 */

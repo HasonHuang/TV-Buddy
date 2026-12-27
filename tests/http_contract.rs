@@ -3595,6 +3595,50 @@ async fn group_interface_validates_embedded_channels() {
 }
 
 #[tokio::test]
+async fn groups_mode_summary_only_reports_explicit_count() {
+    let fixture = fixture_with_extra(
+        r#"{
+            "groups": [{
+                "id": "g",
+                "name": "G",
+                "mode": "proxy",
+                "access": "public",
+                "channels": [
+                    {"id": "c1", "name": "C1", "url": "http://up/1.m3u8"},
+                    {"id": "c2", "name": "C2", "url": "http://up/2.m3u8", "mode": "redirect"}
+                ]
+            }]
+        }"#,
+    )
+    .await;
+    let session = login(&fixture).await;
+    let body: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/groups", fixture.base))
+            .header("authorization", format!("Bearer {session}"))
+            .send()
+            .await
+            .expect("请求")
+            .text()
+            .await
+            .expect("读正文"),
+    )
+    .expect("JSON");
+    let group = body["items"]
+        .as_array()
+        .expect("分组列表")
+        .iter()
+        .find(|item| item["id"] == "g")
+        .expect("分组 g");
+    let summary = &group["mode_summary"];
+    assert_eq!(summary["explicit"], 1);
+    assert!(summary.get("unsafe_channels").is_none());
+    assert!(summary.get("unsafe_manual").is_none());
+    assert!(summary.get("unsafe_backfill").is_none());
+}
+
+#[tokio::test]
 async fn put_config_accepts_sync_channel_in_passthrough_group() {
     let fixture = fixture_with_extra(
         r#"{

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { ApiError, fetchQualityStatus } from '../api';
 import type { Source } from '../playlist';
-import { syncModeOptions } from '../modes';
+import { modeOptions } from '../modes';
 import { DailyTimesInput } from '../daily-times';
 import { NameRuleEditor } from '../name-rules';
 import {
@@ -481,13 +481,7 @@ export function SourceWorkspace({
     }
   };
 
-  const modePatch = (next: string) => ({
-    mode: next,
-    // 托管源禁止 passthrough；切换时归一为自动选择。
-    ...(next === 'sync' && draft.playback_mode === 'passthrough'
-      ? { playback_mode: 'auto' }
-      : {}),
-  });
+  const modePatch = (next: string) => ({ mode: next });
 
   const modeChange = (next: string) => {
     if (next === draft.mode) return;
@@ -1061,7 +1055,7 @@ function SyncSection({
             value={draft.playback_mode}
             options={[
               { value: 'auto', label: '自动选择', desc: '按源的类型自动选。' },
-              ...syncModeOptions(),
+              ...modeOptions(),
             ]}
             onChange={(next) => patch({ playback_mode: next })}
             compact

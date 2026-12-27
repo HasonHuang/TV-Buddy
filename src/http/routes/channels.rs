@@ -257,26 +257,7 @@ fn mode_summary_json(group: &Group) -> Value {
         .iter()
         .filter(|channel| channel.mode.is_some())
         .count();
-    let unsafe_count = group
-        .channels
-        .iter()
-        .filter(|channel| !channel.source_id.is_empty() && channel.mode.is_none())
-        .count();
-    let unsafe_manual = group
-        .channels
-        .iter()
-        .filter(|channel| {
-            !channel.source_id.is_empty()
-                && channel.mode.is_none()
-                && channel.mode_source() == crate::config::model::MODE_SOURCE_MANUAL
-        })
-        .count();
-    json!({
-        "explicit": explicit,
-        "unsafe_channels": unsafe_count,
-        "unsafe_manual": unsafe_manual,
-        "unsafe_backfill": unsafe_count.saturating_sub(unsafe_manual),
-    })
+    json!({ "explicit": explicit })
 }
 
 fn group_summary_json(

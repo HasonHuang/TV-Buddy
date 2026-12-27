@@ -364,7 +364,7 @@ function AuthConfigCard({ onSaved }: { onSaved: () => void }) {
             .map((item) => `${item.group} / ${item.channel}`)
             .join('、')}
           {passthroughChannels.length > 3 ? '…' : ''}
-          ）。这些频道绕过本机和凭证检查。建议改为「改写地址」或「302 跳转」。
+          ）。订阅清单会直接给出上游地址，不带播放凭证。改动或停用频道只影响之后的清单。
         </div>
       )}
 
