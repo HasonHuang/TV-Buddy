@@ -88,6 +88,7 @@ export function NameRuleEditor({
     if (!focusUid) return;
     const node = rowRefs.current.get(focusUid);
     node?.focus();
+    node?.scrollIntoView({ block: 'nearest' });
     setFocusUid('');
   }, [focusUid, rules]);
 
@@ -122,10 +123,6 @@ export function NameRuleEditor({
             ? '全局规则在源级规则未命中时生效；频道级改名优先。只改显示名，不删除频道。'
             : '按顺序匹配上游原名，首条命中生效。只改显示名，不删除频道；频道级改名优先。'}
         </span>
-        <button className="ghost" disabled={disabled || rules.length >= MAX_RULES} onClick={add}>
-          <Icon name="plus" size={12} />
-          添加规则
-        </button>
       </div>
       {rules.length >= MAX_RULES ? (
         <p className="hint">
@@ -296,6 +293,15 @@ export function NameRuleEditor({
           </div>
         );
       })}
+
+      <button
+        className="name-rule-add"
+        disabled={disabled || rules.length >= MAX_RULES}
+        onClick={add}
+      >
+        <Icon name="plus" size={13} />
+        添加规则
+      </button>
 
       <details className="pattern-help">
         <summary>规则说明</summary>

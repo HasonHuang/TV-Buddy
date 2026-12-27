@@ -6147,6 +6147,21 @@ button.tab.active:hover:not(:disabled) {
   gap: 8px;
 }
 
+.name-rule-add {
+  width: 100%;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--text2);
+  font-size: 12.5px;
+  box-shadow: none;
+}
+
+.name-rule-add:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel-2);
+  color: var(--text);
+}
+
 .name-rule-row {
   display: flex;
   flex-wrap: wrap;
