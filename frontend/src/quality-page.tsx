@@ -148,17 +148,31 @@ const QUALITY_PRESETS: QualityPreset[] = [
     }),
   },
   {
+    id: 'accurate-speed',
+    label: '精准测速',
+    desc: '延长采样时间并平均 4 个切片。适合高带宽线路下需要准确速率的场景，耗时和流量最高。',
+    values: presetValues({
+      'quality.probe_mode': 'speed',
+      'quality.timeout_secs': 15,
+      'quality.speed_timeout_secs': 15,
+      'quality.concurrency': 3,
+      'quality.sample_bytes_kb': 8192,
+      'quality.sample_secs': 10,
+      'quality.sample_segments': 4,
+    }),
+  },
+  {
     id: 'full',
     label: '完整画质',
-    desc: '测速后用 ffprobe 识别分辨率。需要画质筛选时使用。',
+    desc: '先测速，再用 ffprobe 识别分辨率。使用均衡采样参数，需要画质筛选时使用。',
     values: presetValues({
       'quality.probe_mode': 'full',
-      'quality.timeout_secs': 10,
-      'quality.speed_timeout_secs': 10,
-      'quality.concurrency': 4,
-      'quality.sample_bytes_kb': 4096,
-      'quality.sample_secs': 2,
-      'quality.sample_segments': 2,
+      'quality.timeout_secs': 15,
+      'quality.speed_timeout_secs': 15,
+      'quality.concurrency': 3,
+      'quality.sample_bytes_kb': 8192,
+      'quality.sample_secs': 10,
+      'quality.sample_segments': 3,
       'quality.ffprobe': true,
       'quality.probe_concurrency': 1,
       'quality.max_ffprobe_per_run': 0,
@@ -1953,7 +1967,7 @@ function RulesTab({
               onChange={(next) => update('quality.probe_mode', next)}
             />
           </Field>
-          <Field label="校验超时" tip="单次请求的超时。超时按失败处理。" hint="秒，1–120">
+          <Field label="校验超时" tip="建立连接或读取清单的单次请求超时。超过后按失败处理；线路较慢时可调大。" hint="秒，1–120">
             <NumberInput
               min={1}
               max={120}
@@ -1963,7 +1977,7 @@ function RulesTab({
           </Field>
           <Field
             label="测速超时"
-            tip="单个切片或连续流的测速超时。超时停止采样。"
+            tip="单个切片或连续流的测速请求总超时。它包含连接时间与采样时间，必须大于测速采样时长，建议至少多 5 秒。"
             hint="秒，1–120"
           >
             <NumberInput
@@ -1975,7 +1989,7 @@ function RulesTab({
           </Field>
           <Field
             label="校验并发"
-            tip="所有 worker 合计的同时探测数。"
+            tip="所有检测任务合计的同时探测频道数。调大可缩短一轮耗时，但会占用更多本机带宽；带宽不足时反而测不准。"
             hint="1–32"
           >
             <NumberInput
@@ -1987,7 +2001,7 @@ function RulesTab({
           </Field>
           <Field
             label="工作线程"
-            tip="同时处理的槽任务数。总探测数仍由校验并发封顶。"
+            tip="同时处理的检测任务数，例如并行处理多个订阅源。它不提高探测并发数；总探测数仍受校验并发限制。"
             hint="1–8"
           >
             <NumberInput
@@ -2034,7 +2048,7 @@ function RulesTab({
           </Field>
           <Field
             label="测速采样时长"
-            tip="每个切片的测速采样时长。时间越长，速率越稳定，流量越多。"
+            tip="每个切片或连续流最多采样多久。连续流至少 10 秒才稳定；时间越长越准，但耗时与流量更大。"
             hint="秒，0.5–30"
           >
             <NumberInput
@@ -2047,7 +2061,7 @@ function RulesTab({
           </Field>
           <Field
             label="测速采样字节"
-            tip="每个切片最多下载的测速字节数。HLS 多段时，总量约为段数 × 该值。"
+            tip="每个切片或连续流最多下载多少字节。应大于单个切片大小（常见约 4–5 MB），否则会提前截断采样。"
             hint="KiB，64–65536"
           >
             <NumberInput
@@ -2059,7 +2073,7 @@ function RulesTab({
           </Field>
           <Field
             label="测速采样分段"
-            tip="HLS 测速时最多采样多少个切片。段数越多，流量越大，速率越稳定。"
+            tip="HLS 每次测速取末尾连续多少个切片求平均。段数越多越稳定，流量与耗时也越高；建议 3–4 段。"
             hint="1–8"
           >
             <NumberInput
