@@ -4417,7 +4417,9 @@ mod tests {
         .await;
         assert_eq!(report.disposition, TaskDisposition::Done);
         assert!(report.samples.is_empty());
-        assert_eq!(report.stats, TaskStats::default());
+        let mut stats = report.stats;
+        stats.duration_ms = 0;
+        assert_eq!(stats, TaskStats::default());
     }
 
     #[tokio::test]
