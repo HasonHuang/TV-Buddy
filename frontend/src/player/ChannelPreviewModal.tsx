@@ -1,6 +1,6 @@
 /** 频道预览弹窗：申请临时会话，播放或显示错误卡片。 */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { copyText } from '../api';
 import { Icon } from '../icons';
@@ -11,6 +11,7 @@ import {
   createPreviewSession,
   deletePreviewSession,
   errorReason,
+  openPreviewTab,
   type PreviewSession,
   type PreviewTarget,
 } from './session';
@@ -62,9 +63,12 @@ export function ChannelPreviewModal({
   const [error, setError] = useState<PreviewError | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
+  /** 会话已交给新标签页；本弹窗卸载时不再删除。 */
+  const transferredRef = useRef(false);
 
   useEffect(() => {
     setCopied(false);
+    transferredRef.current = false;
     if (!request) {
       setSession(null);
       setError(null);
@@ -110,7 +114,9 @@ export function ChannelPreviewModal({
       });
     return () => {
       active = false;
-      if (createdId) void deletePreviewSession(createdId);
+      if (createdId && !transferredRef.current) {
+        void deletePreviewSession(createdId);
+      }
     };
   }, [request, reloadNonce]);
 
@@ -123,6 +129,12 @@ export function ChannelPreviewModal({
   if (!request) return null;
 
   const reload = () => setReloadNonce((value) => value + 1);
+  const openTab = () => {
+    if (!session) return;
+    if (openPreviewTab(session, request.name)) {
+      transferredRef.current = true;
+    }
+  };
   const copyPlayUrl = async () => {
     if (!session) return;
     if (await copyText(session.playUrl)) setCopied(true);
@@ -159,6 +171,16 @@ export function ChannelPreviewModal({
       actions={
         <>
           {modeBadge}
+          <button
+            type="button"
+            className="chip"
+            onClick={openTab}
+            disabled={!session}
+            title="在新标签页播放"
+          >
+            <Icon name="external" size={13} />
+            新标签播放
+          </button>
           <button
             type="button"
             className="chip"

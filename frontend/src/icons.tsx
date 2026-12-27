@@ -30,6 +30,7 @@ export type IconName =
   | 'download'
   | 'upload'
   | 'link'
+  | 'external'
   | 'copy'
   | 'more'
   | 'up'
@@ -149,6 +150,13 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <path d="M6.7 9.3a2.55 2.55 0 0 0 3.6 0l1.85-1.85a2.55 2.55 0 0 0-3.6-3.6l-.85.85" />
       <path d="M9.3 6.7a2.55 2.55 0 0 0-3.6 0L3.85 8.55a2.55 2.55 0 0 0 3.6 3.6l.85-.85" />
+    </>
+  ),
+  /* 新标签打开：方框加右上外箭头。 */
+  external: (
+    <>
+      <path d="M6.4 3H3.6A1.1 1.1 0 0 0 2.5 4.1v8.3a1.1 1.1 0 0 0 1.1 1.1h8.3a1.1 1.1 0 0 0 1.1-1.1V9.6" />
+      <path d="M9.2 2.5h4.3v4.3M13.5 2.5 7.4 8.6" />
     </>
   ),
   copy: (

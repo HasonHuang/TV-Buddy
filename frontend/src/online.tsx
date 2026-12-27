@@ -12,8 +12,10 @@ import {
   createPreviewSession,
   deletePreviewSession,
   errorReason,
+  openPreviewTab,
   type PreviewSession,
 } from './player/session';
+import { parsePreviewTab } from './player/preview-tab.js';
 import { classifyError } from './player/telemetry-core.js';
 
 const RECENT_KEY = 'tv-buddy.online.recent';
@@ -30,6 +32,27 @@ type SessionError = {
   hint: string;
   detail?: string;
 };
+
+type SharedPlay = {
+  session: PreviewSession;
+  title: string;
+};
+
+/** 从哈希读取共享会话，并把协议收窄为播放器支持的两种。 */
+function readSharedPlay(): SharedPlay | null {
+  const parsed = parsePreviewTab(window.location.hash, window.location.origin);
+  if (!parsed) return null;
+  return {
+    session: {
+      id: parsed.session.id,
+      playUrl: parsed.session.playUrl,
+      protocol: parsed.session.protocol === 'native' ? 'native' : 'hls',
+      expiresAt: parsed.session.expiresAt,
+      note: parsed.session.note,
+    },
+    title: parsed.title,
+  };
+}
 
 function readRecent(): string[] {
   try {
@@ -93,13 +116,18 @@ export function OnlinePlayPage() {
   );
   const [session, setSession] = useState<PreviewSession | null>(null);
   const [sessionError, setSessionError] = useState<SessionError | null>(null);
+  const [shared, setShared] = useState<SharedPlay | null>(() => readSharedPlay());
+  const [sharedReload, setSharedReload] = useState(0);
   const requestSeqRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  /** 会话已交给另一个标签页；本页卸载时不再删除。 */
+  const transferredRef = useRef(false);
 
   const parsedHeaders = parseHeaderText(headersText);
   const headersError = headersText.trim() === '' ? '' : parsedHeaders.error;
 
   useEffect(() => {
+    transferredRef.current = false;
     if (!request) {
       setStatus('idle');
       setSession(null);
@@ -151,9 +179,24 @@ export function OnlinePlayPage() {
       });
     return () => {
       active = false;
-      if (createdId) void deletePreviewSession(createdId);
+      if (createdId && !transferredRef.current) {
+        void deletePreviewSession(createdId);
+      }
     };
   }, [request, retryNonce]);
+
+  useEffect(() => {
+    if (!shared) return;
+    transferredRef.current = false;
+    setSession(shared.session);
+    setStatus('ready');
+    setSessionError(null);
+    return () => {
+      if (!transferredRef.current) {
+        void deletePreviewSession(shared.session.id);
+      }
+    };
+  }, [shared]);
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -181,16 +224,76 @@ export function OnlinePlayPage() {
     setStatus('idle');
   };
 
+  const stopShared = () => {
+    setShared(null);
+    setSession(null);
+    setRequest(null);
+    setSessionError(null);
+    setStatus('idle');
+    window.history.replaceState(null, '', '#/play');
+  };
+
   const clearRecent = () => {
     setRecent([]);
     writeRecent([]);
   };
 
   const copyPlayUrl = async () => {
-    if (!session) return;
-    if (await copyText(session.playUrl)) ok('播放地址已复制');
+    const current = shared?.session ?? session;
+    if (!current) return;
+    if (await copyText(current.playUrl)) ok('播放地址已复制');
     else err('复制失败，请手动选取');
   };
+
+  const openTab = () => {
+    const current = shared?.session ?? session;
+    if (!current) return;
+    const title = shared?.title || (request ? recentName(request.url) : '在线播放');
+    if (openPreviewTab(current, title)) transferredRef.current = true;
+  };
+
+  if (shared) {
+    return (
+      <div className="online-page">
+        <PageHead
+          icon="play"
+          title={shared.title ? `预览 · ${shared.title}` : '预览播放'}
+          sub="临时预览会话，不修改配置。"
+        />
+        <Card
+          className="online-play-card"
+          title="播放器"
+          note="临时预览，不修改配置"
+          actions={
+            <>
+              <button
+                type="button"
+                className="chip"
+                onClick={openTab}
+                title="在新标签页播放"
+              >
+                <Icon name="external" size={13} />
+                新标签播放
+              </button>
+              <button type="button" className="ghost" onClick={stopShared}>
+                <Icon name="close" size={14} />
+                停止播放
+              </button>
+            </>
+          }
+        >
+          <PlayerStage
+            key={sharedReload}
+            session={shared.session}
+            title={shared.title || '预览播放'}
+            onRetry={() => setSharedReload((value) => value + 1)}
+            onCopyUrl={() => void copyPlayUrl()}
+          />
+        </Card>
+        {node}
+      </div>
+    );
+  }
 
   return (
     <div className="online-page">
@@ -286,10 +389,22 @@ export function OnlinePlayPage() {
         note={session ? '临时预览，不修改配置' : undefined}
         actions={
           request ? (
-            <button type="button" className="ghost" onClick={stop}>
-              <Icon name="close" size={14} />
-              停止播放
-            </button>
+            <>
+              <button
+                type="button"
+                className="chip"
+                onClick={openTab}
+                disabled={!session}
+                title="在新标签页播放"
+              >
+                <Icon name="external" size={13} />
+                新标签播放
+              </button>
+              <button type="button" className="ghost" onClick={stop}>
+                <Icon name="close" size={14} />
+                停止播放
+              </button>
+            </>
           ) : undefined
         }
       >

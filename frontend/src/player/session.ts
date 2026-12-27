@@ -1,6 +1,7 @@
 /** 临时预览会话接口。 */
 
 import { ApiError, api } from '../api';
+import { buildPreviewTabUrl } from './preview-tab.js';
 
 export type PreviewTarget =
   | { kind: 'channel'; gid: string; cid: string }
@@ -74,6 +75,15 @@ export async function deletePreviewSession(id: string): Promise<void> {
   } catch {
     // 会话可能已过期或已删除。
   }
+}
+
+/** 在新标签页打开同一预览会话。弹窗被拦截时返回 `false`。 */
+export function openPreviewTab(session: PreviewSession, title?: string): boolean {
+  const url = buildPreviewTabUrl(session, title, window.location.href);
+  const opened = window.open(url, '_blank');
+  if (!opened) return false;
+  opened.opener = null;
+  return true;
 }
 
 /** 提取错误的 HTTP 状态、原因与文案。 */
