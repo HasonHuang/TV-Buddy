@@ -16,6 +16,7 @@ import type {
   StoredSnapshot,
   WorkspaceTab,
 } from './model';
+import { hasEmptyNameValue } from './nameRulesCore.js';
 import { scopeKey } from './model';
 
 type RecalcOptions = { withRows: boolean; scope: string | null; delay: number };
@@ -42,7 +43,7 @@ export function useSourceSnapshot(args: {
 }): SnapshotController {
   const { source, cacheKey, activeTab, scope } = args;
   const sigs = snapshotSignatures(source);
-  const invalid = source.name_rules.some((rule) => !rule.pattern.trim());
+  const invalid = hasEmptyNameValue(source.name_rules);
 
   const sourceRef = useRef(source);
   sourceRef.current = source;

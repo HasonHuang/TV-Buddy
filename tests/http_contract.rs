@@ -5243,6 +5243,71 @@ async fn subs_preview_applies_global_name_rules_and_reports_scope() {
 }
 
 #[tokio::test]
+async fn subs_preview_reports_multi_value_rule_stats() {
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let request = serde_json::json!({
+        "source": {
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "unlisted_groups": "keep",
+            "name_rules": [{
+                "values": [
+                    { "kind": "literal", "pattern": "远端频道" },
+                    { "kind": "regex", "pattern": "^跳过(.+)$" }
+                ],
+                "replacement": "改名$1"
+            }]
+        },
+        "want_channels": true
+    });
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/subs/preview", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("预检");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(body["counts"]["rule_hits"][0], 2, "{body}");
+    let stat = &body["rule_stats"][0];
+    assert_eq!(stat["hits"], 2, "{body}");
+    assert_eq!(stat["changed"], 2, "{body}");
+    assert_eq!(stat["value_stats"][0]["hits"], 1, "{body}");
+    assert_eq!(stat["value_stats"][0]["changed"], 1, "{body}");
+    assert_eq!(stat["value_stats"][1]["hits"], 1, "{body}");
+    assert_eq!(stat["value_stats"][1]["changed"], 1, "{body}");
+    assert_eq!(stat["samples"][0]["value_index"], 0, "{body}");
+    assert_eq!(stat["samples"][1]["value_index"], 1, "{body}");
+
+    let rows = body["channels"].as_array().expect("频道行");
+    let remote = rows
+        .iter()
+        .find(|row| row["raw_name"] == "远端频道")
+        .expect("远端行");
+    assert_eq!(remote["final_name"], "改名$1");
+    assert_eq!(remote["rule"], 0);
+    assert_eq!(remote["value_index"], 0);
+    let skip = rows
+        .iter()
+        .find(|row| row["raw_name"] == "跳过频道")
+        .expect("跳过行");
+    assert_eq!(skip["final_name"], "改名频道");
+    assert_eq!(skip["rule"], 0);
+    assert_eq!(skip["value_index"], 1);
+
+    let name_sample = body["name_sample"].as_array().expect("名称样例");
+    let skip_sample = name_sample
+        .iter()
+        .find(|item| item["name"] == "跳过频道")
+        .expect("跳过样例");
+    assert_eq!(skip_sample["value_index"], 1);
+}
+
+#[tokio::test]
 async fn subs_preview_applies_channel_target_and_reports_groups() {
     let fixture = fixture().await;
     let session = login(&fixture).await;
@@ -5510,6 +5575,104 @@ async fn global_settings_save_name_rules_and_daily_times() {
         status["sync"]["daily_times"],
         serde_json::json!(["03:30", "15:00"])
     );
+}
+
+#[tokio::test]
+async fn global_settings_save_multi_value_name_rules() {
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let mut next: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("读取播放列表")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    next["name_rules"] = serde_json::json!([{
+        "values": [
+            { "kind": "literal", "pattern": "远端频道" },
+            { "kind": "regex", "pattern": "^中央(\\d+)$" }
+        ],
+        "replacement": "改名$1"
+    }]);
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/playlist/settings", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(next.to_string())
+        .send()
+        .await
+        .expect("保存全局设置");
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("再读")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    assert!(saved["name_rules"][0].get("pattern").is_none(), "{saved}");
+    assert!(saved["name_rules"][0].get("kind").is_none(), "{saved}");
+    assert_eq!(saved["name_rules"][0]["values"][1]["kind"], "regex");
+    assert_eq!(
+        saved["name_rules"][0]["values"][1]["pattern"],
+        "^中央(\\d+)$"
+    );
+    assert_eq!(saved["name_rules"][0]["replacement"], "改名$1");
+}
+
+#[tokio::test]
+async fn global_settings_reject_invalid_multi_value_rule() {
+    let fixture = fixture().await;
+    let auth = format!("Bearer {}", login(&fixture).await);
+    let mut next: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!("{}/api/panel/playlist", fixture.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("读取播放列表")
+            .text()
+            .await
+            .expect("正文"),
+    )
+    .expect("解析");
+    next["name_rules"] = serde_json::json!([{
+        "values": [
+            { "kind": "literal", "pattern": "好" },
+            { "kind": "regex", "pattern": "(" }
+        ],
+        "replacement": "新名"
+    }]);
+    let response = fixture
+        .client
+        .put(format!("{}/api/panel/playlist/settings", fixture.base))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(next.to_string())
+        .send()
+        .await
+        .expect("保存全局设置");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("第 1 条"), "{body}");
+    assert!(error.contains("第 2 个匹配值"), "{body}");
 }
 
 /// 计数型伪上游。每次请求 `/source.m3u8` 增加一次。

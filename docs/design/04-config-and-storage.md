@@ -97,14 +97,14 @@
 | `merge_into` | 空 | 上游分组名 → 已有分组 id |
 | `merge_new` | 空 | 上游分组名 → 新组名。同名合并为一组 |
 | `group_include` | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
-| `name_rules` | 空 | 源级名称规则。按序首条命中。最多 64 条 |
+| `name_rules` | 空 | 源级名称规则。按序首条命中。每条规则有多个匹配值，共用一个新名称。规则最多 64 条，匹配值合计最多 256 个 |
 | `channel_overrides` | 空 | 规则键 → 频道级名称、输出动作与单独目标。覆盖 5000 条、单独目标 5000 条，独立计数 |
 
 `merge_into` 优先于 `merge_new`。两者只在托管源（`mode=sync`）生效，聚合源忽略。`unlisted_groups` 默认 `keep`。见 `07` `D-007`。
 
 `channel_overrides` 项可带 `target_group: {mode, value}`。`mode` 为 `map`、`existing` 或 `new`；聚合源只允许 `map`。只有目标的项也保留。`existing` 的 `value` 不要求保存时存在。独立上限与频道目标判定见 [`11-subscription-sync.md`](11-subscription-sync.md)。
 
-名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。空规则、空覆盖、空 `source_name` 与缺省 `target_group` 不序列化，旧配置可直接读取。全局名称规则在源级未命中时生效。旧 `sync_daily_at` 不读取、不迁移，加载与保存时从 `extra` 移除；缺省全局时间为 `["03:30"]`。
+名称规则与频道覆盖的语义见 [`11-subscription-sync.md`](11-subscription-sync.md) §3.1 与 [`03-http-contract.md`](03-http-contract.md) §6.16。`NameRule` 内部用 `values: [{kind, pattern}]` 与 `replacement`。单值规则读写 `kind` + `pattern`；其他数量读写 `values`。读取时同时接受两种形态；同时出现时以 `values` 为准。单值写出字节与旧版一致，旧配置可直接读取，`plan_hash` 不变。多值规则写出 `values`，旧版本不能理解。回退旧版本前，先导出配置并把多值规则改回单值或删除。空规则、空覆盖、空 `source_name` 与缺省 `target_group` 不序列化。全局名称规则在源级未命中时生效。旧 `sync_daily_at` 不读取、不迁移，加载与保存时从 `extra` 移除；缺省全局时间为 `["03:30"]`。
 
 ### 1.3 分组与频道的来源字段
 
@@ -187,7 +187,7 @@
 - `Config::normalize()` 在加载、保存、`save_config`、`mutate` 前运行。
   - `group.origin` 为空时补 `manual`。
   - 源 `mode`、`schedule`、`playback_mode`、`format` 为空时补默认值。
-  - 名称规则的 `kind` 转小写，空值按 `literal`。频道覆盖的动作转小写，`default` 写为空串。空覆盖项删除。
+  - 名称规则逐值归一：`kind` 转小写，空值按 `literal`；`pattern` 去除控制字符。`replacement` 去除控制字符。频道覆盖的动作转小写，`default` 写为空串。空覆盖项删除。
 - `ConfigStore::save_conn_full` 在归一后重算托管频道名。
   - 只处理 `mode=sync` 且 `sync_follow=true` 的频道。
   - 名称优先级：频道级 `new_name` → 源级名称规则 → `source_name`。

@@ -12,12 +12,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::model::{
-    Channel, ChannelGroupTarget, ChannelOverride, Config, NameRule, PlaylistSource,
+    Channel, ChannelGroupTarget, ChannelOverride, Config, NameRule, NameValue, PlaylistSource,
 };
 use crate::m3u::Entry;
 
 /// 每源最多名称规则数。
 pub const MAX_NAME_RULES: usize = 64;
+/// 每个规则列表（单源或全局）最多匹配值总数。
+pub const MAX_VALUES_TOTAL: usize = 256;
 /// 单条匹配模式最大字节数。
 pub const MAX_PATTERN_BYTES: usize = 512;
 /// 单条替换内容最大字节数。
@@ -296,11 +298,12 @@ impl RuleScope {
     }
 }
 
-/// 命中的规则。`index` 是原始数组下标。
+/// 命中的规则。`index` 与 `value_index` 都是原始数组下标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleRef {
     pub scope: RuleScope,
     pub index: usize,
+    pub value_index: usize,
 }
 
 /// 规则编译后的名称解析结果。
@@ -330,42 +333,56 @@ enum CompiledPattern {
 }
 
 #[derive(Debug, Clone)]
-struct CompiledRule {
+struct CompiledValue {
     index: usize,
     kind: RuleKind,
     pattern: CompiledPattern,
-    replacement: String,
 }
 
-impl CompiledRule {
-    /// 执行规则并返回替换结果。未命中返回 `None`。
-    fn apply(&self, upstream: &str) -> Option<String> {
+impl CompiledValue {
+    /// 执行单个匹配值并返回替换结果。未命中返回 `None`。
+    fn apply(&self, upstream: &str, replacement: &str) -> Option<String> {
         match (&self.kind, &self.pattern) {
             (RuleKind::Literal | RuleKind::Contains, CompiledPattern::Linear(regex)) => {
                 if !regex.is_match(upstream) {
                     return None;
                 }
-                Some(
-                    regex
-                        .replace(upstream, NoExpand(&self.replacement))
-                        .into_owned(),
-                )
+                Some(regex.replace(upstream, NoExpand(replacement)).into_owned())
             }
             (RuleKind::Wildcard, CompiledPattern::Linear(regex)) => {
                 let captures = regex.captures(upstream)?;
                 let mut out = String::new();
-                captures.expand(&self.replacement, &mut out);
+                captures.expand(replacement, &mut out);
                 Some(out)
             }
             // 回溯超限或栈溢出按不命中处理。
             (RuleKind::Regex, CompiledPattern::Fancy(regex)) => {
                 let captures = regex.captures(upstream).ok()??;
                 let mut out = String::new();
-                captures.expand(&self.replacement, &mut out);
+                captures.expand(replacement, &mut out);
                 Some(out)
             }
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    index: usize,
+    values: Vec<CompiledValue>,
+    replacement: String,
+}
+
+impl CompiledRule {
+    /// 按值顺序执行规则，返回首个命中的值下标与结果。
+    fn apply(&self, upstream: &str) -> Option<(usize, String)> {
+        for value in &self.values {
+            if let Some(out) = value.apply(upstream, &self.replacement) {
+                return Some((value.index, out));
+            }
+        }
+        None
     }
 }
 
@@ -386,15 +403,41 @@ impl CompiledRules {
         let mut compiled = Vec::new();
         let mut warnings = Vec::new();
         for (index, rule) in rules.iter().enumerate() {
-            match compile_rule(&rule.kind, &rule.pattern) {
-                Ok((kind, pattern)) => compiled.push(CompiledRule {
-                    index,
-                    kind,
-                    pattern,
-                    replacement: rule.replacement.clone(),
-                }),
-                Err(error) => warnings.push(format!("第 {} 条规则无效：{error}", index + 1)),
+            if rule.values.is_empty() {
+                warnings.push(format!("第 {} 条规则无效：至少需要一个匹配值", index + 1));
+                continue;
             }
+            let mut values = Vec::new();
+            for (value_index, value) in rule.values.iter().enumerate() {
+                if value.pattern.trim().is_empty() {
+                    warnings.push(format!(
+                        "第 {} 条规则的第 {} 个匹配值无效：匹配模式不能为空",
+                        index + 1,
+                        value_index + 1
+                    ));
+                    continue;
+                }
+                match compile_rule(&value.kind, &value.pattern) {
+                    Ok((kind, pattern)) => values.push(CompiledValue {
+                        index: value_index,
+                        kind,
+                        pattern,
+                    }),
+                    Err(error) => warnings.push(format!(
+                        "第 {} 条规则的第 {} 个匹配值无效：{error}",
+                        index + 1,
+                        value_index + 1
+                    )),
+                }
+            }
+            if values.is_empty() {
+                continue;
+            }
+            compiled.push(CompiledRule {
+                index,
+                values,
+                replacement: rule.replacement.clone(),
+            });
         }
         Self {
             scope,
@@ -417,7 +460,7 @@ impl CompiledRules {
             };
         }
         for rule in &self.rules {
-            let Some(raw) = rule.apply(upstream) else {
+            let Some((value_index, raw)) = rule.apply(upstream) else {
                 continue;
             };
             let (name, empty) = sanitize_name(&raw, upstream);
@@ -426,6 +469,7 @@ impl CompiledRules {
                 rule: Some(RuleRef {
                     scope: self.scope,
                     index: rule.index,
+                    value_index,
                 }),
                 empty,
             };
@@ -438,50 +482,51 @@ impl CompiledRules {
     }
 }
 
-fn compile_rule(kind: &str, pattern: &str) -> Result<(RuleKind, CompiledPattern)> {
-    let kind = kind.trim().to_lowercase();
-    let (kind, pattern) = match kind.as_str() {
-        "" | "literal" => (
-            RuleKind::Literal,
-            CompiledPattern::Linear(
-                RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
-                    .case_insensitive(true)
-                    .build()
-                    .context("整名规则无效")?,
-            ),
-        ),
-        "contains" => (
-            RuleKind::Contains,
-            CompiledPattern::Linear(
-                RegexBuilder::new(&regex::escape(pattern))
-                    .case_insensitive(true)
-                    .build()
-                    .context("包含规则无效")?,
-            ),
-        ),
-        "wildcard" => (
-            RuleKind::Wildcard,
-            CompiledPattern::Linear(
-                RegexBuilder::new(&wildcard_pattern(pattern)?)
-                    .case_insensitive(true)
-                    .build()
-                    .context("通配规则无效")?,
-            ),
-        ),
-        "regex" => (
-            RuleKind::Regex,
-            CompiledPattern::Fancy(
-                FancyRegexBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .backtrack_limit(MAX_BACKTRACK_STEPS)
-                    .max_prog_size(MAX_COMPILED_SIZE)
-                    .delegate_size_limit(MAX_COMPILED_SIZE)
-                    .build()
-                    .context("正则规则无效")?,
-            ),
-        ),
+fn parse_kind(kind: &str) -> Result<RuleKind> {
+    match kind.trim().to_lowercase().as_str() {
+        "" | "literal" => Ok(RuleKind::Literal),
+        "contains" => Ok(RuleKind::Contains),
+        "wildcard" => Ok(RuleKind::Wildcard),
+        "regex" => Ok(RuleKind::Regex),
         other => bail!("不支持的类型 {other}"),
-    };
+    }
+}
+
+fn compile_pattern(kind: RuleKind, pattern: &str) -> Result<CompiledPattern> {
+    match kind {
+        RuleKind::Literal => Ok(CompiledPattern::Linear(
+            RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
+                .case_insensitive(true)
+                .build()
+                .context("整名规则无效")?,
+        )),
+        RuleKind::Contains => Ok(CompiledPattern::Linear(
+            RegexBuilder::new(&regex::escape(pattern))
+                .case_insensitive(true)
+                .build()
+                .context("包含规则无效")?,
+        )),
+        RuleKind::Wildcard => Ok(CompiledPattern::Linear(
+            RegexBuilder::new(&wildcard_pattern(pattern)?)
+                .case_insensitive(true)
+                .build()
+                .context("通配规则无效")?,
+        )),
+        RuleKind::Regex => Ok(CompiledPattern::Fancy(
+            FancyRegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .backtrack_limit(MAX_BACKTRACK_STEPS)
+                .max_prog_size(MAX_COMPILED_SIZE)
+                .delegate_size_limit(MAX_COMPILED_SIZE)
+                .build()
+                .context("正则规则无效")?,
+        )),
+    }
+}
+
+fn compile_rule(kind: &str, pattern: &str) -> Result<(RuleKind, CompiledPattern)> {
+    let kind = parse_kind(kind)?;
+    let pattern = compile_pattern(kind, pattern)?;
     Ok((kind, pattern))
 }
 
@@ -534,6 +579,9 @@ pub fn validate_rules(rules: &[NameRule], label: &str) -> Result<()> {
     if rules.len() > MAX_NAME_RULES {
         bail!("{label}超过 {} 条", MAX_NAME_RULES);
     }
+    if value_count(rules) > MAX_VALUES_TOTAL {
+        bail!("{label}的匹配值总数超过 {MAX_VALUES_TOTAL} 个");
+    }
     for (index, rule) in rules.iter().enumerate() {
         validate_rule(rule).with_context(|| format!("{label}的第 {} 条", index + 1))?;
     }
@@ -544,6 +592,13 @@ pub fn validate_rules(rules: &[NameRule], label: &str) -> Result<()> {
 pub fn validate_source(source: &PlaylistSource) -> Result<()> {
     if source.name_rules.len() > MAX_NAME_RULES {
         bail!("订阅源 {} 的名称规则超过 {} 条", source.id, MAX_NAME_RULES);
+    }
+    if value_count(&source.name_rules) > MAX_VALUES_TOTAL {
+        bail!(
+            "订阅源 {} 的名称规则匹配值总数超过 {} 个",
+            source.id,
+            MAX_VALUES_TOTAL
+        );
     }
     for (index, rule) in source.name_rules.iter().enumerate() {
         validate_rule(rule)
@@ -586,22 +641,13 @@ fn has_name_or_action(item: &ChannelOverride) -> bool {
     item.new_name.is_some() || (!action.is_empty() && action != "default")
 }
 
+fn value_count(rules: &[NameRule]) -> usize {
+    rules.iter().map(|rule| rule.values.len()).sum()
+}
+
 fn validate_rule(rule: &NameRule) -> Result<()> {
-    let kind = rule.kind.trim().to_lowercase();
-    if !matches!(
-        kind.as_str(),
-        "" | "literal" | "contains" | "wildcard" | "regex"
-    ) {
-        bail!("不支持的类型 {}", rule.kind);
-    }
-    if rule.pattern.trim().is_empty() {
-        bail!("匹配模式不能为空");
-    }
-    if rule.pattern.len() > MAX_PATTERN_BYTES {
-        bail!("匹配模式超过 {MAX_PATTERN_BYTES} 字节");
-    }
-    if rule.pattern.chars().any(char::is_control) {
-        bail!("匹配模式不能包含控制字符");
+    if rule.values.is_empty() {
+        bail!("至少需要一个匹配值");
     }
     if rule.replacement.len() > MAX_REPLACEMENT_BYTES {
         bail!("替换内容超过 {MAX_REPLACEMENT_BYTES} 字节");
@@ -609,7 +655,30 @@ fn validate_rule(rule: &NameRule) -> Result<()> {
     if rule.replacement.chars().any(char::is_control) {
         bail!("替换内容不能包含控制字符");
     }
-    compile_rule(&kind, &rule.pattern)?;
+    for (index, value) in rule.values.iter().enumerate() {
+        validate_value(value).with_context(|| format!("第 {} 个匹配值", index + 1))?;
+    }
+    Ok(())
+}
+
+fn validate_value(value: &NameValue) -> Result<()> {
+    let kind = value.kind.trim().to_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "" | "literal" | "contains" | "wildcard" | "regex"
+    ) {
+        bail!("不支持的类型 {}", value.kind);
+    }
+    if value.pattern.trim().is_empty() {
+        bail!("匹配模式不能为空");
+    }
+    if value.pattern.len() > MAX_PATTERN_BYTES {
+        bail!("匹配模式超过 {MAX_PATTERN_BYTES} 字节");
+    }
+    if value.pattern.chars().any(char::is_control) {
+        bail!("匹配模式不能包含控制字符");
+    }
+    compile_rule(&kind, &value.pattern)?;
     Ok(())
 }
 
@@ -864,6 +933,20 @@ impl<'a> Resolver<'a> {
         self.resolve_parts(&parts, &upstream_name(entry))
     }
 
+    /// 只解析名称规则，不含频道级覆盖。源级命中后不回退全局。
+    pub fn resolve_name(&self, upstream: &str) -> ResolvedName {
+        let resolved = self.rules.resolve(upstream);
+        if resolved.rule.is_some() {
+            return resolved;
+        }
+        let global = self.global_rules.resolve(upstream);
+        if global.rule.is_some() {
+            global
+        } else {
+            resolved
+        }
+    }
+
     pub fn resolve_parts(&self, parts: &RefParts, upstream: &str) -> Resolution {
         let lookup = self.overrides.lookup(parts);
         let (action, matched_override, override_key, ambiguous, override_name) = match lookup {
@@ -891,17 +974,7 @@ impl<'a> Resolver<'a> {
                 ambiguous,
             };
         }
-        let resolved = self.rules.resolve(upstream);
-        let resolved = if resolved.rule.is_some() {
-            resolved
-        } else {
-            let global = self.global_rules.resolve(upstream);
-            if global.rule.is_some() {
-                global
-            } else {
-                resolved
-            }
-        };
+        let resolved = self.resolve_name(upstream);
         Resolution {
             key: parts.key.clone(),
             name: resolved.name,
@@ -1112,11 +1185,7 @@ mod tests {
     }
 
     fn rule(kind: &str, pattern: &str, replacement: &str) -> NameRule {
-        NameRule {
-            kind: kind.into(),
-            pattern: pattern.into(),
-            replacement: replacement.into(),
-        }
+        NameRule::single(kind, pattern, replacement)
     }
 
     #[test]
@@ -1214,7 +1283,8 @@ mod tests {
             got.rule,
             Some(RuleRef {
                 scope: RuleScope::Global,
-                index: 0
+                index: 0,
+                value_index: 0,
             })
         );
     }
@@ -1230,7 +1300,8 @@ mod tests {
             got.rule,
             Some(RuleRef {
                 scope: RuleScope::Source,
-                index: 0
+                index: 0,
+                value_index: 0,
             })
         );
     }
@@ -1621,6 +1692,202 @@ mod tests {
         assert!(
             validate_source(&both).is_ok(),
             "两类设置各自 5000 条时应允许共存"
+        );
+    }
+
+    fn multi_rule(values: &[(&str, &str)], replacement: &str) -> NameRule {
+        NameRule {
+            values: values
+                .iter()
+                .map(|(kind, pattern)| NameValue {
+                    kind: (*kind).into(),
+                    pattern: (*pattern).into(),
+                })
+                .collect(),
+            replacement: replacement.into(),
+        }
+    }
+
+    #[test]
+    fn multi_value_rule_matches_first_value_with_its_own_kind() {
+        let rules = CompiledRules::new(&[multi_rule(
+            &[("literal", "CCTV1"), ("regex", r"^CCTV-(\d+) HD$")],
+            "新$1",
+        )]);
+        let literal = rules.resolve("CCTV1");
+        assert_eq!(literal.name, "新$1", "整名不展开捕获组");
+        assert_eq!(
+            literal.rule.map(|rule| rule.value_index),
+            Some(0),
+            "命中第 1 个值"
+        );
+
+        let regex = rules.resolve("CCTV-5 HD");
+        assert_eq!(regex.name, "新5", "正则用自己的捕获组展开");
+        assert_eq!(regex.rule.map(|rule| rule.value_index), Some(1));
+        assert_eq!(regex.rule.map(|rule| rule.index), Some(0));
+    }
+
+    #[test]
+    fn multi_value_rule_uses_value_order() {
+        let literal_first = CompiledRules::new(&[multi_rule(
+            &[("literal", "CCTV-5"), ("regex", r"^CCTV-(\d+)$")],
+            "X$1",
+        )]);
+        let got = literal_first.resolve("CCTV-5");
+        assert_eq!(got.name, "X$1");
+        assert_eq!(got.rule.map(|rule| rule.value_index), Some(0));
+
+        let got = literal_first.resolve("CCTV-6");
+        assert_eq!(got.name, "X6");
+        assert_eq!(got.rule.map(|rule| rule.value_index), Some(1));
+    }
+
+    #[test]
+    fn empty_value_result_stops_later_values_and_global() {
+        let ent = entry("CCTV-1", "a", "央视", "http://up/1.m3u8");
+        let src = source(vec![multi_rule(
+            &[("regex", r"^CCTV-1$"), ("literal", "CCTV-1")],
+            "",
+        )]);
+        let resolver = Resolver::new(&src, &[rule("literal", "CCTV-1", "全局名")]);
+        let got = resolver.resolve_entry(&ent, "央视");
+        assert_eq!(got.name, "CCTV-1");
+        assert!(got.empty);
+        assert_eq!(got.rule.map(|rule| rule.scope), Some(RuleScope::Source));
+        assert_eq!(got.rule.map(|rule| rule.value_index), Some(0));
+    }
+
+    #[test]
+    fn invalid_value_is_skipped_and_keeps_index() {
+        let rules =
+            CompiledRules::new(&[multi_rule(&[("regex", "("), ("literal", "CCTV-1")], "好")]);
+        assert!(
+            rules
+                .warnings
+                .iter()
+                .any(|item| item.contains("第 1 条规则的第 1 个匹配值无效")),
+            "{:?}",
+            rules.warnings
+        );
+        let got = rules.resolve("CCTV-1");
+        assert_eq!(got.name, "好");
+        assert_eq!(got.rule.map(|rule| rule.value_index), Some(1));
+    }
+
+    #[test]
+    fn invalid_kind_is_skipped_and_other_values_work() {
+        let rules = CompiledRules::new(&[multi_rule(
+            &[("unknown", "CCTV-1"), ("literal", "CCTV-1")],
+            "好",
+        )]);
+        assert!(
+            rules
+                .warnings
+                .iter()
+                .any(|item| item.contains("第 1 条规则的第 1 个匹配值无效")),
+            "{:?}",
+            rules.warnings
+        );
+        assert_eq!(rules.resolve("CCTV-1").name, "好");
+    }
+
+    #[test]
+    fn empty_values_rule_is_skipped_and_keeps_rule_index() {
+        let rules = CompiledRules::new(&[
+            NameRule {
+                values: Vec::new(),
+                replacement: "坏".into(),
+            },
+            rule("literal", "CCTV-1", "好"),
+        ]);
+        assert!(
+            rules
+                .warnings
+                .iter()
+                .any(|item| item.contains("至少需要一个匹配值")),
+            "{:?}",
+            rules.warnings
+        );
+        let got = rules.resolve("CCTV-1");
+        assert_eq!(got.name, "好");
+        assert_eq!(got.rule.map(|rule| rule.index), Some(1));
+    }
+
+    #[test]
+    fn multi_value_rule_validates_each_value_with_index() {
+        let mut src = source(vec![multi_rule(
+            &[("literal", "CCTV-1"), ("regex", "")],
+            "新名",
+        )]);
+        let error = validate_source(&src).expect_err("空模式应拒绝");
+        let text = format!("{error:#}");
+        assert!(text.contains("第 1 条名称规则"), "{text}");
+        assert!(text.contains("第 2 个匹配值"), "{text}");
+        assert!(text.contains("匹配模式不能为空"), "{text}");
+
+        src.name_rules = vec![NameRule {
+            values: Vec::new(),
+            replacement: String::new(),
+        }];
+        let error = validate_source(&src).expect_err("空值列表应拒绝");
+        assert!(format!("{error:#}").contains("至少需要一个匹配值"));
+
+        src.name_rules = vec![multi_rule(&[("literal", "A"), ("bad-kind", "B")], "")];
+        let error = validate_source(&src).expect_err("未知类型应拒绝");
+        let text = format!("{error:#}");
+        assert!(text.contains("第 2 个匹配值"), "{text}");
+        assert!(text.contains("不支持的类型"), "{text}");
+    }
+
+    #[test]
+    fn values_total_limit_counts_per_rule_list() {
+        let mut rules = Vec::new();
+        for index in 0..MAX_NAME_RULES {
+            let values = if index == 0 {
+                vec![("literal", "a"); 5]
+            } else {
+                vec![("literal", "a"); 4]
+            };
+            rules.push(multi_rule(&values, "x"));
+        }
+        assert_eq!(value_count(&rules), MAX_VALUES_TOTAL + 1);
+        let mut src = source(rules.clone());
+        let error = validate_source(&src).expect_err("总数应拒绝");
+        assert!(format!("{error:#}").contains("匹配值总数超过"));
+        let error = validate_rules(&rules, "全局名称规则").expect_err("总数应拒绝");
+        assert!(format!("{error:#}").contains("匹配值总数超过"));
+
+        rules[0].values.truncate(4);
+        src.name_rules = rules.clone();
+        assert!(validate_source(&src).is_ok(), "正好 256 个值应允许");
+        assert!(validate_rules(&rules, "全局名称规则").is_ok());
+    }
+
+    #[test]
+    fn many_values_stay_within_match_budget() {
+        let values: Vec<NameValue> = (0..MAX_VALUES_TOTAL)
+            .map(|index| NameValue {
+                kind: "literal".into(),
+                pattern: format!("频道-{index}"),
+            })
+            .collect();
+        let rules = CompiledRules::new(&[NameRule {
+            values,
+            replacement: "目标".into(),
+        }]);
+        let start = std::time::Instant::now();
+        for index in 0..200 {
+            assert_eq!(rules.resolve(&format!("频道-{index}")).name, "目标");
+            assert_eq!(
+                rules.resolve(&format!("不匹配-{index}")).name,
+                format!("不匹配-{index}")
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "256 个值匹配 400 个名称耗时过长：{:?}",
+            start.elapsed()
         );
     }
 }

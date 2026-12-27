@@ -613,4 +613,26 @@ mod tests {
         config.groups[0] = referenced;
         assert_ne!(plan_hash(&config, &source), before);
     }
+
+    #[test]
+    fn plan_hash_golden_single_name_rules() {
+        use crate::config::model::NameRule;
+        let mut config = Config::default();
+        let source = PlaylistSource {
+            id: "s1".into(),
+            url: "http://up/list.m3u".into(),
+            name_rules: vec![NameRule::single("regex", r"^CCTV-(\d+)$", "CCTV$1")],
+            ..PlaylistSource::default()
+        };
+        config.playlist.sources.push(source.clone());
+        config.playlist.name_rules = vec![NameRule::single("literal", "测试", "新名")];
+        assert_eq!(
+            serde_json::to_string(&config.playlist.name_rules[0]).unwrap(),
+            r#"{"kind":"literal","pattern":"测试","replacement":"新名"}"#
+        );
+        assert_eq!(
+            plan_hash(&config, &source),
+            "7e2e951705018565b686521559657d578b0fd059b8a3cbcd198be45ced252ddf"
+        );
+    }
 }

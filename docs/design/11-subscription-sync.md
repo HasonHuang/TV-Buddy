@@ -69,10 +69,10 @@
 | `merge_into` | BTreeMap\<string,string\> | 空 | 上游分组名 → 已有分组 id。显式并入 |
 | `merge_new` | BTreeMap\<string,string\> | 空 | 上游分组名 → 新组名。显式合并到新组；同名共用一组 |
 | `group_include` | BTreeMap\<string,Vec\<string\>\> | 空 | 上游原分组名 → 组内白名单。只收窄；每源合计最多 5000 条 |
-| `name_rules` | Vec\<NameRule\> | 空 | 源级名称规则。按序首条命中。最多 64 条 |
+| `name_rules` | Vec\<NameRule\> | 空 | 源级名称规则。按序首条命中。规则最多 64 条，匹配值合计最多 256 个 |
 | `channel_overrides` | BTreeMap\<string,ChannelOverride\> | 空 | 规则键 → 频道级名称、输出动作与单独目标。覆盖 5000 条、单独目标 5000 条，独立计数 |
 
-`NameRule` 字段：`kind`（`literal` / `contains` / `wildcard` / `regex`）、`pattern`、`replacement`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。频道级 `new_name` 优先于全部源级规则。规则结果为空时用上游原名。源级未命中时才应用全局规则；源级命中后不再回退全局。频道级 `new_name` 优先。
+`NameRule` 字段：`replacement` 与一个或多个匹配值。每个匹配值有 `kind`（`literal` / `contains` / `wildcard` / `regex`）与 `pattern`。单值规则用 `kind` + `pattern`，多值规则用 `values: [{kind, pattern}]`。读取同时接受两种形态；同时出现时以 `values` 为准。写出时单值用 `kind` + `pattern`，其他数量用 `values`。`pattern` 为非空文本，`replacement` 可为空。规则输入是上游原名。规则内按值顺序匹配，首个命中的值生效，用该值的捕获组展开新名称；整名与包含不展开 `$1`。后续值不再尝试。频道级 `new_name` 优先于全部源级规则。命中后结果为空时用上游原名并停止。源级未命中时才应用全局规则；源级命中后不再回退全局。
 
 `ChannelOverride` 字段：`tvg_id`、`name`、`group`、`url_hash`、`new_name`、`action`、`target_group`。`action` 为 `default` / `keep` / `exclude`。`keep` 可越过源 `include`、源 `exclude` 与 `group_include`。`exclude` 只隐藏输出，频道仍是管理集成员。两者都不能越过 `global_exclude` 与分组丢弃。
 
@@ -95,7 +95,7 @@
 - `merge_into` 的键与值都不能为空。
 - `merge_new` 的键与值都不能为空。
 - 同一个上游分组同时出现在两张表中时，`merge_into` 优先。
-- `name_rules`：`kind` 合法，`pattern` 非空且不超过 512 字节，`replacement` 不超过 1024 字节，正则可编译。错误信息带 1 起的规则序号。全局规则同样校验，最多 64 条。
+- `name_rules`：规则不超过 64 条；每条规则至少一个匹配值；每个匹配值的 `kind` 合法，`pattern` 非空且不超过 512 字节，无控制字符，正则可编译；`replacement` 不超过 1024 字节；列表内匹配值合计不超过 256 个。错误信息带 1 起的规则序号与匹配值序号。全局规则同样校验，最多 64 条、256 个值。
 - `group_include`：键非空、无控制字符、不超过 512 字节；模式非空、不超过 512 字节；合计不超过 5000 条。
 - `channel_overrides`：键格式合法，`url_hash` 为 64 位十六进制，动作合法，`new_name` 不超过 200 字符。覆盖项至少有一个新名称、非 `default` 动作或单独目标。`target_group.mode` 合法，`value` 非空、无控制字符且不超过 512 字节；聚合源拒绝 `existing` 与 `new`。覆盖条数与单独目标条数分别不超过 5000。
 
@@ -113,7 +113,7 @@
 | `sync_total_warn` | u64 | 5000 | 总频道数警告阈值 |
 | `sync_concurrency` | u64 | 1 | 同步并发。当前串行执行 |
 | `sync_fetch_timeout_secs` | u64 | 25 | 单次抓取超时。范围 1–600 |
-| `name_rules` | Vec\<NameRule\> | 空 | 全局名称规则；源级未命中时生效。最多 64 条 |
+| `name_rules` | Vec\<NameRule\> | 空 | 全局名称规则；源级未命中时生效。规则最多 64 条，匹配值合计最多 256 个 |
 
 ### 3.3 分组 `[[groups]]`
 
@@ -193,7 +193,7 @@
 
 目标分组内 ID 冲突时追加 `-2`、`-3`。
 
-频道显示名按以下顺序取：频道级 `new_name` → 源级名称规则首条命中 → 上游原名。上游原名取 `#EXTINF` 逗号后的名称。它为空时取 `tvg-name`，再为空时取 `频道-<URL 摘要前 8 位>`。`source_name` 保存上游原名。名称规则的结果为空时回退原名。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。EPG 匹配优先用 `tvg_name`，其次 `source_name`，最后当前显示名。
+频道显示名按以下顺序取：频道级 `new_name` → 源级名称规则首条命中 → 上游原名。规则内首个命中的匹配值生效。上游原名取 `#EXTINF` 逗号后的名称。它为空时取 `tvg-name`，再为空时取 `频道-<URL 摘要前 8 位>`。`source_name` 保存上游原名。名称规则的结果为空时回退原名。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。EPG 匹配优先用 `tvg_name`，其次 `source_name`，最后当前显示名。
 
 ### 4.3 分组 ID
 
@@ -555,7 +555,7 @@
 | 抓取超时 | 25 秒 | 超时保留现状 |
 | 空清单 | 拦截 | 标记待确认 |
 | 总频道警告 | 5000 | 面板提示。大清单建议用聚合模式 |
-| 名称规则 | 64 条/源 | 保存校验拒绝超限 |
+| 名称规则 | 64 条/源、256 个匹配值/源 | 保存校验拒绝超限 |
 | 频道覆盖 | 5000 条/源 | 保存校验拒绝超限 |
 | 预检频道行 | 5000 行/次 | 超出时截断并提示 |
 | 最终频道名 | 200 字符 | 超出时截断 |
