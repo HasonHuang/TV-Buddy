@@ -50,6 +50,7 @@ import {
   type WorkspaceTab,
 } from './model';
 import { moveSnapshotKey, dropSnapshot } from './snapshot';
+import { firstNameRuleError, hasEmptyNameValue } from './nameRulesCore.js';
 import { SnapshotBar } from './snapshot-bar';
 import { Tabs } from './tabs';
 import { useSourceSnapshot } from './use-source-snapshot';
@@ -236,7 +237,7 @@ export function SourceWorkspace({
   const total = scope?.total ?? selectedGroupInfo?.total ?? snapshot?.channelTotal ?? 0;
   const truncated = scope?.truncated ?? false;
   const dirty = useMemo(() => isDirty(draft, baseline), [draft, baseline]);
-  const hasEmptyRule = draft.name_rules.some((rule) => !rule.pattern.trim());
+  const hasEmptyRule = hasEmptyNameValue(draft.name_rules);
   const tableDisabled =
     hook.status === 'stale' || hook.status === 'reading' || hook.status === 'none';
   const loadingRows =
@@ -338,9 +339,9 @@ export function SourceWorkspace({
       window.setTimeout(() => document.getElementById('source-url')?.focus(), 0);
       return;
     }
-    const badRule = draft.name_rules.findIndex((rule) => !rule.pattern.trim());
-    if (badRule >= 0) {
-      setSaveError(`第 ${badRule + 1} 条名称规则的匹配模式不能为空`);
+    const ruleError = firstNameRuleError(draft.name_rules, '名称规则');
+    if (ruleError) {
+      setSaveError(ruleError);
       changeTab('names');
       return;
     }
@@ -354,8 +355,8 @@ export function SourceWorkspace({
   const validate = (): string => {
     if (!draft.name.trim()) return '名称不能为空';
     if (!draft.url.trim()) return '地址不能为空';
-    const badRule = draft.name_rules.findIndex((rule) => !rule.pattern.trim());
-    if (badRule >= 0) return `第 ${badRule + 1} 条名称规则的匹配模式不能为空`;
+    const ruleError = firstNameRuleError(draft.name_rules, '名称规则');
+    if (ruleError) return ruleError;
     const groupPatterns = Object.entries(draft.group_include ?? {});
     const totalPatterns = groupPatterns.reduce((sum, [, patterns]) => sum + patterns.length, 0);
     if (totalPatterns > 5000) return '组内白名单超过 5000 条规则';
@@ -1357,22 +1358,37 @@ function PreviewSection({
                 </tr>
               </thead>
               <tbody>
-                {snapshot.nameSample.map((item, index) => (
-                  <tr key={`${item.name}-${index}`}>
-                    <td dir="auto">{item.name}</td>
-                    <td dir="auto">{item.final_name}</td>
-                    <td>
-                      {item.from_override
-                        ? '频道改名'
-                        : item.rule === null
-                          ? '—'
-                          : item.rule_scope === 'global'
-                            ? `全局规则 ${item.rule + 1}`
-                            : `源规则 ${item.rule + 1}`}
-                    </td>
-                    <td dir="auto">{item.group}</td>
-                  </tr>
-                ))}
+                {snapshot.nameSample.map((item, index) => {
+                  const stats =
+                    item.rule_scope === 'global'
+                      ? snapshot.globalRuleStats
+                      : snapshot.ruleStats;
+                  const stat =
+                    item.rule === null
+                      ? undefined
+                      : stats.find((entry) => entry.index === item.rule);
+                  const multiValueRule = (stat?.value_stats?.length ?? 0) > 1;
+                  return (
+                    <tr key={`${item.name}-${index}`}>
+                      <td dir="auto">{item.name}</td>
+                      <td dir="auto">{item.final_name}</td>
+                      <td>
+                        {item.from_override
+                          ? '频道改名'
+                          : item.rule === null
+                            ? '—'
+                            : `${item.rule_scope === 'global' ? '全局规则' : '源规则'} ${
+                                item.rule + 1
+                              }${
+                                multiValueRule && item.value_index != null
+                                  ? ` · 第 ${item.value_index + 1} 个值`
+                                  : ''
+                              }`}
+                      </td>
+                      <td dir="auto">{item.group}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1417,8 +1433,18 @@ function PreviewSection({
                 <Badge tone="info">命中 {stat.hits}</Badge>
                 <Badge tone="ok">改名 {stat.changed}</Badge>
                 {stat.empty > 0 ? <Badge tone="warn">空结果 {stat.empty}</Badge> : null}
+                {stat.value_stats && stat.value_stats.length > 1 ? (
+                  <span className="hint">
+                    {stat.value_stats
+                      .map((value) => `值 ${value.index + 1} 命中 ${value.hits}`)
+                      .join(' · ')}
+                  </span>
+                ) : null}
                 {stat.samples.map((sample, index) => (
                   <span className="muted" key={`${sample.raw_name}-${index}`} dir="auto">
+                    {sample.value_index != null && (stat.value_stats?.length ?? 0) > 1
+                      ? `值 ${sample.value_index + 1} · `
+                      : ''}
                     {sample.raw_name} → {sample.final_name}
                   </span>
                 ))}
@@ -1439,8 +1465,18 @@ function PreviewSection({
                 <Badge tone="info">命中 {stat.hits}</Badge>
                 <Badge tone="ok">改名 {stat.changed}</Badge>
                 {stat.empty > 0 ? <Badge tone="warn">空结果 {stat.empty}</Badge> : null}
+                {stat.value_stats && stat.value_stats.length > 1 ? (
+                  <span className="hint">
+                    {stat.value_stats
+                      .map((value) => `值 ${value.index + 1} 命中 ${value.hits}`)
+                      .join(' · ')}
+                  </span>
+                ) : null}
                 {stat.samples.map((sample, index) => (
                   <span className="muted" key={`${sample.raw_name}-${index}`} dir="auto">
+                    {sample.value_index != null && (stat.value_stats?.length ?? 0) > 1
+                      ? `值 ${sample.value_index + 1} · `
+                      : ''}
                     {sample.raw_name} → {sample.final_name}
                   </span>
                 ))}

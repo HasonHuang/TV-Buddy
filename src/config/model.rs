@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -1688,29 +1689,17 @@ impl QualityOverride {
     }
 }
 
-/// 源级名称规则。按序首条命中。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// 一条名称规则中的一个匹配值。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
-pub struct NameRule {
+pub struct NameValue {
     /// `literal`、`contains`、`wildcard` 或 `regex`。空值按 `literal`。
     pub kind: String,
     pub pattern: String,
-    /// 允许空串。结果为空时回退上游原名。
-    pub replacement: String,
 }
 
-impl Default for NameRule {
-    fn default() -> Self {
-        Self {
-            kind: "literal".into(),
-            pattern: String::new(),
-            replacement: String::new(),
-        }
-    }
-}
-
-impl NameRule {
-    /// 清理类型与不可见字符。源级与全局规则共用。
+impl NameValue {
+    /// 清理类型与不可见字符。
     pub fn normalize(&mut self) {
         self.kind = self
             .kind
@@ -1723,11 +1712,138 @@ impl NameRule {
             self.kind = "literal".to_string();
         }
         self.pattern = self.pattern.chars().filter(|ch| !ch.is_control()).collect();
+    }
+}
+
+/// 名称规则。一个规则有多个「类型 + 匹配值」，共用一个新名称。
+///
+/// 单值规则写出旧的 `kind` + `pattern` 形态，保证旧配置与 `plan_hash` 不变。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameRule {
+    /// 匹配值。按数组顺序匹配，首个命中生效。
+    pub values: Vec<NameValue>,
+    /// 允许空串。结果为空时回退上游原名。
+    pub replacement: String,
+}
+
+impl NameRule {
+    /// 构造单值规则。
+    pub fn single(
+        kind: impl Into<String>,
+        pattern: impl Into<String>,
+        replacement: impl Into<String>,
+    ) -> Self {
+        Self {
+            values: vec![NameValue {
+                kind: kind.into(),
+                pattern: pattern.into(),
+            }],
+            replacement: replacement.into(),
+        }
+    }
+
+    /// 清理类型与不可见字符。源级与全局规则共用。
+    pub fn normalize(&mut self) {
+        for value in &mut self.values {
+            value.normalize();
+        }
         self.replacement = self
             .replacement
             .chars()
             .filter(|ch| !ch.is_control())
             .collect();
+    }
+}
+
+impl Serialize for NameRule {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.values.len() == 1 {
+            let value = &self.values[0];
+            let mut state = serializer.serialize_struct("NameRule", 3)?;
+            state.serialize_field("kind", &value.kind)?;
+            state.serialize_field("pattern", &value.pattern)?;
+            state.serialize_field("replacement", &self.replacement)?;
+            state.end()
+        } else {
+            let mut state = serializer.serialize_struct("NameRule", 2)?;
+            state.serialize_field("values", &self.values)?;
+            state.serialize_field("replacement", &self.replacement)?;
+            state.end()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NameRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct NameRuleVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NameRuleVisitor {
+            type Value = NameRule;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("名称规则对象")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut kind: Option<String> = None;
+                let mut pattern: Option<String> = None;
+                let mut values: Option<Vec<NameValue>> = None;
+                let mut replacement: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "pattern" => {
+                            if pattern.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pattern"));
+                            }
+                            pattern = Some(map.next_value()?);
+                        }
+                        "values" => {
+                            if values.is_some() {
+                                return Err(serde::de::Error::duplicate_field("values"));
+                            }
+                            values = Some(map.next_value()?);
+                        }
+                        "replacement" => {
+                            if replacement.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replacement"));
+                            }
+                            replacement = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let values = match values {
+                    Some(values) => values,
+                    None => vec![NameValue {
+                        kind: kind.unwrap_or_default(),
+                        pattern: pattern.unwrap_or_default(),
+                    }],
+                };
+                Ok(NameRule {
+                    values,
+                    replacement: replacement.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(NameRuleVisitor)
     }
 }
 
@@ -3181,5 +3297,92 @@ mod tests {
                 value: "合集".into(),
             })
         );
+    }
+
+    #[test]
+    fn name_rule_single_keeps_legacy_shape() {
+        let rule: NameRule =
+            serde_json::from_str(r#"{"kind":"literal","pattern":"测试","replacement":"新名"}"#)
+                .expect("读取单值规则");
+        assert_eq!(
+            rule,
+            NameRule::single("literal", "测试", "新名"),
+            "旧 kind + pattern 读成一个匹配值"
+        );
+        assert_eq!(
+            serde_json::to_string(&rule).unwrap(),
+            r#"{"kind":"literal","pattern":"测试","replacement":"新名"}"#
+        );
+    }
+
+    #[test]
+    fn name_rule_multi_roundtrips_values() {
+        let rule: NameRule = serde_json::from_str(
+            r#"{"values":[{"kind":"literal","pattern":"CCTV1"},{"kind":"regex","pattern":"^CCTV-(\\d+)$"}],"replacement":"CCTV$1"}"#,
+        )
+        .expect("读取多值规则");
+        assert_eq!(rule.values.len(), 2);
+        assert_eq!(rule.values[0].kind, "literal");
+        assert_eq!(rule.values[1].pattern, r"^CCTV-(\d+)$");
+        let encoded = serde_json::to_value(&rule).unwrap();
+        assert!(encoded.get("kind").is_none());
+        assert!(encoded.get("pattern").is_none());
+        assert_eq!(encoded["values"][1]["kind"], "regex");
+        assert_eq!(encoded["replacement"], "CCTV$1");
+        let decoded: NameRule = serde_json::from_value(encoded).expect("往返");
+        assert_eq!(decoded, rule);
+    }
+
+    #[test]
+    fn name_rule_values_win_over_legacy_fields() {
+        let rule: NameRule = serde_json::from_str(
+            r#"{"kind":"regex","pattern":"旧","values":[{"kind":"literal","pattern":"新"}],"replacement":"X"}"#,
+        )
+        .expect("读取规则");
+        assert_eq!(
+            rule,
+            NameRule {
+                values: vec![NameValue {
+                    kind: "literal".into(),
+                    pattern: "新".into(),
+                }],
+                replacement: "X".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn name_rule_missing_fields_and_unknown_fields() {
+        let legacy: NameRule = serde_json::from_str(r#"{"pattern":"A","extra":1}"#).unwrap();
+        assert_eq!(
+            legacy,
+            NameRule {
+                values: vec![NameValue {
+                    kind: String::new(),
+                    pattern: "A".into(),
+                }],
+                replacement: String::new(),
+            }
+        );
+        let empty_values: NameRule =
+            serde_json::from_str(r#"{"values":[],"replacement":""}"#).unwrap();
+        assert!(empty_values.values.is_empty());
+        let unknown_value: NameRule =
+            serde_json::from_str(r#"{"values":[{"kind":"literal","pattern":"A","extra":true}]}"#)
+                .unwrap();
+        assert_eq!(unknown_value.values[0].pattern, "A");
+    }
+
+    #[test]
+    fn name_rule_normalize_handles_each_value() {
+        let mut rule: NameRule = serde_json::from_str(
+            r#"{"values":[{"kind":" REGEX ","pattern":"A\u0001B"},{"kind":"","pattern":"C"}],"replacement":"\u0002X"}"#,
+        )
+        .unwrap();
+        rule.normalize();
+        assert_eq!(rule.values[0].kind, "regex");
+        assert_eq!(rule.values[0].pattern, "AB");
+        assert_eq!(rule.values[1].kind, "literal");
+        assert_eq!(rule.replacement, "X");
     }
 }

@@ -1116,11 +1116,7 @@ mod aggregate_tests {
     #[test]
     fn global_name_rules_apply_to_aggregate() {
         let source = source(&[], &[]);
-        let rules = vec![NameRule {
-            kind: "literal".into(),
-            pattern: "CCTV-1".into(),
-            replacement: "央视一套".into(),
-        }];
+        let rules = vec![NameRule::single("literal", "CCTV-1", "央视一套")];
         let mut seen = HashSet::new();
         let (out, _) = aggregate_seen(&source, &rules, &[], BODY, &mut seen);
         assert!(out.contains("央视一套"), "{out}");
@@ -1261,11 +1257,11 @@ mod aggregate_tests {
     #[test]
     fn rewrites_names_and_hides_output_excluded() {
         let mut src = source(&[], &[]);
-        src.name_rules = vec![crate::config::model::NameRule {
-            kind: "literal".into(),
-            pattern: "CCTV-1".into(),
-            replacement: "央视一套".into(),
-        }];
+        src.name_rules = vec![crate::config::model::NameRule::single(
+            "literal",
+            "CCTV-1",
+            "央视一套",
+        )];
         let excluded = named_entry("CCTV-5", "b", "体育", "http://a/5.m3u8");
         set_action(&mut src, &excluded, "体育", "exclude", None);
 

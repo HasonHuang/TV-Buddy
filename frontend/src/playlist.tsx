@@ -10,7 +10,13 @@ import { NameRuleEditor } from './name-rules';
 import { PatternListEditor } from './pattern-list';
 import { SourceWorkspace } from './source/workspace';
 import type { EditableRule, WorkspaceTab } from './source/model';
-import { cleanDailyTimes, cleanSource, newUid } from './source/model';
+import {
+  cleanDailyTimes,
+  cleanSource,
+  editableRulesFromWire,
+  wireRulesFromEditable,
+} from './source/model';
+import { firstNameRuleError } from './source/nameRulesCore.js';
 import { clearSnapshots, dropSnapshot } from './source/snapshot';
 import {
   Badge,
@@ -80,6 +86,11 @@ type GlobalCfg = {
   sync_total_warn: number;
   sync_concurrency: number;
   sync_fetch_timeout_secs: number;
+};
+
+type GlobalResponse = Omit<GlobalCfg, 'name_rules'> & {
+  name_rules?: NameRule[];
+  sources?: Partial<Source>[];
 };
 
 type Status = {
@@ -384,11 +395,11 @@ export function PlaylistPage({
 
   const load = useCallback(async () => {
     try {
-      const next = await api<GlobalCfg & { sources?: Partial<Source>[] }>('GET', '/playlist');
+      const next = await api<GlobalResponse>('GET', '/playlist');
       setGlobal({
         ...GLOBAL_DEFAULT,
         ...next,
-        name_rules: (next.name_rules ?? []).map((rule) => ({ ...rule, uid: newUid() })),
+        name_rules: editableRulesFromWire(next.name_rules),
       });
       setSources((next.sources ?? []).map((source) => ({ ...blankSource(), ...source })));
       const status = await api<{ sources: Status[] }>('GET', '/subs/status').catch(() => ({
@@ -475,14 +486,12 @@ export function PlaylistPage({
       err('每天定时至少需要一个时间点');
       return;
     }
-    const badRule = global.name_rules.findIndex((rule) => !rule.pattern.trim());
-    if (badRule >= 0) {
-      err(`第 ${badRule + 1} 条全局名称规则的匹配模式不能为空`);
+    const ruleError = firstNameRuleError(global.name_rules, '全局名称规则');
+    if (ruleError) {
+      err(ruleError);
       return;
     }
-    const nameRules: NameRule[] = global.name_rules.map(
-      ({ uid: _uid, ...rule }) => rule,
-    );
+    const nameRules: NameRule[] = wireRulesFromEditable(global.name_rules);
     try {
       await api('PUT', '/playlist/settings', {
         ...global,

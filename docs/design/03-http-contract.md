@@ -754,14 +754,16 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - 顺序固定：分组选择/改名 → `global_exclude` → 源 `include` → 源 `exclude` → `group_include` → 频道动作。
 - `group_include` 是上游原分组名 → 组内白名单。它只收窄，不绕过源级过滤。未配置的组等于全收。上游分组改名后键会失配，预检的 `warnings` 给出提示。
 - `name_rules` 是源级名称规则。按顺序匹配上游原名，首条命中生效。源级未命中时才使用 `[playlist].name_rules`。
+  - 每条规则有 `replacement` 与一个或多个匹配值。单值规则用 `kind` + `pattern`；多值规则用 `values: [{kind, pattern}, ...]`。读取同时接受两种形态；同时出现时以 `values` 为准。写出时单值用 `kind` + `pattern`，其他数量用 `values`。
+  - 每个匹配值有自己的类型与模式。规则内按值顺序匹配，首个命中的值生效，用该值的类型与捕获组展开 `replacement`。后续值不再尝试。
   - 全局规则只由服务端配置填充；请求里的同名字段被忽略。
   - 源级规则命中（包括结果为空回退原名）后，不再尝试全局规则。
-  - `kind` 为 `literal`、`contains`、`wildcard` 或 `regex`。空值按 `literal`。
-  - `literal` 整名匹配，不区分大小写。替换为完整新名。
-  - `contains` 匹配子串，只替换第一处。
+  - 匹配值的 `kind` 为 `literal`、`contains`、`wildcard` 或 `regex`。空值按 `literal`。
+  - `literal` 整名匹配，不区分大小写。替换为完整新名；不展开 `$1`。
+  - `contains` 匹配子串，只替换第一处；不展开 `$1`。
   - `wildcard` 整名匹配。`*` 匹配任意长度，`?` 匹配一个字符。替换可用 `$1..$n`。
-  - `regex` 使用 fancy-regex，支持 lookaround 与反向引用，默认不区分大小写。替换可用 `$1` 或 `${name}`。回溯超限时按不命中处理。
-  - 规则结果为空时回退上游原名。规则结果按字符截断到 200。
+  - `regex` 使用 fancy-regex，支持 lookaround 与反向引用，默认不区分大小写。替换可用 `$1` 或 `${name}`。回溯超限时按该值不命中处理，继续尝试下一个值。
+  - 命中后结果为空时回退上游原名，并停止。规则结果按字符截断到 200。
 - `channel_overrides` 是规则键 → 频道级设置。频道级 `new_name` 优先于源级与全局规则。
   - 动作 `keep` 可越过源 `include`、源 `exclude` 与 `group_include`。动作 `exclude` 只隐藏播放列表与 EPG，频道仍参与同步与质量检测。
   - `keep` 与 `exclude` 都不能越过 `global_exclude` 与分组丢弃。
@@ -770,15 +772,15 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
   - 匹配顺序：精确规则键 → URL 唯一回退 → `tvg-id` + 原名 → 原名 + 原分组。歧义时不应用。
 - `kept` 与 `members` 是管理集成员数。`visible` 是输出可见数。`output_excluded` 是输出排除数。`kept_rescued` 是被保留救回的条目数。无覆盖时 `kept == members == visible`。
 - `sample` 与 `out_groups` 只统计输出可见成员。`sample` 最多 5 条。
-- `name_sample` 最多 20 条。字段为 `name`、`final_name`、`rule`（0 起）、`rule_scope`、`group`、`tvg_id`、`from_override`。
+- `name_sample` 最多 20 条。字段为 `name`、`final_name`、`rule`（0 起）、`value_index`（匹配值下标，0 起；无规则命中时为 `null`）、`rule_scope`、`group`、`tvg_id`、`from_override`。
 - `counts` 含阶段计数、`members`、`visible`、`output_excluded`、`kept_rescued`、`group_not_in_include`、`name_changed`、`rule_name_changed`、`global_rule_name_changed`、`channel_name_changed`、`empty_name`、`ambiguous`、`orphan`、`rule_hits[]`、`global_rule_hits[]`。`name_changed` 是三类改名数之和。`orphan` 只统计完全未命中的覆盖；歧义覆盖计入 `ambiguous`，不重复计入 `orphan`。
 - `warnings` 列出孤立覆盖、歧义覆盖、空名称回退与行截断。scope 下的截断文案使用 `channels_scope_total`。
-- `channels` 只在 `want_channels=true` 时返回，最多 5000 行。行字段：`key`、`raw_name`、`base_name`、`final_name`、`group`、`original_group`、`tvg_id`、`url`、`url_hash`、`base_state`、`state`、`action`、`rule`、`rule_scope`、`name_from_channel`、`empty_name`、`fixed`、`current_name`、`channel_target`、`override_key`。`group` 是有效目标显示名（不含前缀）；`existing` 解析为已有分组名。`channel_target` 为 `{mode,value}` 或 `null`。`url` 是上游频道地址。接口需要管理员会话。
+- `channels` 只在 `want_channels=true` 时返回，最多 5000 行。行字段：`key`、`raw_name`、`base_name`、`final_name`、`group`、`original_group`、`tvg_id`、`url`、`url_hash`、`base_state`、`state`、`action`、`rule`、`value_index`、`rule_scope`、`name_from_channel`、`empty_name`、`fixed`、`current_name`、`channel_target`、`override_key`。`group` 是有效目标显示名（不含前缀）；`existing` 解析为已有分组名。`channel_target` 为 `{mode,value}` 或 `null`。`url` 是上游频道地址。接口需要管理员会话。
 - `groups` 是上游原分组的完整汇总。字段：`original`、`target`、`target_kind`、`total`、`members`、`visible`、`output_excluded`、`kept_rescued`、`group_dropped`、`global_excluded`、`not_in_include`、`source_excluded`、`group_not_in_include`、`after_group_include`、`filtered`、`ambiguous`、`channel_targets`、`channel_target_groups`。`target_kind` 为 `keep`、`map`、`merge`、`merge_new`、`merge_existing` 或 `drop`。`merge_existing` 的 `target` 是目标分组 id。`merge_new` 与 `merge` 的 `target` 是组名。`target` 不含 `group_prefix`。`channel_targets` 是生效的单独目标频道数；`channel_target_groups` 是该组内按目标显示名聚合的 `{name,mode,inherit,count}` 数组，名称不含前缀。`override_key` 是命中的覆盖键；回退匹配时与行键不同。
-- `rule_stats` 与源级 `name_rules` 顺序对齐；`global_rule_stats` 与全局规则顺序对齐。字段：`index`、`hits`、`changed`、`empty`、`samples`。`hits` 只统计输出可见行；`changed` 只统计规则实际生效（不含频道改名优先）。`samples` 最多 3 条，字段为 `raw_name`、`final_name`、`group`、`from_override`。
+- `rule_stats` 与源级 `name_rules` 顺序对齐；`global_rule_stats` 与全局规则顺序对齐。字段：`index`、`hits`、`changed`、`empty`、`value_stats`、`samples`。`value_stats` 与该规则配置的匹配值按下标对齐，字段为 `index`、`hits`、`changed`、`empty`。`hits` 只统计输出可见行；`changed` 只统计规则实际生效（不含频道改名优先）。`samples` 最多 3 条，字段为 `raw_name`、`final_name`、`group`、`from_override`、`value_index`。
 - `channels_scope_total` 是当前 `original_group` 范围的原始行数。无 scope 时等于 `channel_total`。`channels_scope_truncated` 表示当前范围是否超过 5000 行。`channels_truncated` 保持全源语义。
 - `state` 为 `visible`、`excluded`、`kept`、`filtered` 或 `group_filtered`。`base_state` 为 `kept`、`not_in_include`、`source_excluded`、`group_not_in_include`、`global_excluded` 或 `group_dropped`。
-- 上限：名称规则 64 条/源与 64 条全局；频道覆盖 5000 条/源；频道单独目标 5000 条/源（独立计数）；组内白名单合计 5000 条/源；`pattern` 与组名 512 字节；`replacement` 1024 字节；最终名 200 字符。
+- 上限：名称规则 64 条/源与 64 条全局；匹配值合计 256 个/源与 256 个全局（不限制单条规则的值数）；频道覆盖 5000 条/源；频道单独目标 5000 条/源（独立计数）；组内白名单合计 5000 条/源；单个匹配模式与组名 512 字节；`replacement` 1024 字节；最终名 200 字符。
 - 聚合源没有本地 EPG。输出排除无法过滤上游 EPG。客户端可能仍显示被排除频道的节目。
 - `trace` 的 `after_group` 只计分组阶段；`after_global_exclude`、`after_include`、`after_exclude`、`after_group_include` 均在分组与全局排除之后，按各自阶段累计。`after_group_include` 是源级与组白名单都通过、进入频道动作前的数量。
 - 过滤词：频道名包含；`group:<文本>` 同时匹配原分组、映射分组、`merge_new` 新组名与频道有效目标名；`id:<tvg-id>`、`url:<完整地址>`、`idname:`、`name:`、`key:` 按精确匹配；`name:` 与 `id:` 不区分大小写，`url:` 与 `key:` 区分。

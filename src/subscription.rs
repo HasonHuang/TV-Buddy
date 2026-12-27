@@ -4163,11 +4163,11 @@ mod tests {
         config
             .playlist
             .name_rules
-            .push(crate::config::model::NameRule {
-                kind: "literal".into(),
-                pattern: "c1".into(),
-                replacement: "全局新名".into(),
-            });
+            .push(crate::config::model::NameRule::single(
+                "literal",
+                "c1",
+                "全局新名",
+            ));
         let source = source();
         let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
         let plan = plan(&config, &source, &entries);
@@ -5325,22 +5325,18 @@ mod tests {
     }
 
     fn rule(pattern: &str, replacement: &str) -> crate::config::model::NameRule {
-        crate::config::model::NameRule {
-            kind: "literal".into(),
-            pattern: pattern.into(),
-            replacement: replacement.into(),
-        }
+        crate::config::model::NameRule::single("literal", pattern, replacement)
     }
 
     #[test]
     fn plan_applies_name_rules_and_channel_override() {
         let mut config = config_with_source();
         let mut source = source();
-        source.name_rules = vec![crate::config::model::NameRule {
-            kind: "wildcard".into(),
-            pattern: "CCTV-*".into(),
-            replacement: "央视-$1".into(),
-        }];
+        source.name_rules = vec![crate::config::model::NameRule::single(
+            "wildcard",
+            "CCTV-*",
+            "央视-$1",
+        )];
         let entries = vec![
             entry("CCTV-1", "央视", "a", "http://up/1.m3u8"),
             entry("CCTV-5", "央视", "b", "http://up/5.m3u8"),

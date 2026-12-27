@@ -425,6 +425,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "name": item.name,
                 "final_name": item.final_name,
                 "rule": item.rule,
+                "value_index": item.value_index,
                 "rule_scope": item.rule_scope,
                 "group": item.group,
                 "tvg_id": item.tvg_id,
@@ -482,6 +483,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                         "final_name": sample.final_name,
                         "group": sample.group,
                         "from_override": sample.from_override,
+                        "value_index": sample.value_index,
                     })
                 })
                 .collect();
@@ -490,6 +492,18 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "hits": stat.hits,
                 "changed": stat.changed,
                 "empty": stat.empty,
+                "value_stats": stat
+                    .value_stats
+                    .iter()
+                    .map(|value| {
+                        json!({
+                            "index": value.index,
+                            "hits": value.hits,
+                            "changed": value.changed,
+                            "empty": value.empty,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
                 "samples": samples,
             })
         })
@@ -508,6 +522,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                         "final_name": sample.final_name,
                         "group": sample.group,
                         "from_override": sample.from_override,
+                        "value_index": sample.value_index,
                     })
                 })
                 .collect();
@@ -516,6 +531,18 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "hits": stat.hits,
                 "changed": stat.changed,
                 "empty": stat.empty,
+                "value_stats": stat
+                    .value_stats
+                    .iter()
+                    .map(|value| {
+                        json!({
+                            "index": value.index,
+                            "hits": value.hits,
+                            "changed": value.changed,
+                            "empty": value.empty,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
                 "samples": samples,
             })
         })
@@ -555,6 +582,7 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 "state": row.state,
                 "action": row.action,
                 "rule": row.rule,
+                "value_index": row.value_index,
                 "rule_scope": row.rule_scope,
                 "name_from_channel": row.name_from_channel,
                 "empty_name": row.empty_name,

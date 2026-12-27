@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::model::{ChannelGroupTarget, ChannelOverride, NameRule};
 use crate::m3u::Entry;
-use crate::naming::{Action, CompiledRules, MatchedOverride, RefParts, Resolver, RuleScope};
+use crate::naming::{Action, MatchedOverride, RefParts, Resolver, RuleScope};
 
 /// 预检请求里的源参数。
 #[derive(Debug, Clone, Default)]
@@ -268,6 +268,8 @@ pub struct NameSample {
     pub final_name: String,
     /// 命中的规则下标，0 起。
     pub rule: Option<usize>,
+    /// 命中的匹配值下标，0 起。
+    pub value_index: Option<usize>,
     /// `source` 或 `global`。
     pub rule_scope: Option<String>,
     pub group: String,
@@ -295,6 +297,8 @@ pub struct PreviewRow {
     pub state: String,
     pub action: String,
     pub rule: Option<usize>,
+    /// 命中的匹配值下标，0 起。
+    pub value_index: Option<usize>,
     /// `source` 或 `global`。
     pub rule_scope: Option<String>,
     pub name_from_channel: bool,
@@ -361,6 +365,19 @@ pub struct RuleSample {
     pub final_name: String,
     pub group: String,
     pub from_override: bool,
+    /// 命中的匹配值下标，0 起。
+    pub value_index: usize,
+}
+
+/// 单条名称规则中单个匹配值的命中统计。只统计可见行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleValueStat {
+    pub index: usize,
+    pub hits: usize,
+    /// 最终名称与原名不同，且未被频道级改名覆盖。
+    pub changed: usize,
+    /// 规则结果为空，已回退原名。
+    pub empty: usize,
 }
 
 /// 单条名称规则的命中统计。只统计可见行。
@@ -372,6 +389,8 @@ pub struct RuleStat {
     pub changed: usize,
     /// 规则结果为空，已回退原名。
     pub empty: usize,
+    /// 与规则配置的匹配值按下标对齐。
+    pub value_stats: Vec<RuleValueStat>,
     pub samples: Vec<RuleSample>,
 }
 
@@ -453,6 +472,24 @@ pub fn preview_with_rows(
     )
 }
 
+fn empty_rule_stat(index: usize, rule: &NameRule) -> RuleStat {
+    RuleStat {
+        index,
+        hits: 0,
+        changed: 0,
+        empty: 0,
+        value_stats: (0..rule.values.len())
+            .map(|value_index| RuleValueStat {
+                index: value_index,
+                hits: 0,
+                changed: 0,
+                empty: 0,
+            })
+            .collect(),
+        samples: Vec::new(),
+    }
+}
+
 /// 预检并生成逐频道行。
 ///
 /// `original_group` 只过滤输出的 [`PreviewRow`]。分组汇总、规则统计与
@@ -479,8 +516,6 @@ pub fn preview_with_scope(
         &source.global_name_rules,
         &source.channel_overrides,
     );
-    let source_rules = CompiledRules::new(&source.name_rules);
-    let global_rules = CompiledRules::with_scope(&source.global_name_rules, RuleScope::Global);
     let matched_keys: HashSet<&str> = detailed
         .rows
         .iter()
@@ -525,24 +560,18 @@ pub fn preview_with_scope(
     let mut channel_name_changed = 0usize;
     let mut empty_name = 0usize;
     let mut rule_hits = vec![0usize; source.name_rules.len()];
-    let mut rule_stats: Vec<RuleStat> = (0..source.name_rules.len())
-        .map(|index| RuleStat {
-            index,
-            hits: 0,
-            changed: 0,
-            empty: 0,
-            samples: Vec::new(),
-        })
+    let mut rule_stats: Vec<RuleStat> = source
+        .name_rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| empty_rule_stat(index, rule))
         .collect();
     let mut global_rule_hits = vec![0usize; source.global_name_rules.len()];
-    let mut global_rule_stats: Vec<RuleStat> = (0..source.global_name_rules.len())
-        .map(|index| RuleStat {
-            index,
-            hits: 0,
-            changed: 0,
-            empty: 0,
-            samples: Vec::new(),
-        })
+    let mut global_rule_stats: Vec<RuleStat> = source
+        .global_name_rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| empty_rule_stat(index, rule))
         .collect();
     let mut groups: BTreeMap<String, GroupSummary> = BTreeMap::new();
     let mut scope_total = 0usize;
@@ -552,17 +581,7 @@ pub fn preview_with_scope(
         let parts = RefParts::from_entry(row.entry, &row.original);
         let resolution = resolver.resolve_parts(&parts, &raw_name);
         let base_name = {
-            let base = source_rules.resolve(&raw_name);
-            let base = if base.rule.is_some() {
-                base
-            } else {
-                let global = global_rules.resolve(&raw_name);
-                if global.rule.is_some() {
-                    global
-                } else {
-                    base
-                }
-            };
+            let base = resolver.resolve_name(&raw_name);
             if base.name.trim().is_empty() {
                 raw_name.clone()
             } else {
@@ -598,6 +617,7 @@ pub fn preview_with_scope(
                         name: raw_name.clone(),
                         final_name: final_name.clone(),
                         rule: resolution.rule.map(|rule| rule.index),
+                        value_index: resolution.rule.map(|rule| rule.value_index),
                         rule_scope: resolution.rule.map(|rule| rule.scope.as_str().to_string()),
                         group: group.clone(),
                         tvg_id: row.entry.tvg_id.clone().unwrap_or_default(),
@@ -617,12 +637,22 @@ pub fn preview_with_scope(
                     *hit += 1;
                 }
                 if let Some(stat) = stats.get_mut(rule.index) {
+                    let changed = final_name != raw_name && !resolution.from_override;
                     stat.hits += 1;
                     if resolution.empty {
                         stat.empty += 1;
                     }
-                    if final_name != raw_name && !resolution.from_override {
+                    if changed {
                         stat.changed += 1;
+                    }
+                    if let Some(value_stat) = stat.value_stats.get_mut(rule.value_index) {
+                        value_stat.hits += 1;
+                        if resolution.empty {
+                            value_stat.empty += 1;
+                        }
+                        if changed {
+                            value_stat.changed += 1;
+                        }
                     }
                     if stat.samples.len() < 3 {
                         stat.samples.push(RuleSample {
@@ -630,6 +660,7 @@ pub fn preview_with_scope(
                             final_name: final_name.clone(),
                             group: group.clone(),
                             from_override: resolution.from_override,
+                            value_index: rule.value_index,
                         });
                     }
                 }
@@ -732,6 +763,7 @@ pub fn preview_with_scope(
                 state: row.state().to_string(),
                 action: row.action.as_str().to_string(),
                 rule: resolution.rule.map(|rule| rule.index),
+                value_index: resolution.rule.map(|rule| rule.value_index),
                 rule_scope: resolution.rule.map(|rule| rule.scope.as_str().to_string()),
                 name_from_channel: resolution.from_override,
                 empty_name: resolution.empty,
@@ -1936,11 +1968,7 @@ mod tests {
         let entries = sample_entries();
         let source = PreviewSource {
             unlisted_groups: "keep".into(),
-            global_name_rules: vec![NameRule {
-                kind: "literal".into(),
-                pattern: "CCTV-1".into(),
-                replacement: "央视一套".into(),
-            }],
+            global_name_rules: vec![NameRule::single("literal", "CCTV-1", "央视一套")],
             ..PreviewSource::default()
         };
         let result = preview_with_rows(&entries, &source, &[], 5, 100);
@@ -1963,16 +1991,8 @@ mod tests {
         let entries = sample_entries();
         let source = PreviewSource {
             unlisted_groups: "keep".into(),
-            name_rules: vec![NameRule {
-                kind: "literal".into(),
-                pattern: "CCTV-1".into(),
-                replacement: "源名".into(),
-            }],
-            global_name_rules: vec![NameRule {
-                kind: "literal".into(),
-                pattern: "CCTV-1".into(),
-                replacement: "全局名".into(),
-            }],
+            name_rules: vec![NameRule::single("literal", "CCTV-1", "源名")],
+            global_name_rules: vec![NameRule::single("literal", "CCTV-1", "全局名")],
             ..PreviewSource::default()
         };
         let result = preview_with_rows(&entries, &source, &[], 5, 100);
@@ -2055,11 +2075,7 @@ mod tests {
         let entries = sample_entries();
         let source = PreviewSource {
             unlisted_groups: "keep".into(),
-            name_rules: vec![NameRule {
-                kind: "literal".into(),
-                pattern: "CCTV-1".into(),
-                replacement: "央视一套".into(),
-            }],
+            name_rules: vec![NameRule::single("literal", "CCTV-1", "央视一套")],
             ..PreviewSource::default()
         };
         let result = preview_with_rows(&entries, &source, &[], 20, 20);
@@ -2261,11 +2277,7 @@ mod tests {
         let entries = vec![entry("CCTV-1", "央视", "1"), entry("CCTV-5", "央视", "5")];
         let mut source = PreviewSource {
             unlisted_groups: "keep".into(),
-            name_rules: vec![NameRule {
-                kind: "wildcard".into(),
-                pattern: "CCTV-*".into(),
-                replacement: "央视-$1".into(),
-            }],
+            name_rules: vec![NameRule::single("wildcard", "CCTV-*", "央视-$1")],
             ..PreviewSource::default()
         };
         set_override(&mut source, &entries[0], "央视", "default", Some("一套"));
@@ -2283,6 +2295,100 @@ mod tests {
         assert_eq!(result.rule_name_changed, 1);
         assert_eq!(result.channel_name_changed, 1);
         assert_eq!(result.name_changed, 2);
+    }
+
+    #[test]
+    fn rule_stats_track_each_value() {
+        use crate::config::model::NameValue;
+        let entries = vec![
+            entry("CCTV-1", "央视", "1"),
+            entry("CCTV-5", "央视", "5"),
+            entry("CCTV-9", "央视", "9"),
+        ];
+        let source = PreviewSource {
+            unlisted_groups: "keep".into(),
+            name_rules: vec![
+                NameRule {
+                    values: vec![
+                        NameValue {
+                            kind: "literal".into(),
+                            pattern: "CCTV-1".into(),
+                        },
+                        NameValue {
+                            kind: "regex".into(),
+                            pattern: r"^CCTV-([15])$".into(),
+                        },
+                    ],
+                    replacement: "改名$1".into(),
+                },
+                NameRule::single("regex", r"^CCTV-9$", ""),
+            ],
+            global_name_rules: vec![NameRule {
+                values: vec![
+                    NameValue {
+                        kind: "literal".into(),
+                        pattern: "无".into(),
+                    },
+                    NameValue {
+                        kind: "literal".into(),
+                        pattern: "无2".into(),
+                    },
+                ],
+                replacement: "全局".into(),
+            }],
+            ..PreviewSource::default()
+        };
+        let result = preview_with_rows(&entries, &source, &[], 5, 100);
+        assert_eq!(result.rule_stats.len(), 2);
+        let first = &result.rule_stats[0];
+        assert_eq!(first.hits, 2);
+        assert_eq!(first.changed, 2);
+        assert_eq!(first.value_stats.len(), 2);
+        assert_eq!(first.value_stats[0].hits, 1);
+        assert_eq!(first.value_stats[0].changed, 1);
+        assert_eq!(first.value_stats[1].hits, 1);
+        assert_eq!(first.value_stats[1].changed, 1);
+        assert_eq!(first.samples.len(), 2);
+        assert_eq!(first.samples[0].value_index, 0);
+        assert_eq!(first.samples[1].value_index, 1);
+
+        let second = &result.rule_stats[1];
+        assert_eq!(second.hits, 1);
+        assert_eq!(second.empty, 1);
+        assert_eq!(second.value_stats.len(), 1);
+        assert_eq!(second.value_stats[0].empty, 1);
+        assert_eq!(result.global_rule_stats[0].value_stats.len(), 2);
+        assert_eq!(result.global_rule_stats[0].hits, 0);
+
+        let row1 = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-1")
+            .expect("行存在");
+        assert_eq!(row1.value_index, Some(0));
+        assert_eq!(row1.final_name, "改名$1");
+        let row5 = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-5")
+            .expect("行存在");
+        assert_eq!(row5.value_index, Some(1));
+        assert_eq!(row5.final_name, "改名5");
+        let row9 = result
+            .rows
+            .iter()
+            .find(|row| row.raw_name == "CCTV-9")
+            .expect("行存在");
+        assert_eq!(row9.value_index, Some(0));
+        assert!(row9.empty_name);
+
+        let sample5 = result
+            .name_sample
+            .iter()
+            .find(|item| item.name == "CCTV-5")
+            .expect("样例存在");
+        assert_eq!(sample5.value_index, Some(1));
+        assert_eq!(sample5.rule, Some(0));
     }
 
     #[test]

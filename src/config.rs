@@ -788,11 +788,7 @@ mod tests {
     #[test]
     fn global_name_rules_are_validated() {
         let mut config = Config::default();
-        config.playlist.name_rules = vec![crate::config::model::NameRule {
-            kind: "regex".into(),
-            pattern: "(".into(),
-            replacement: String::new(),
-        }];
+        config.playlist.name_rules = vec![crate::config::model::NameRule::single("regex", "(", "")];
         let error = validate(&config).expect_err("非法全局规则应拒绝");
         assert!(error.to_string().contains("全局名称规则"), "{error}");
     }

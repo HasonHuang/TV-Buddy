@@ -561,11 +561,18 @@ export function previewQualitySchedule(input: {
   return api<{ times: number[] }>('POST', '/quality/schedule/preview', input);
 }
 
-/** 源级名称规则。 */
-export type NameRule = {
+/** 名称规则里的一个匹配值。 */
+export type NameRuleValue = {
   /** `literal`、`contains`、`wildcard` 或 `regex`。 */
-  kind: string;
-  pattern: string;
+  kind?: string;
+  pattern?: string;
+};
+
+/** 线格式名称规则。单值用 `kind` + `pattern`；多值用 `values`。 */
+export type NameRule = {
+  kind?: string;
+  pattern?: string;
+  values?: NameRuleValue[];
   replacement: string;
 };
 
@@ -608,6 +615,8 @@ export type PreviewChannel = {
   state: string;
   action: string;
   rule: number | null;
+  /** 命中的匹配值下标，0 起。 */
+  value_index?: number | null;
   rule_scope: string | null;
   name_from_channel: boolean;
   empty_name: boolean;
@@ -623,6 +632,8 @@ export type PreviewNameSample = {
   name: string;
   final_name: string;
   rule: number | null;
+  /** 命中的匹配值下标，0 起。 */
+  value_index?: number | null;
   rule_scope: string | null;
   group: string;
   tvg_id: string;
@@ -686,6 +697,15 @@ export type PreviewRuleSample = {
   final_name: string;
   group: string;
   from_override: boolean;
+  /** 命中的匹配值下标，0 起。 */
+  value_index?: number;
+};
+
+export type PreviewRuleValueStat = {
+  index: number;
+  hits: number;
+  changed: number;
+  empty: number;
 };
 
 export type PreviewRuleStat = {
@@ -693,6 +713,8 @@ export type PreviewRuleStat = {
   hits: number;
   changed: number;
   empty: number;
+  /** 与规则配置的匹配值按下标对齐。旧响应可能没有该字段。 */
+  value_stats?: PreviewRuleValueStat[];
   samples: PreviewRuleSample[];
 };
 

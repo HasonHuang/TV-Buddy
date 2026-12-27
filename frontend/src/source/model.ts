@@ -2,10 +2,22 @@
 
 import type { ChannelGroupTarget, ChannelOverride, NameRule } from '../api';
 import type { Source } from '../playlist';
+import { buildWireRule, cleanWireRule, stripControls, wireRuleValues } from './nameRulesCore.js';
 
-export type EditableRule = NameRule & { uid: string };
+/** 规则里的一个匹配值。`id` 只在前端存在。 */
+export type EditableValue = {
+  id: string;
+  kind: string;
+  pattern: string;
+};
 
-/** 工作台草稿。`uid` 只在前端存在，保存前剥掉。 */
+export type EditableRule = {
+  uid: string;
+  values: EditableValue[];
+  replacement: string;
+};
+
+/** 工作台草稿。`uid` 与值 `id` 只在前端存在，保存前剥掉。 */
 export type EditableSource = Omit<Source, 'name_rules'> & {
   name_rules: EditableRule[];
 };
@@ -122,16 +134,45 @@ export function newUid(): string {
   return `r${Date.now().toString(36)}-${uidCounter}`;
 }
 
+export function editableRuleFromWire(rule: NameRule): EditableRule {
+  const values = wireRuleValues(rule) as { kind: string; pattern: string }[];
+  const shown = values.length > 0 ? values : [{ kind: 'literal', pattern: '' }];
+  return {
+    uid: newUid(),
+    values: shown.map((value) => ({
+      id: newUid(),
+      kind: value.kind,
+      pattern: value.pattern,
+    })),
+    replacement: stripControls(rule?.replacement),
+  };
+}
+
+export function editableRulesFromWire(rules?: NameRule[]): EditableRule[] {
+  return (rules ?? []).map(editableRuleFromWire);
+}
+
+export function wireRuleFromEditable(rule: EditableRule): NameRule {
+  return buildWireRule(
+    rule.values.map(({ kind, pattern }) => ({ kind, pattern })),
+    rule.replacement,
+  );
+}
+
+export function wireRulesFromEditable(rules: EditableRule[]): NameRule[] {
+  return rules.map(wireRuleFromEditable);
+}
+
 export function toEditable(source: Source): EditableSource {
   const copy = JSON.parse(JSON.stringify(source)) as Source;
   return {
     ...copy,
-    name_rules: (copy.name_rules ?? []).map((rule) => ({ ...rule, uid: newUid() })),
+    name_rules: editableRulesFromWire(copy.name_rules),
   };
 }
 
 export function toSource(editable: EditableSource): Source {
-  const rules: NameRule[] = editable.name_rules.map(({ uid: _uid, ...rule }) => rule);
+  const rules = wireRulesFromEditable(editable.name_rules);
   return cleanSource({ ...editable, name_rules: rules });
 }
 
@@ -312,12 +353,7 @@ export function cleanSource(source: Source): Source {
     merge_new: sync ? cleanTargets(source.merge_new) : {},
     group_include: cleanGroupInclude(source.group_include),
     sync_daily_times: cleanDailyTimes(source.sync_daily_times),
-    name_rules: (source.name_rules ?? []).map((rule) => ({
-      ...rule,
-      kind: (rule.kind || 'literal').trim().toLowerCase() || 'literal',
-      pattern: stripControls(rule.pattern),
-      replacement: stripControls(rule.replacement),
-    })),
+    name_rules: (source.name_rules ?? []).map(cleanWireRule),
     channel_overrides: Object.fromEntries(overrides),
     quality: cleanQuality(source.quality),
     quality_groups: cleanQualityMap(source.quality_groups),

@@ -3084,18 +3084,14 @@ mod tests {
                     new.playlist.sources[0].exclude.push("广告".into());
                 }
                 "name_rules" => {
-                    new.playlist.sources[0].name_rules.push(NameRule {
-                        kind: "contains".into(),
-                        pattern: "HD".into(),
-                        replacement: "高清".into(),
-                    });
+                    new.playlist.sources[0]
+                        .name_rules
+                        .push(NameRule::single("contains", "HD", "高清"));
                 }
                 _ => {
-                    new.playlist.name_rules.push(NameRule {
-                        kind: "contains".into(),
-                        pattern: "CCTV".into(),
-                        replacement: "央视".into(),
-                    });
+                    new.playlist
+                        .name_rules
+                        .push(NameRule::single("contains", "CCTV", "央视"));
                 }
             }
 

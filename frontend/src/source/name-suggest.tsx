@@ -1,6 +1,6 @@
 /** 整名规则的频道名输入 + 建议。 */
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
 
 export type NameSuggestion = {
   name: string;
@@ -17,6 +17,8 @@ export function NameSuggestInput({
   invalid,
   describedBy,
   placeholder = '匹配原名',
+  inputRef,
+  onBlur,
 }: {
   value: string;
   suggestions: NameSuggestion[];
@@ -26,6 +28,8 @@ export function NameSuggestInput({
   invalid?: boolean;
   describedBy?: string;
   placeholder?: string;
+  inputRef?: Ref<HTMLInputElement>;
+  onBlur?: () => void;
 }) {
   const listId = useId();
   const [open, setOpen] = useState(false);
@@ -77,6 +81,7 @@ export function NameSuggestInput({
   return (
     <div className="name-suggest" ref={wrapRef}>
       <input
+        ref={inputRef}
         className="name-suggest-input"
         role="combobox"
         aria-label={ariaLabel}
@@ -94,6 +99,7 @@ export function NameSuggestInput({
           onChange(event.target.value);
           setOpen(true);
         }}
+        onBlur={onBlur}
         onFocus={() => {
           if (suggestions.length > 0) setOpen(true);
         }}
