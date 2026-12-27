@@ -142,9 +142,6 @@ pub fn due_targets(
             )) {
                 continue;
             }
-            if group.effective_mode(channel) == "passthrough" && !config.quality.probe_passthrough {
-                continue;
-            }
             let source = source_of(config, channel);
             if let Some(source) = source {
                 if !source.enabled {
@@ -752,10 +749,6 @@ pub(crate) fn guard_base_channels(config: &Config, scope: &RunScope) -> usize {
             group
                 .channels
                 .iter()
-                .filter(move |channel| {
-                    group.effective_mode(channel) != "passthrough"
-                        || config.quality.probe_passthrough
-                })
                 .filter(move |channel| {
                     crate::quality::schedule::scope_matches_channel(scope, group, channel)
                 })
@@ -1386,7 +1379,55 @@ mod tests {
         });
         config.quality.probe_passthrough = false;
 
-        assert_eq!(guard_base_channels(&config, &RunScope::All), 1);
+        assert_eq!(guard_base_channels(&config, &RunScope::All), 2);
+    }
+
+    #[test]
+    fn due_targets_includes_passthrough_and_respects_source_exemption() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let conn = crate::db::connect(&dir.join("tvb.db")).expect("db");
+        let store = QualityStore::new(conn.clone());
+        let tasks = TaskStore::new(conn);
+        let mut config = config_with_sync_channel();
+        config.quality.probe_passthrough = false;
+        config.groups[0].mode = "passthrough".into();
+
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            false,
+            &ProbeSignature::from_config(&config, false),
+        )
+        .expect("到期目标")
+        .items;
+        assert_eq!(due.len(), 1, "直通同步频道必须进入质量检测");
+        assert_eq!(due[0].cid, "c");
+
+        config.playlist.sources[0].quality =
+            Some(crate::config::model::QualityOverride {
+                enabled: Some(false),
+                ..Default::default()
+            });
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            false,
+            &ProbeSignature::from_config(&config, false),
+        )
+        .expect("到期目标")
+        .items;
+        assert!(due.is_empty(), "源级免检必须跳过直通频道");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

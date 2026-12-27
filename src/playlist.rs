@@ -120,9 +120,6 @@ pub(crate) fn manual_hidden(
     if !config.quality.enabled {
         return false;
     }
-    if group.effective_mode(channel) == "passthrough" && !config.quality.probe_passthrough {
-        return false;
-    }
     if !channel.source_id.is_empty() {
         return false;
     }
@@ -799,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_without_probe_stays_visible() {
+    fn passthrough_manual_channel_failure_is_hidden() {
         let mut config = config_with(vec![group("g1", "public", "passthrough")]);
         config.quality.enabled = true;
         config.groups[0].offline_on_fail = true;
@@ -813,7 +810,7 @@ mod tests {
             Some(&Health::new()),
             Some(&state),
         );
-        assert!(body.contains("C1"), "未开启透传探测时不隐藏: {body}");
+        assert!(!body.contains("C1"), "直通频道失败后应隐藏: {body}");
     }
 
     #[test]
