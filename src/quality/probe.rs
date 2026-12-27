@@ -76,6 +76,28 @@ pub struct ProbeOutput {
     pub bytes: u64,
     pub duration_ms: u64,
     pub ffprobe_skipped: bool,
+    /// 是否遇到 TLS 证书校验失败。调用方可据此放宽校验证书重试。
+    pub tls_error: bool,
+}
+
+/// 错误链中是否包含 TLS 证书校验失败。
+fn is_tls_cert_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(item) = current {
+        let text = item.to_string().to_ascii_lowercase();
+        if text.contains("invalid peer certificate")
+            || text.contains("certificate not valid")
+            || text.contains("certificate has expired")
+            || text.contains("certificate is not yet valid")
+            || text.contains("certificate verify failed")
+            || text.contains("unknown issuer")
+            || text.contains("hostname mismatch")
+        {
+            return true;
+        }
+        current = item.source();
+    }
+    false
 }
 
 /// 主清单中的一个变体。
@@ -515,6 +537,7 @@ pub async fn probe(
     let url = clean_url(url);
     let mut total_bytes = 0u64;
     let mut ffprobe_skipped = false;
+    let mut tls_error = false;
     let effective_mode = if mode == ProbeMode::Full && !limits.ffprobe {
         tracing::debug!(source = "unknown", "ffprobe 未启用，完整档按测速执行");
         ProbeMode::Speed
@@ -539,6 +562,7 @@ pub async fn probe(
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             ffprobe_skipped: false,
+            tls_error,
         };
     }
 
@@ -546,12 +570,14 @@ pub async fn probe(
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
+            tls_error = is_tls_cert_error(&error);
             measurement.error = Some(error.to_string());
             return ProbeOutput {
                 measurement,
                 bytes: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             };
         }
     };
@@ -564,6 +590,7 @@ pub async fn probe(
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             ffprobe_skipped: false,
+            tls_error,
         };
     }
 
@@ -578,6 +605,7 @@ pub async fn probe(
             bytes: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             ffprobe_skipped: false,
+            tls_error,
         };
     }
 
@@ -611,6 +639,7 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 };
             }
             if bytes == 0 {
@@ -621,6 +650,7 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 };
             }
             measurement.speed_mib = Some(if elapsed > Duration::ZERO {
@@ -633,6 +663,7 @@ pub async fn probe(
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             };
         }
         Err(error) => {
@@ -643,6 +674,7 @@ pub async fn probe(
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             };
         }
     };
@@ -657,6 +689,7 @@ pub async fn probe(
             bytes: total_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
             ffprobe_skipped: false,
+            tls_error,
         };
     }
     let body_text = strip_bom(&body_cow).to_string();
@@ -672,6 +705,7 @@ pub async fn probe(
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             };
         };
         let request = with_headers(
@@ -688,9 +722,11 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 };
             }
             Err(error) => {
+                tls_error = is_tls_cert_error(&error);
                 measurement.reachable = false;
                 measurement.error = Some(error.to_string());
                 return ProbeOutput {
@@ -698,6 +734,7 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 };
             }
         };
@@ -717,6 +754,7 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 };
             }
         };
@@ -730,6 +768,7 @@ pub async fn probe(
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             };
         }
         (
@@ -755,6 +794,7 @@ pub async fn probe(
             bytes: total_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
             ffprobe_skipped: false,
+            tls_error,
         };
     }
 
@@ -769,6 +809,7 @@ pub async fn probe(
                 bytes: total_bytes,
                 duration_ms: started.elapsed().as_millis() as u64,
                 ffprobe_skipped: false,
+                tls_error,
             },
             Ok(response) => {
                 measurement.reachable = false;
@@ -778,9 +819,11 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 }
             }
             Err(error) => {
+                tls_error = is_tls_cert_error(&error);
                 measurement.reachable = false;
                 measurement.error = Some(error.to_string());
                 ProbeOutput {
@@ -788,6 +831,7 @@ pub async fn probe(
                     bytes: total_bytes,
                     duration_ms: started.elapsed().as_millis() as u64,
                     ffprobe_skipped: false,
+                    tls_error,
                 }
             }
         };
@@ -836,7 +880,11 @@ pub async fn probe(
         let segment_started = Instant::now();
         let response = match request.send().await {
             Ok(response) if response.status().is_success() => response,
-            _ => continue,
+            Ok(_) => continue,
+            Err(error) => {
+                tls_error = tls_error || is_tls_cert_error(&error);
+                continue;
+            }
         };
         if first_delay.is_none() {
             first_delay = Some(segment_started.elapsed().as_millis() as u32);
@@ -944,6 +992,7 @@ pub async fn probe(
         bytes: total_bytes,
         duration_ms: started.elapsed().as_millis() as u64,
         ffprobe_skipped,
+        tls_error,
     }
 }
 
@@ -1873,5 +1922,34 @@ high/index.m3u8\n";
         let runs = std::fs::read_to_string(&marker).unwrap_or_default();
         assert_eq!(runs.lines().count(), 1, "共享计数器只允许一次 ffprobe");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tls_certificate_error_is_detected_in_source_chain() {
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("invalid peer certificate: certificate not valid for name")
+            }
+        }
+        impl std::error::Error for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        assert!(is_tls_cert_error(&Outer(Inner)));
+        let other = std::io::Error::other("connection refused");
+        assert!(!is_tls_cert_error(&other));
     }
 }

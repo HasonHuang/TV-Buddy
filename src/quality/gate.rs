@@ -14,7 +14,7 @@ use crate::{
         admission::{candidate_rules, url_hash_hex, Candidate, CandidateScope, ProbeSignature},
         cache::{self, CacheKeyBuilder},
         identity::{encode_length_prefixed, sha256_hex},
-        probe::{clean_url, probe, ProbeGates, ProbeLimits, ProbeMode},
+        probe::{clean_url, probe, ProbeGates, ProbeLimits, ProbeMode, ProbeOutput},
         rules::{effective_rules, evaluate, EffectiveRules, Measurement, Reason, Verdict},
         schedule::{probe_limits, required_probe_mode, run_limit},
         store::QualityResult,
@@ -1135,14 +1135,11 @@ pub(crate) async fn execute_prepared_probe(
         };
     }
     if let Some((_host_key, cached, _host_at)) = host_cached {
-        let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
-        let light = probe(
-            &client,
-            &prepared.probe_url,
-            &prepared.headers,
+        let light = probe_with_tls_fallback(
+            state,
+            prepared,
+            candidate,
             host_cache_probe_mode(&candidate.rules),
-            candidate.rules.max_resolution_px,
-            &prepared.limits,
             gates,
         )
         .await;
@@ -1186,6 +1183,49 @@ pub(crate) async fn execute_prepared_probe(
     outcome
 }
 
+/// 探测并在 TLS 证书校验失败时放宽证书校验重试一次。
+///
+/// 部分源站的切片域名证书与域名不匹配，但播放器通常忽略该问题并可正常播放。
+/// 只在严格探测遇到证书错误时重试，避免放宽其他网络错误。
+async fn probe_with_tls_fallback(
+    state: &Arc<AppState>,
+    prepared: &PreparedProbe,
+    candidate: &Candidate,
+    mode: ProbeMode,
+    gates: &ProbeGates,
+) -> ProbeOutput {
+    let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
+    let output = probe(
+        &client,
+        &prepared.probe_url,
+        &prepared.headers,
+        mode,
+        candidate.rules.max_resolution_px,
+        &prepared.limits,
+        gates,
+    )
+    .await;
+    if !output.tls_error {
+        return output;
+    }
+    let relaxed = state.probe_client_relaxed_for_candidate(prepared.proxy.as_ref());
+    tracing::debug!(
+        source = "quality",
+        url = %prepared.probe_url,
+        "探测遇到 TLS 证书错误，放宽证书校验重试"
+    );
+    probe(
+        &relaxed,
+        &prepared.probe_url,
+        &prepared.headers,
+        mode,
+        candidate.rules.max_resolution_px,
+        &prepared.limits,
+        gates,
+    )
+    .await
+}
+
 /// 按已准备参数执行真实直接探测。不读写 RunMemo，也不应用 Host 合并。
 pub(crate) async fn execute_direct_prepared_probe(
     state: &Arc<AppState>,
@@ -1211,17 +1251,7 @@ pub(crate) async fn execute_direct_prepared_probe(
             ffprobe_skipped: false,
         };
     }
-    let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
-    let output = probe(
-        &client,
-        &prepared.probe_url,
-        &prepared.headers,
-        prepared.mode,
-        candidate.rules.max_resolution_px,
-        &prepared.limits,
-        gates,
-    )
-    .await;
+    let output = probe_with_tls_fallback(state, prepared, candidate, prepared.mode, gates).await;
     let verdict = if dash_url_change(candidate, config) {
         reachability_only_verdict(&output.measurement)
     } else {

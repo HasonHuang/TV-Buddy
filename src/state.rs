@@ -502,9 +502,9 @@ impl AppState {
     pub fn probe_client_for(&self, gid: &str, cid: &str) -> reqwest::Client {
         let config = self.snapshot();
         let Some(proxy) = config.proxy_for(gid, cid) else {
-            return self.probe_client(None);
+            return self.probe_client(None, false);
         };
-        self.probe_client(Some(proxy))
+        self.probe_client(Some(proxy), false)
     }
 
     /// 质量候选的探测客户端。候选尚未进入配置，按给定代理构造。
@@ -512,11 +512,28 @@ impl AppState {
         &self,
         proxy: Option<&crate::config::model::ProxyCfg>,
     ) -> reqwest::Client {
-        self.probe_client(proxy)
+        self.probe_client(proxy, false)
     }
 
-    fn probe_client(&self, proxy: Option<&crate::config::model::ProxyCfg>) -> reqwest::Client {
-        let key = proxy_client_cache_key(proxy);
+    /// 不校验证书的质量候选探测客户端。仅用于证书校验失败后的兜底重试。
+    pub(crate) fn probe_client_relaxed_for_candidate(
+        &self,
+        proxy: Option<&crate::config::model::ProxyCfg>,
+    ) -> reqwest::Client {
+        self.probe_client(proxy, true)
+    }
+
+    fn probe_client(
+        &self,
+        proxy: Option<&crate::config::model::ProxyCfg>,
+        relaxed: bool,
+    ) -> reqwest::Client {
+        let base_key = proxy_client_cache_key(proxy);
+        let key = if relaxed {
+            format!("relaxed:{base_key}")
+        } else {
+            base_key
+        };
         {
             let cache = self
                 .probe_clients
@@ -530,6 +547,9 @@ impl AppState {
             .timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
             .user_agent(DEFAULT_USER_AGENT)
             .redirect(reqwest::redirect::Policy::limited(5));
+        if relaxed {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
         if let Some(proxy) = proxy {
             if let Some(addr) = proxy.url() {
                 let user = proxy.username().unwrap_or("");
