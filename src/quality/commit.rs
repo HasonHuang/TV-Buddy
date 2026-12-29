@@ -427,7 +427,7 @@ pub(crate) fn fill_probe_counts(stats: &mut TaskStats, samples: &[SampleSummary]
     let mut seen_probes: HashSet<&str> = HashSet::new();
     for sample in samples {
         match sample.class {
-            SampleClass::RealProbe | SampleClass::ManualChannel => {
+            SampleClass::RealProbe | SampleClass::ManualChannel | SampleClass::OrphanResult => {
                 if seen_probes.insert(sample.probe_group.as_str()) {
                     stats.real_probes = stats.real_probes.saturating_add(1);
                 }
@@ -756,6 +756,9 @@ fn validate_sample(
     if ctx.measure_only {
         return Ok(Validation::MeasuredOnly);
     }
+    if sample.class == SampleClass::OrphanResult {
+        return validate_orphan_result(tx, quality_store, config, sample, ctx);
+    }
     match sample.pending_id {
         Some(pending_id) => validate_pending(
             tx,
@@ -1034,6 +1037,72 @@ fn validate_pending(
         sample: sample.clone(),
         fingerprint: Some(current_fp),
         previous_attempts: 0,
+    })))
+}
+
+/// 孤儿结果重检：按记录重建新候选，走正常的新候选准入流程。
+fn validate_orphan_result(
+    tx: &Transaction<'_>,
+    quality_store: &QualityStore,
+    config: &Config,
+    sample: &SampleSummary,
+    _ctx: &ValidationCtx<'_>,
+) -> anyhow::Result<Validation> {
+    let key = crate::quality::schedule::sync_result_key(&sample.source_id, &sample.source_key);
+    let Some(result) = quality_store.get_tx(tx, &key)? else {
+        return Ok(Validation::Drop("result_missing"));
+    };
+    if result.scope != "sync"
+        || result.source_id != sample.source_id
+        || result.source_key != sample.source_key
+        || result.url.trim().is_empty()
+    {
+        return Ok(Validation::Drop("result_mismatch"));
+    }
+    let Some(source) = config
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == sample.source_id)
+        .cloned()
+    else {
+        return Ok(Validation::Drop("source_missing"));
+    };
+    if !source.enabled || source.mode != "sync" {
+        return Ok(Validation::Drop("source_inactive"));
+    }
+    let exists = config.groups.iter().any(|group| {
+        group.channels.iter().any(|channel| {
+            channel.source_id == source.id && channel.source_key == result.source_key
+        })
+    });
+    if exists {
+        return Ok(Validation::Drop("channel_exists"));
+    }
+    let Some((candidate, payload)) =
+        crate::quality::schedule::orphan_sync_plan(config, &source, &result)
+    else {
+        return Ok(Validation::Drop("candidate_missing"));
+    };
+    let (measurement, measurement_json) = measurement_from_ledger(sample, None)?;
+    let source_generation = TaskStore::source_state_tx(tx, &source.id)?
+        .map(|row| row.generation.max(result.source_generation))
+        .unwrap_or(result.source_generation);
+    Ok(Validation::Sync(Box::new(ResolvedSync {
+        kind: SyncKind::New,
+        candidate,
+        source,
+        source_generation,
+        pending: None,
+        payload: Some(payload),
+        existing: None,
+        sync_follow: true,
+        flush: false,
+        measurement,
+        measurement_json,
+        sample: sample.clone(),
+        fingerprint: None,
+        previous_attempts: result.attempts,
     })))
 }
 
@@ -5715,5 +5784,172 @@ mod tests {
         let saved_ids: HashSet<&str> = saved.groups.iter().map(|group| group.id.as_str()).collect();
         assert_eq!(saved_ids, ids, "持久化配置应与内存一致");
         assert!(!saved_ids.contains("g-empty"));
+    }
+
+    fn orphan_result_row(action: &str, now: i64) -> QualityResult {
+        QualityResult {
+            key: "sync:s1:k1".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            gid: "g-old".into(),
+            cid: "c-old".into(),
+            name: "频道1".into(),
+            target_group: "体育".into(),
+            url_hash: url_hash_hex("http://up/k1.m3u8"),
+            url: "http://up/k1.m3u8".into(),
+            action: action.into(),
+            reason: "unreachable".into(),
+            ok: false,
+            checked_at: now - 100,
+            measured_at: now - 100,
+            cached: false,
+            source_generation: 1,
+            attempts: 0,
+            guard_scope: "source".into(),
+            ..QualityResult::default()
+        }
+    }
+
+    fn orphan_sample(
+        fixture: &Fixture,
+        state: &SourceState,
+        result: &QualityResult,
+        outcome: SampleOutcome,
+        measured_at: i64,
+    ) -> SampleSummary {
+        let config = fixture.state.snapshot();
+        let source = config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == result.source_id)
+            .expect("测试源存在");
+        let (candidate, _) =
+            crate::quality::schedule::orphan_sync_plan(config.as_ref(), source, result)
+                .expect("重建孤儿候选");
+        SampleSummary {
+            slot: SlotKey::Source(result.source_id.clone()),
+            source_id: candidate.source_id.clone(),
+            incarnation: state.incarnation.clone(),
+            generation: state.generation,
+            pending_id: None,
+            candidate_fingerprint: None,
+            gid: candidate.gid.clone(),
+            cid: candidate.cid.clone(),
+            source_key: candidate.source_key.clone(),
+            identity_key: candidate.source_key.clone(),
+            guard_scope: GuardScope::Source,
+            outcome,
+            class: SampleClass::OrphanResult,
+            measured_at,
+            attempts: 0,
+            probe_group: format!("orphan-{}", result.key),
+            measurement: Some(measurement_for(outcome)),
+            invalid: false,
+            note: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_removed_result_recheck_pass_restores_channel_into_group() {
+        let config = base_config();
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let previous = orphan_result_row("removed", fixture.now);
+        fixture.put_result(&previous);
+        let scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k1".into(),
+        };
+        let config = fixture.state.snapshot();
+        assert!(crate::quality::schedule::scope_exists_with_results(
+            &config,
+            &fixture.state.task_store,
+            &fixture.state.quality_store,
+            &scope
+        ));
+        assert!(crate::quality::schedule::scope_has_active_with_results(
+            &config,
+            &fixture.state.task_store,
+            &fixture.state.quality_store,
+            &scope
+        ));
+        let work = crate::quality::schedule::build_detect_work(
+            &fixture.state,
+            &config,
+            &scope,
+            crate::quality::queue::TaskTrigger::Manual,
+            true,
+            false,
+            fixture.now,
+        )
+        .expect("构造检测工作");
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].1.len(), 1);
+        assert_eq!(
+            work[0].1[0].class,
+            crate::quality::worker::WorkItemClass::OrphanResult
+        );
+
+        let sample = orphan_sample(
+            &fixture,
+            &state,
+            &previous,
+            SampleOutcome::Pass,
+            fixture.now - 10,
+        );
+        let mut samples_by_slot = HashMap::new();
+        samples_by_slot.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) = feed_parent(&fixture, scope, false, samples_by_slot).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let updated = fixture.result("sync:s1:k1").expect("结果行");
+        assert_eq!(updated.action, "admitted");
+        assert_eq!(updated.reason, "pass");
+        let snapshot = fixture.state.snapshot();
+        let group = snapshot
+            .groups
+            .iter()
+            .find(|group| group.name == "体育")
+            .expect("恢复目标分组");
+        let channel = group
+            .channels
+            .iter()
+            .find(|channel| channel.source_id == "s1" && channel.source_key == "k1")
+            .expect("频道恢复进分组");
+        assert_eq!(channel.url, "http://up/k1.m3u8");
+        assert_eq!(updated.gid, group.id);
+        assert_eq!(updated.cid, channel.id);
+    }
+
+    #[tokio::test]
+    async fn orphan_source_removed_result_recheck_fail_marks_rejected() {
+        let config = base_config();
+        let fixture = Fixture::new(config);
+        let state = fixture.seed_state("s1", "inc", 1);
+        let previous = orphan_result_row("source_removed", fixture.now);
+        fixture.put_result(&previous);
+        let scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k1".into(),
+        };
+        let sample = orphan_sample(
+            &fixture,
+            &state,
+            &previous,
+            SampleOutcome::Fail,
+            fixture.now - 10,
+        );
+        let mut samples_by_slot = HashMap::new();
+        samples_by_slot.insert(SlotKey::Source("s1".into()), vec![sample]);
+        let (_run_id, report) = feed_parent(&fixture, scope, false, samples_by_slot).await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let updated = fixture.result("sync:s1:k1").expect("结果行");
+        assert_eq!(updated.action, "rejected");
+        assert_eq!(updated.attempts, 1);
+        assert!(
+            fixture.state.snapshot().groups.is_empty(),
+            "失败不得恢复分组"
+        );
     }
 }

@@ -1265,6 +1265,8 @@ pub enum WorkItemClass {
     PendingNew,
     PendingUrlChange,
     ManualChannel,
+    /// 已移除的结果记录，按记录地址重测并恢复准入。
+    OrphanResult,
 }
 
 /// 单个探测工作项。
@@ -1713,7 +1715,7 @@ fn attempts_for(item: &WorkItem, attempts: &HashMap<i64, u32>) -> u32 {
 fn resolve_upstream_for(item: &WorkItem) -> bool {
     matches!(
         item.class,
-        WorkItemClass::Materialized | WorkItemClass::ManualChannel
+        WorkItemClass::Materialized | WorkItemClass::ManualChannel | WorkItemClass::OrphanResult
     )
 }
 
@@ -1772,7 +1774,12 @@ fn ledger_reuse_sample(
     attempts: u32,
     now: i64,
 ) -> Option<SampleSummary> {
-    if ctx.bypass_cache || item.class == WorkItemClass::ManualChannel {
+    if ctx.bypass_cache
+        || matches!(
+            item.class,
+            WorkItemClass::ManualChannel | WorkItemClass::OrphanResult
+        )
+    {
         return None;
     }
     let fingerprint = item.candidate_fingerprint.as_deref()?;
@@ -2172,10 +2179,10 @@ async fn probe_batch_item(
         return BatchItemResult::Reused(Box::new(sample));
     }
     let resolve_upstream = resolve_upstream_for(&item);
-    let class = if item.class == WorkItemClass::ManualChannel {
-        SampleClass::ManualChannel
-    } else {
-        SampleClass::RealProbe
+    let class = match item.class {
+        WorkItemClass::ManualChannel => SampleClass::ManualChannel,
+        WorkItemClass::OrphanResult => SampleClass::OrphanResult,
+        _ => SampleClass::RealProbe,
     };
     let prepared =
         gate::prepare_probe(&state, config.as_ref(), &item.candidate, resolve_upstream).await;
@@ -2660,8 +2667,16 @@ pub async fn probe_task(
                     // 实测样本必须带本次测量；账本写入失败时提交不得退回旧账本。
                     let measurement = (result.cached
                         || result.class == SampleClass::RealProbe
-                        || item.class == WorkItemClass::ManualChannel)
-                        .then(|| stored.clone());
+                        || matches!(
+                            item.class,
+                            WorkItemClass::ManualChannel | WorkItemClass::OrphanResult
+                        ))
+                    .then(|| stored.clone());
+                    let sample_class = if item.class == WorkItemClass::OrphanResult {
+                        SampleClass::OrphanResult
+                    } else {
+                        result.class
+                    };
                     let sample_index = samples.len();
                     samples.push(SampleSummary {
                         slot: ctx.slot.clone(),
@@ -2676,7 +2691,7 @@ pub async fn probe_task(
                         identity_key: item.identity_key.clone(),
                         guard_scope: ctx.guard_scope,
                         outcome: outcome_label,
-                        class: result.class,
+                        class: sample_class,
                         measured_at: result.measured_at,
                         attempts,
                         probe_group: result.probe_group,
@@ -2685,7 +2700,10 @@ pub async fn probe_task(
                         note: None,
                     });
                     let write_row = write_ledger
-                        && item.class != WorkItemClass::ManualChannel
+                        && !matches!(
+                            item.class,
+                            WorkItemClass::ManualChannel | WorkItemClass::OrphanResult
+                        )
                         && !item.candidate.source_id.is_empty()
                         && !ctx.incarnation.is_empty();
                     if write_row {

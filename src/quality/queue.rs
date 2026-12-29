@@ -270,6 +270,8 @@ pub enum SampleClass {
     CacheReuse,
     HostReuse,
     ManualChannel,
+    /// 已从配置移除的结果记录，按记录地址重新探测。
+    OrphanResult,
 }
 
 /// 样本结论。

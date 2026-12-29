@@ -8,22 +8,24 @@ use std::{
 };
 
 use crate::{
-    config::model::{Channel, Config, Group, PlaylistSource},
+    config::model::{is_dash_url, Channel, Config, Group, PlaylistSource},
     state::AppState,
+    subscription::{source_group_prefix, sync_target_marker, PlannedChannel, PlannedGroup},
 };
 
 use super::{
-    admission::ProbeSignature,
+    admission::{url_hash_hex, Candidate, CandidateScope, ProbeSignature},
     commit::materialized_fingerprint,
-    engine::{due_targets, RunTrigger},
+    engine::{candidate_headers, due_targets, RunTrigger},
     hooks::put_fresh_state_tx,
     identity::{self, PendingKind, PENDING_PAYLOAD_VERSION},
     probe::{ProbeLimits, ProbeMode},
     queue::{
         CancelFlag, ParentKind, ParentRun, ParentState, SlotKey, Task, TaskStats, TaskTrigger,
     },
-    rules::EffectiveRules,
+    rules::{effective_rules, EffectiveRules},
     state::{RunError, RunMode, RunScope},
+    store::{QualityResult, QualityStore},
     task_store::{GuardScope, PendingPayload, PendingRow, PendingState, SourceState, TaskStore},
     worker::{self, WorkItem, WorkItemClass},
 };
@@ -73,6 +75,267 @@ pub(crate) fn scope_matches_channel(scope: &RunScope, group: &Group, channel: &C
             &channel.source_id == source_id && !key.is_empty() && channel.source_key.as_str() == key
         }
     }
+}
+
+/// 结果记录对应的同步结果键。
+pub(crate) fn sync_result_key(source_id: &str, key: &str) -> String {
+    format!("sync:{source_id}:{key}")
+}
+
+/// 按源配置推断可恢复的目标分组身份。仅用于原分组已删除的孤儿结果。
+fn orphan_group_guess(source: &PlaylistSource, display_clean: &str) -> (String, String, String) {
+    let merge_new_original = source
+        .merge_new
+        .iter()
+        .find(|(_, value)| value.trim() == display_clean)
+        .map(|(key, _)| key.clone());
+    let group_map_original = source
+        .group_map
+        .iter()
+        .find(|(_, value)| value.trim() == display_clean)
+        .map(|(key, _)| key.clone());
+    let original = merge_new_original
+        .or(group_map_original)
+        .unwrap_or_else(|| display_clean.to_string());
+    if let Some(id) = source
+        .merge_into
+        .iter()
+        .find(|(key, _)| key.as_str() == original.as_str())
+        .map(|(_, id)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+    {
+        return (original, format!("gid:{id}"), id);
+    }
+    if let Some(name) = source
+        .merge_new
+        .iter()
+        .find(|(key, _)| key.as_str() == original.as_str())
+        .map(|(_, name)| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+    {
+        return (original, format!("new:{name}"), String::new());
+    }
+    let channel_target = source
+        .channel_overrides
+        .values()
+        .filter_map(|item| item.target_group.as_ref())
+        .find(|target| target.mode.trim() == "new" && target.value.trim() == display_clean);
+    if let Some(target) = channel_target {
+        return (
+            original,
+            format!("new:{}", target.value.trim()),
+            String::new(),
+        );
+    }
+    let merge = source.merge_group.trim();
+    if source.group_mode.trim() == "merge" && !merge.is_empty() {
+        return (original, format!("merge:{merge}"), String::new());
+    }
+    (original.clone(), format!("group:{original}"), String::new())
+}
+
+fn orphan_channel_id_base(result: &QualityResult) -> String {
+    let cid = result.cid.trim();
+    if !cid.is_empty() {
+        return cid.to_string();
+    }
+    let hash = url_hash_hex(&result.url);
+    format!("s-{}", &hash[..hash.len().min(8)])
+}
+
+/// 从已移除的结果记录重建一个同步新候选与准入载荷。
+///
+/// 结果只保留展示字段；分组身份优先复用现有分组，分组已删除时按源配置推断。
+pub(crate) fn orphan_sync_plan(
+    config: &Config,
+    source: &PlaylistSource,
+    result: &QualityResult,
+) -> Option<(Candidate, PendingPayload)> {
+    let url = result.url.trim();
+    let source_key = result.source_key.trim();
+    if url.is_empty() || source_key.is_empty() {
+        return None;
+    }
+    let target_group_name = if result.target_group.trim().is_empty() {
+        "未分组".to_string()
+    } else {
+        result.target_group.trim().to_string()
+    };
+    let prefix = source_group_prefix(source);
+    let display_clean = target_group_name
+        .strip_prefix(&prefix)
+        .unwrap_or(&target_group_name)
+        .to_string();
+    let existing_group = config
+        .groups
+        .iter()
+        .find(|group| {
+            !result.gid.trim().is_empty()
+                && group.id == result.gid
+                && ((group.origin == "sync" && group.source_id == source.id)
+                    || source.references_group_id(&group.id))
+        })
+        .or_else(|| {
+            config.groups.iter().find(|group| {
+                group.origin == "sync"
+                    && group.source_id == source.id
+                    && group.name == target_group_name
+            })
+        });
+    let (original, target, merge_id, group_name) = if let Some(group) = existing_group {
+        let original = if group.source_group.trim().is_empty() {
+            display_clean.clone()
+        } else {
+            group.source_group.clone()
+        };
+        let marker = sync_target_marker(group).trim();
+        let (target, merge_id) = if marker.is_empty() {
+            (format!("gid:{}", group.id), group.id.clone())
+        } else {
+            (
+                marker.to_string(),
+                marker.strip_prefix("gid:").unwrap_or("").to_string(),
+            )
+        };
+        (original, target, merge_id, group.name.clone())
+    } else {
+        let existing_override = source
+            .channel_overrides
+            .values()
+            .filter_map(|item| item.target_group.as_ref())
+            .find(|target| {
+                target.mode.trim() == "existing"
+                    && !result.gid.trim().is_empty()
+                    && target.value.trim() == result.gid.trim()
+            });
+        if let Some(target) = existing_override {
+            let id = target.value.trim().to_string();
+            (
+                display_clean.clone(),
+                format!("gid:{id}"),
+                id,
+                target_group_name.clone(),
+            )
+        } else {
+            let (original, target, merge_id) = orphan_group_guess(source, &display_clean);
+            (original, target, merge_id, target_group_name.clone())
+        }
+    };
+    let channel_name = if result.name.trim().is_empty() {
+        source_key.to_string()
+    } else {
+        result.name.trim().to_string()
+    };
+    let planned_channel = PlannedChannel {
+        key: source_key.to_string(),
+        id_base: orphan_channel_id_base(result),
+        name: channel_name.clone(),
+        source_name: channel_name.clone(),
+        rule_key: source_key.to_string(),
+        output_hidden: false,
+        url: url.to_string(),
+        source_group: original.clone(),
+        target: target.clone(),
+        tvg_id: None,
+        tvg_name: None,
+        tvg_logo: None,
+        headers: Vec::new(),
+        dash: is_dash_url(url),
+    };
+    let planned_group = PlannedGroup {
+        original: original.clone(),
+        target: target.clone(),
+        name: group_name.clone(),
+        merge_id,
+        count: 1,
+        quality: None,
+    };
+    let rules_group = existing_group.cloned().unwrap_or_else(|| Group {
+        id: result.gid.clone(),
+        name: group_name.clone(),
+        source_id: source.id.clone(),
+        origin: "sync".into(),
+        source_group: original.clone(),
+        ..Group::default()
+    });
+    let mut rules_channel = Channel {
+        id: result.cid.clone(),
+        name: channel_name.clone(),
+        source_name: channel_name.clone(),
+        url: url.to_string(),
+        source_id: source.id.clone(),
+        source_key: source_key.to_string(),
+        ..Channel::default()
+    };
+    rules_channel
+        .extra
+        .insert("group_title".into(), serde_json::Value::String(original));
+    let headers = existing_group
+        .map(|group| candidate_headers(group, &rules_channel))
+        .unwrap_or_default();
+    let rules = effective_rules(config, &rules_group, &rules_channel);
+    let candidate = Candidate {
+        key: sync_result_key(&source.id, source_key),
+        scope: CandidateScope::Sync,
+        source_id: source.id.clone(),
+        source_key: source_key.to_string(),
+        gid: result.gid.clone(),
+        cid: result.cid.clone(),
+        name: channel_name.clone(),
+        target_group: group_name,
+        url: url.to_string(),
+        existing_url: None,
+        headers,
+        proxy: config
+            .proxy_for(&result.gid, &result.cid)
+            .cloned()
+            .or_else(|| source.proxy.clone()),
+        rules,
+        url_hash: url_hash_hex(url),
+        is_url_change: false,
+        sync_follow: true,
+        offline_on_fail: false,
+        interval_secs: config.quality.interval_hours.saturating_mul(3_600),
+        previous_first_fail_at: result.first_fail_at,
+    };
+    Some((
+        candidate,
+        PendingPayload {
+            channel: planned_channel,
+            group: planned_group,
+        },
+    ))
+}
+
+/// 查找源频道范围对应的孤儿同步结果。仅在配置与待决队列均无该键时命中。
+pub(crate) fn orphan_result_for_scope(
+    config: &Config,
+    results: &QualityStore,
+    scope: &RunScope,
+) -> Option<(QualityResult, Candidate, PendingPayload)> {
+    let RunScope::SourceKey { source_id, key } = scope else {
+        return None;
+    };
+    let key = key.trim();
+    if source_id.is_empty() || key.is_empty() {
+        return None;
+    }
+    let source = config.playlist.sources.iter().find(|source| {
+        source.id == source_id.as_str() && source.enabled && source.mode == "sync"
+    })?;
+    let result = results
+        .get(&sync_result_key(source_id, key))
+        .ok()
+        .flatten()?;
+    if result.scope != "sync"
+        || result.source_id != source_id.as_str()
+        || result.source_key.as_str() != key
+        || result.url.trim().is_empty()
+    {
+        return None;
+    }
+    let (candidate, payload) = orphan_sync_plan(config, source, &result)?;
+    Some((result, candidate, payload))
 }
 
 fn pending_payload(row: &PendingRow) -> Option<PendingPayload> {
@@ -254,6 +517,31 @@ pub fn scope_has_active(config: &Config, pending: &TaskStore, scope: &RunScope) 
     })
 }
 
+/// 范围是否存在可校验对象。配置与待决队列为空时，允许命中同步结果记录。
+pub fn scope_exists_with_results(
+    config: &Config,
+    pending: &TaskStore,
+    results: &QualityStore,
+    scope: &RunScope,
+) -> bool {
+    scope_exists(config, pending, scope)
+        || orphan_result_for_scope(config, results, scope).is_some()
+}
+
+/// 范围内是否存在参与质量检测的对象。配置与待决队列为空时检查孤儿结果。
+pub fn scope_has_active_with_results(
+    config: &Config,
+    pending: &TaskStore,
+    results: &QualityStore,
+    scope: &RunScope,
+) -> bool {
+    if scope_exists(config, pending, scope) {
+        return scope_has_active(config, pending, scope);
+    }
+    orphan_result_for_scope(config, results, scope)
+        .is_some_and(|(_, candidate, _)| !config.quality.enabled || candidate.rules.enabled)
+}
+
 pub(crate) fn probe_mode(value: &str) -> ProbeMode {
     match value {
         "playlist" => ProbeMode::Playlist,
@@ -381,10 +669,11 @@ pub fn enqueue_manual_run(
     }
     let measure_only = !config.quality.enabled;
     if !measure_only {
-        if !scope_exists(&config, &state.task_store, &scope) {
+        if !scope_exists_with_results(&config, &state.task_store, &state.quality_store, &scope) {
             return Err(ManualRunError::ScopeMissing);
         }
-        if !scope_has_active(&config, &state.task_store, &scope) {
+        if !scope_has_active_with_results(&config, &state.task_store, &state.quality_store, &scope)
+        {
             return Err(ManualRunError::NoActive);
         }
     }
@@ -565,14 +854,14 @@ pub fn build_detect_work(
     }
 
     let pending_rows = state.task_store.all_pending()?;
-    for row in pending_rows {
+    for row in &pending_rows {
         if row.payload_version != PENDING_PAYLOAD_VERSION {
             continue;
         }
         let Ok(payload) = serde_json::from_str::<PendingPayload>(&row.payload) else {
             continue;
         };
-        if !pending_matches_scope(config, scope, &row, &payload) {
+        if !pending_matches_scope(config, scope, row, &payload) {
             continue;
         }
         let Some(source) =
@@ -588,9 +877,31 @@ pub fn build_detect_work(
             continue;
         }
         if let Some(item) =
-            worker::work_item_from_payload(config, source, &row, payload, ffprobe_ready)?
+            worker::work_item_from_payload(config, source, row, payload, ffprobe_ready)?
         {
             slots.entry(slot).or_default().push(item);
+        }
+    }
+
+    if let RunScope::SourceKey { source_id, key } = scope {
+        let configured = materialized_exists_in_scope(config, scope)
+            || pending_exists_in_scope(config, &pending_rows, scope);
+        if !configured {
+            if let Some((_, candidate, payload)) =
+                orphan_result_for_scope(config, &state.quality_store, scope)
+            {
+                if measure_only || candidate.rules.enabled {
+                    let slot = SlotKey::Source(source_id.clone());
+                    slots.entry(slot).or_default().push(WorkItem {
+                        candidate,
+                        pending_id: None,
+                        payload: Some(payload),
+                        identity_key: key.trim().to_string(),
+                        candidate_fingerprint: None,
+                        class: WorkItemClass::OrphanResult,
+                    });
+                }
+            }
         }
     }
 
@@ -2198,6 +2509,46 @@ mod tests {
             enqueue_manual_run(state, RunScope::Source("s2".into()), true),
             Err(ManualRunError::NoActive)
         ));
+    }
+
+    #[test]
+    fn enqueue_manual_run_accepts_orphan_sync_result() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        let fixture = Fixture::new(config);
+        let state = &fixture.state;
+        let result = QualityResult {
+            key: "sync:s1:k1".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "k1".into(),
+            name: "孤儿频道".into(),
+            target_group: "体育".into(),
+            url: "http://up/k1.m3u8".into(),
+            url_hash: url_hash_hex("http://up/k1.m3u8"),
+            action: "removed".into(),
+            reason: "unreachable".into(),
+            checked_at: fixture.now - 100,
+            measured_at: fixture.now - 100,
+            ..QualityResult::default()
+        };
+        fixture.put_result(&result);
+        let scope = RunScope::SourceKey {
+            source_id: "s1".into(),
+            key: "k1".into(),
+        };
+        let queued = enqueue_manual_run(state, scope, true).expect("孤儿结果可手动重检");
+        let snapshot = state
+            .quality_queue
+            .parent_snapshot(&queued.run_id, fixture.now)
+            .expect("父运行");
+        assert!(
+            snapshot
+                .children
+                .iter()
+                .any(|child| child.slot == SlotKey::Source("s1".into())),
+            "孤儿结果按源槽派发"
+        );
     }
 
     #[test]

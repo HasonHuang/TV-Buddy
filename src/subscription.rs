@@ -297,6 +297,16 @@ fn sync_marker<'a>(group: &'a Group, key: &str) -> &'a str {
     group.extra.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// 读取同步分组的目标身份标记。无标记时返回空串。
+pub(crate) fn sync_target_marker(group: &Group) -> &str {
+    sync_marker(group, SYNC_TARGET_KEY)
+}
+
+/// 已清理控制字符的源分组前缀。
+pub(crate) fn source_group_prefix(source: &PlaylistSource) -> String {
+    prefix_for(source)
+}
+
 fn set_sync_marker(group: &mut Group, key: &str, value: &str) {
     group
         .extra

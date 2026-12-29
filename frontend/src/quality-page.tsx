@@ -260,19 +260,20 @@ function resultActionTone(item: QualityResult): string {
   }
 }
 
-/** 结果对应频道是否仍在分组或待决队列中，可手动重新校验。 */
-function canRerunResult(item: QualityResult): boolean {
-  switch (item.action) {
-    case 'admitted':
-    case 'kept':
-    case 'hidden':
-    case 'held':
-    case 'removal_paused':
-    case 'skipped':
-      return true;
-    default:
-      return false;
+/** 选择重新校验的目标范围。同步结果用源频道范围，手工结果用频道范围。 */
+function rerunTarget(
+  item: QualityResult,
+):
+  | { scope: 'source_channel'; source: string; key: string }
+  | { scope: 'channel'; id: string }
+  | null {
+  if (item.scope === 'sync' && item.source_id && item.source_key) {
+    return { scope: 'source_channel', source: item.source_id, key: item.source_key };
   }
+  if (item.gid && item.cid) {
+    return { scope: 'channel', id: `${item.gid}/${item.cid}` };
+  }
+  return null;
 }
 
 /** 截断原因的中文说明。 */
@@ -2827,12 +2828,26 @@ function ResultsTab({
 
   const doRerun = async () => {
     if (!rerun) return;
+    const target = rerunTarget(rerun);
+    if (!target) {
+      err('没有可校验的频道');
+      return;
+    }
     try {
-      const result = await runQuality({
-        scope: 'channel',
-        id: `${rerun.gid}/${rerun.cid}`,
-        bypassCache: rerunBypassCache,
-      });
+      const result = await runQuality(
+        target.scope === 'source_channel'
+          ? {
+              scope: 'source_channel',
+              source: target.source,
+              key: target.key,
+              bypassCache: rerunBypassCache,
+            }
+          : {
+              scope: 'channel',
+              id: target.id,
+              bypassCache: rerunBypassCache,
+            },
+      );
       ok(manualRunMessage(result));
       setRerun(null);
       await load();
@@ -3049,16 +3064,20 @@ function ResultsTab({
                           <button className="chip" onClick={() => setDetail(item)}>
                             详情
                           </button>
-                          {canRerunResult(item) ? (
-                            <button
-                              className="chip"
-                              disabled={isExempt(item)}
-                              title={isExempt(item) ? '已免检，不参与质量检测' : undefined}
-                              onClick={() => openRerun(item)}
-                            >
-                              重新校验
-                            </button>
-                          ) : null}
+                          <button
+                            className="chip"
+                            disabled={!rerunTarget(item) || isExempt(item)}
+                            title={
+                              !rerunTarget(item)
+                                ? '没有可校验的频道'
+                                : isExempt(item)
+                                  ? '已免检，不参与质量检测'
+                                  : undefined
+                            }
+                            onClick={() => openRerun(item)}
+                          >
+                            重新校验
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -3113,19 +3132,23 @@ function ResultsTab({
               <button className="ghost" onClick={() => setDetail(null)}>
                 关闭
               </button>
-              {canRerunResult(detail) ? (
-                <button
-                  className="ghost"
-                  disabled={isExempt(detail)}
-                  title={isExempt(detail) ? '已免检，不参与质量检测' : undefined}
-                  onClick={() => {
-                    openRerun(detail);
-                    setDetail(null);
-                  }}
-                >
-                  重新校验
-                </button>
-              ) : null}
+              <button
+                className="ghost"
+                disabled={!rerunTarget(detail) || isExempt(detail)}
+                title={
+                  !rerunTarget(detail)
+                    ? '没有可校验的频道'
+                    : isExempt(detail)
+                      ? '已免检，不参与质量检测'
+                      : undefined
+                }
+                onClick={() => {
+                  openRerun(detail);
+                  setDetail(null);
+                }}
+              >
+                重新校验
+              </button>
             </>
           }
         >
@@ -3194,9 +3217,6 @@ function ResultsTab({
             <dt>规则哈希</dt>
             <dd className="mono">{detail.rule_hash || '—'}</dd>
           </dl>
-          {!canRerunResult(detail) ? (
-            <p className="hint">频道已不在当前分组，需要重新同步源才能再次准入。</p>
-          ) : null}
         </Modal>
       ) : null}
       {rerun ? (
@@ -3206,7 +3226,9 @@ function ResultsTab({
             enabled
               ? rerun.scope !== 'manual' && rerun.action === 'admitted'
                 ? '失败会立即从分组移出。'
-                : '将重新测量并按当前规则更新结果。'
+                : ['removed', 'rejected', 'source_removed'].includes(rerun.action)
+                  ? '将重新测量并按当前规则处理，合格会恢复进分组。'
+                  : '将重新测量并按当前规则更新结果。'
               : '质量已关闭，本次只测量。'
           }`}
           confirmText="开始校验"
