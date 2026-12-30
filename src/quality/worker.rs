@@ -1552,7 +1552,7 @@ pub fn build_admission_work(
     let mut items = Vec::with_capacity(rows.len());
     match body {
         Some(text) => {
-            let entries = m3u::parse(text);
+            let entries = m3u::parse_auto(text);
             let plan = subscription::plan(config, source, &entries);
             let current_plan_hash = identity::plan_hash(config, source);
             if rows.iter().any(|row| row.plan_hash != current_plan_hash) {
@@ -4631,7 +4631,7 @@ http://up/live.m3u8\n";
             ..PlaylistSource::default()
         };
         config.playlist.sources.push(source.clone());
-        let entries = crate::m3u::parse(m3u);
+        let entries = crate::m3u::parse_auto(m3u);
         let plan = crate::subscription::plan(&config, &source, &entries);
         assert_eq!(plan.channels.len(), 1);
         let planned = plan.channels[0].clone();
@@ -4771,7 +4771,7 @@ http://up/new.m3u8\n";
             }],
             ..Group::default()
         });
-        let entries = crate::m3u::parse(m3u);
+        let entries = crate::m3u::parse_auto(m3u);
         let plan = crate::subscription::plan(&config, &source, &entries);
         assert_eq!(plan.channels.len(), 1);
         let payload = PendingPayload {

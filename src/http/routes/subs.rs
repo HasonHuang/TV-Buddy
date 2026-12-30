@@ -141,7 +141,7 @@ async fn groups_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, A
     }
     draft.normalize();
     let text = fetch_for(&state, &draft, &config.playlist).await?;
-    let entries = m3u::parse(&text);
+    let entries = m3u::parse_auto(&text);
     let total = entries.len();
     let groups: Vec<Value> = subs::group_counts(&entries)
         .into_iter()
@@ -989,7 +989,7 @@ async fn compute_preview(
     original_group: Option<String>,
 ) -> Result<(Vec<m3u::Entry>, subs::PreviewResult), ApiError> {
     tokio::task::spawn_blocking(move || {
-        let entries = m3u::parse(&text);
+        let entries = m3u::parse_auto(&text);
         let result = subs::preview_with_scope(
             &entries,
             &source,

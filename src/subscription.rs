@@ -2570,7 +2570,7 @@ pub async fn sync_locked(
             return Err(error);
         }
     };
-    let entries = m3u::parse(&text);
+    let entries = m3u::parse_auto(&text);
     // 抓取期间配置可能变化。取最新快照，重新规划并用它做门控。
     // 门控探测是网络 I/O，不持 admission_lock，避免阻塞质量校验。
     // 应用前再取锁，并用 revision 复核。

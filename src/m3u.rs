@@ -20,6 +20,71 @@ pub struct Entry {
     pub headers: Vec<(String, String)>,
 }
 
+/// 按正文自动选择格式：M3U 或 TXT（tvlist）。
+pub fn parse_auto(text: &str) -> Vec<Entry> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if looks_like_m3u(text) {
+        parse(text)
+    } else {
+        parse_tvlist(text)
+    }
+}
+
+fn looks_like_m3u(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("#EXTM3U") || line.starts_with("#EXTINF:") || line.starts_with("#EXT-X-")
+    })
+}
+
+/// 解析 TXT（tvlist）正文。
+///
+/// 分组行形如 `分组名,#genre#`。频道行形如 `频道名,地址`。
+/// 地址可用 `#` 分隔多个。格式不符的行丢弃。
+pub fn parse_tvlist(text: &str) -> Vec<Entry> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut entries = Vec::new();
+    let mut group: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(',') else {
+            continue;
+        };
+        let name = left.trim();
+        let right = right.trim();
+        if right.eq_ignore_ascii_case("#genre#") {
+            group = if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            };
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        for address in right.split('#').map(str::trim) {
+            if !looks_like_url(address) {
+                continue;
+            }
+            entries.push(Entry {
+                name: name.to_string(),
+                url: address.to_string(),
+                group_title: group.clone(),
+                ..Entry::default()
+            });
+        }
+    }
+    entries
+}
+
+fn looks_like_url(value: &str) -> bool {
+    !value.is_empty() && value.contains("://") && !value.chars().any(char::is_whitespace)
+}
+
 /// 解析 M3U 正文。没有地址行的条目丢弃。
 pub fn parse(text: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
@@ -257,5 +322,45 @@ http://up/3.m3u8
     fn entries_without_url_are_dropped() {
         let entries = parse("#EXTM3U\n#EXTINF:-1,只有标题\n");
         assert!(entries.is_empty());
+    }
+
+    const TVLIST_SAMPLE: &str = "🕘️更新时间,#genre#\n\
+2026-08-27 14:06:22,http://up/update.m3u8?id=1\n\
+\n\
+📺央视频道,#genre#\n\
+CCTV-1,http://up/1.m3u8\n\
+CCTV-2,http://up/2.m3u8#http://up/3.m3u8\n\
+坏行\n\
+空地址,\n";
+
+    #[test]
+    fn parse_tvlist_maps_group_name_and_urls() {
+        let entries = parse_tvlist(TVLIST_SAMPLE);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].name, "2026-08-27 14:06:22");
+        assert_eq!(entries[0].group_title.as_deref(), Some("🕘️更新时间"));
+        assert_eq!(entries[0].url, "http://up/update.m3u8?id=1");
+        assert_eq!(entries[1].name, "CCTV-1");
+        assert_eq!(entries[1].group_title.as_deref(), Some("📺央视频道"));
+        assert_eq!(entries[1].url, "http://up/1.m3u8");
+        assert_eq!(entries[2].url, "http://up/2.m3u8");
+        assert_eq!(entries[3].url, "http://up/3.m3u8");
+    }
+
+    #[test]
+    fn parse_auto_selects_format_and_strips_bom() {
+        let m3u = format!("\u{feff}{SAMPLE}");
+        assert_eq!(parse_auto(&m3u).len(), 3);
+
+        let txt = format!("\u{feff}{TVLIST_SAMPLE}");
+        let entries = parse_auto(&txt);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[1].name, "CCTV-1");
+    }
+
+    #[test]
+    fn parse_auto_keeps_unknown_text_empty() {
+        assert!(parse_auto("不是列表\n没有逗号\n").is_empty());
+        assert!(parse_auto("标题,不是地址\n").is_empty());
     }
 }

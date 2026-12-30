@@ -721,7 +721,7 @@ pub async fn import_m3u(
         return Err(ApiError::bad_request("group_mode 不合法"));
     }
 
-    let entries = m3u::parse(&text);
+    let entries = m3u::parse_auto(&text);
     if entries.is_empty() {
         return Err(ApiError::bad_request("未解析到频道"));
     }
