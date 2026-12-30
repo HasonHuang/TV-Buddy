@@ -203,14 +203,141 @@ pub fn window_stats(body: &str) -> Option<(u64, f64)> {
 /// v0.8.2 实测只保留这 4 项；`PROGRAM-ID`、`NAME`、`AUDIO`、`SUBTITLES` 等均丢弃。
 const VARIANT_ATTRS: [&str; 4] = ["BANDWIDTH", "CODECS", "RESOLUTION", "FRAME-RATE"];
 
+/// 规范化 `CODECS` 值：去重，并截断 HEVC 串多余的参数。
+///
+/// 上游可能写入非法串，如 `hvc1.1.6.L153.B0.2.4.L153.b0` 或重复的
+/// `mp4a.40.2`。浏览器把整串交给 `MediaSource.isTypeSupported`，非法串
+/// 会让整个变体被判为不支持。本函数保留合法前缀。
+pub fn sanitize_codecs(value: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for raw in value.split(',') {
+        let codec = raw.trim();
+        if codec.is_empty() {
+            continue;
+        }
+        let normalized = sanitize_codec(codec);
+        if !kept
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            kept.push(normalized);
+        }
+    }
+    kept.join(",")
+}
+
+/// 规范化单个编码串；非 HEVC 原样返回。
+fn sanitize_codec(codec: &str) -> String {
+    let lower = codec.to_ascii_lowercase();
+    if !(lower.starts_with("hvc1.") || lower.starts_with("hev1.")) {
+        return codec.to_string();
+    }
+    let parts: Vec<&str> = codec.split('.').collect();
+    if parts.len() < 4
+        || !valid_hevc_profile(parts[1])
+        || !valid_hevc_compatibility(parts[2])
+        || !valid_hevc_tier_level(parts[3])
+    {
+        return codec.to_string();
+    }
+    let mut end = 4;
+    for part in parts.iter().skip(4).take(6) {
+        if !valid_hevc_constraint(part) {
+            break;
+        }
+        end += 1;
+    }
+    parts[..end].join(".")
+}
+
+/// HEVC profile：可选的 profile_space（A/B/C）加十进制数字。
+fn valid_hevc_profile(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let digits = if matches!(bytes[0], b'A' | b'B' | b'C') {
+        &part[1..]
+    } else {
+        part
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// HEVC compatibility flags：最多 8 位十六进制。
+fn valid_hevc_compatibility(part: &str) -> bool {
+    !part.is_empty() && part.len() <= 8 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// HEVC tier 与 level：`L` 或 `H` 加十进制数字。
+fn valid_hevc_tier_level(part: &str) -> bool {
+    let mut chars = part.chars();
+    matches!(chars.next(), Some('L' | 'H'))
+        && !chars.as_str().is_empty()
+        && chars.as_str().len() <= 3
+        && chars.as_str().bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// HEVC constraint byte：1 到 2 位十六进制。
+fn valid_hevc_constraint(part: &str) -> bool {
+    (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// 规范化清单标签里的 `CODECS="…"` 属性值；其它内容不变。
+pub fn sanitize_codec_tag(line: &str) -> String {
+    if !line.contains("CODECS=") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(index) = rest.find("CODECS=") {
+        let before = rest[..index].chars().next_back();
+        let boundary = matches!(before, None | Some(',' | ':' | ' ' | '\t'));
+        if !boundary {
+            out.push_str(&rest[..index + 7]);
+            rest = &rest[index + 7..];
+            continue;
+        }
+        out.push_str(&rest[..index + 7]);
+        let tail = &rest[index + 7..];
+        let Some(quote) = tail.chars().next().filter(|ch| *ch == '"' || *ch == '\'') else {
+            out.push_str(tail);
+            return out;
+        };
+        let after = &tail[1..];
+        let Some(end) = after.find(quote) else {
+            out.push(quote);
+            out.push_str(after);
+            return out;
+        };
+        out.push(quote);
+        out.push_str(&sanitize_codecs(&after[..end]));
+        out.push(quote);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 按 v0.8.2 白名单过滤 `#EXT-X-STREAM-INF` 属性，保持原顺序。
 pub fn normalize_variant_attrs(attrs: &str) -> String {
-    let kept: Vec<&str> = split_attrs(attrs)
+    let kept: Vec<String> = split_attrs(attrs)
         .into_iter()
         .filter(|part| {
             part.split_once('=')
                 .map(|(name, _)| VARIANT_ATTRS.contains(&name.trim()))
                 .unwrap_or(false)
+        })
+        .map(|part| {
+            let is_codecs = part
+                .split_once('=')
+                .map(|(name, _)| name.trim() == "CODECS")
+                .unwrap_or(false);
+            if is_codecs {
+                sanitize_codec_tag(part)
+            } else {
+                part.to_string()
+            }
         })
         .collect();
     if kept.is_empty() {
@@ -325,7 +452,8 @@ pub fn rewrite_media(
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('#') {
-            out.push_str(&rewrite_tags(rest, base));
+            let tag = rewrite_tags(rest, base);
+            out.push_str(&sanitize_codec_tag(&tag));
             out.push('\n');
             continue;
         }
@@ -572,6 +700,50 @@ mod tests {
     fn bandwidth_ignores_quoted_commas() {
         let attrs = r#"CODECS="avc1.64001f,mp4a.40.2",BANDWIDTH=800000"#;
         assert_eq!(bandwidth_of(attrs), 800000);
+    }
+
+    #[test]
+    fn sanitizes_malformed_hevc_and_duplicate_codecs() {
+        assert_eq!(
+            sanitize_codecs("hvc1.1.6.L153.B0.2.4.L153.b0,mp4a.40.2,mp4a.40.2"),
+            "hvc1.1.6.L153.B0.2.4,mp4a.40.2"
+        );
+        assert_eq!(
+            sanitize_codecs("hvc1.2.4.L153.b0,mp4a.40.2"),
+            "hvc1.2.4.L153.b0,mp4a.40.2"
+        );
+        assert_eq!(
+            sanitize_codecs("avc1.64001f,mp4a.40.2,mp4a.40.2"),
+            "avc1.64001f,mp4a.40.2"
+        );
+        assert_eq!(sanitize_codecs("hvc1.bad,mp4a.40.2"), "hvc1.bad,mp4a.40.2");
+    }
+
+    #[test]
+    fn variant_attrs_sanitize_codecs() {
+        let attrs = r#"BANDWIDTH=15256000,RESOLUTION=3840x2160,FRAME-RATE=50.00,CODECS="hvc1.1.6.L153.B0.2.4.L153.b0,mp4a.40.2,mp4a.40.2""#;
+        assert_eq!(
+            normalize_variant_attrs(attrs),
+            r#"BANDWIDTH=15256000,RESOLUTION=3840x2160,FRAME-RATE=50.00,CODECS="hvc1.1.6.L153.B0.2.4,mp4a.40.2""#
+        );
+    }
+
+    #[test]
+    fn master_rewrite_sanitizes_codec_tag() {
+        let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"hvc1.1.6.L153.B0.2.4.L153.b0,mp4a.40.2,mp4a.40.2\"\nv0/index.m3u8\n";
+        let rendered = rewrite_media(
+            body,
+            "http://up.example/live/master.m3u8",
+            "g1",
+            "c1",
+            &formats(),
+            true,
+            "http://self",
+            "",
+        );
+        assert!(rendered
+            .body
+            .contains("CODECS=\"hvc1.1.6.L153.B0.2.4,mp4a.40.2\""));
     }
 
     #[test]

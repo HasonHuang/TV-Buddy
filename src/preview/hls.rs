@@ -224,17 +224,12 @@ pub fn rewrite_playlist(
             continue;
         }
         if trimmed.starts_with('#') {
-            if trimmed.contains("URI=\"") || trimmed.contains("URI='") {
-                out.push_str(&rewrite_tag_uris(
-                    line,
-                    base_url,
-                    self_base,
-                    sid,
-                    &mut mappings,
-                ));
+            let tag = if trimmed.contains("URI=\"") || trimmed.contains("URI='") {
+                rewrite_tag_uris(line, base_url, self_base, sid, &mut mappings)
             } else {
-                out.push_str(line);
-            }
+                line.to_string()
+            };
+            out.push_str(&crate::proxy::media::sanitize_codec_tag(&tag));
             continue;
         }
         match resolve_reference(base_url, trimmed) {
@@ -434,6 +429,23 @@ mod tests {
         assert!(items
             .iter()
             .any(|(_, url)| url == "https://cdn.example/live/audio/index.m3u8"));
+    }
+
+    #[test]
+    fn rewrites_master_with_malformed_hevc_codecs() {
+        let body = "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=0,BANDWIDTH=15256000,RESOLUTION=3840x2160,FRAME-RATE=50.00,CODECS=\"hvc1.1.6.L153.B0.2.4.L153.b0,mp4a.40.2,mp4a.40.2\"\nhttps://cdn.example/stream/0.php?u=1\n";
+        let (out, items) = rewrite_playlist(
+            body,
+            "https://cdn.example/live/master.m3u8",
+            "http://self",
+            "sid1",
+        );
+        assert!(
+            out.contains("CODECS=\"hvc1.1.6.L153.B0.2.4,mp4a.40.2\""),
+            "{out}"
+        );
+        assert!(out.contains("http://self/api/preview/sid1/item/"), "{out}");
+        assert_eq!(items.len(), 1);
     }
 
     #[test]
