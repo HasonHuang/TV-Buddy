@@ -1,6 +1,6 @@
 /** 轻量 ARIA tabs。 */
 
-import { useRef } from 'react';
+import { useId, useRef } from 'react';
 
 export type TabItem<T extends string> = { id: T; label: string; badge?: string };
 
@@ -8,11 +8,16 @@ export function Tabs<T extends string>({
   tabs,
   value,
   onChange,
+  idPrefix,
 }: {
   tabs: TabItem<T>[];
   value: T;
   onChange: (next: T) => void;
+  /** 与外部 tabpanel 的 id 前缀。例如 `source-tab` 对应 `source-tab-panel-<id>`。 */
+  idPrefix?: string;
 }) {
+  const autoId = useId().replace(/:/g, '');
+  const prefix = idPrefix ?? `tabs-${autoId}`;
   const refs = useRef(new Map<T, HTMLButtonElement>());
   const focus = (id: T) => {
     const node = refs.current.get(id);
@@ -37,6 +42,8 @@ export function Tabs<T extends string>({
               if (node) refs.current.set(tab.id, node);
               else refs.current.delete(tab.id);
             }}
+            id={`${prefix}-${tab.id}`}
+            aria-controls={`${prefix}-panel-${tab.id}`}
             className={`tab${active ? ' active' : ''}`}
             role="tab"
             aria-selected={active}

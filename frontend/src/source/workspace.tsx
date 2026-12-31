@@ -65,6 +65,14 @@ const TABS: { id: WorkspaceTab; label: string }[] = [
   { id: 'preview', label: '预检' },
 ];
 
+type FieldKey = 'name' | 'url';
+
+type ValidationIssue = {
+  message: string;
+  tab?: WorkspaceTab;
+  field?: FieldKey;
+};
+
 function clock(value: number | undefined): string {
   if (!value) return '—';
   return new Date(value * 1000).toLocaleTimeString([], {
@@ -182,6 +190,10 @@ export function SourceWorkspace({
   const [saving, setSaving] = useState(false);
   const [closeAfterSave, setCloseAfterSave] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [fieldError, setFieldError] = useState<{
+    field: FieldKey;
+    message: string;
+  } | null>(null);
   const [confirmRead, setConfirmRead] = useState(false);
   const [pendingMode, setPendingMode] = useState<string | null>(null);
   const [pendingContent, setPendingContent] = useState<{ channels: number; message: string } | null>(
@@ -254,6 +266,12 @@ export function SourceWorkspace({
 
   const patch = (value: Partial<EditableSource>) => {
     setSaveError('');
+    setFieldError((current) => {
+      if (!current) return current;
+      if (current.field === 'name' && value.name !== undefined) return null;
+      if (current.field === 'url' && value.url !== undefined) return null;
+      return current;
+    });
     setDraft((current) => ({ ...current, ...value }));
   };
 
@@ -325,27 +343,44 @@ export function SourceWorkspace({
     onTabChange(next);
   };
 
+  const focusField = (field: FieldKey) => {
+    window.requestAnimationFrame(() => {
+      const node = document.getElementById(field === 'name' ? 'source-name' : 'source-url');
+      node?.scrollIntoView({ block: 'center' });
+      node?.focus();
+    });
+  };
+
+  const reportIssue = (issue: ValidationIssue) => {
+    setSaveError(issue.message);
+    if (issue.field) {
+      setFieldError({ field: issue.field, message: issue.message });
+    } else {
+      setFieldError(null);
+    }
+    if (issue.tab) changeTab(issue.tab);
+    if (issue.field) focusField(issue.field);
+    err(issue.message);
+  };
+
   const doRead = async () => {
     const url = draft.url.trim();
     if (!url) {
-      setSaveError('先填写源地址');
-      document.getElementById('source-url')?.focus();
+      reportIssue({ message: '先填写源地址', tab: 'basic', field: 'url' });
       return;
     }
+    setFieldError(null);
     await hook.read();
   };
 
   const requestRead = () => {
     if (draft.url.trim() === '') {
-      setSaveError('先填写源地址');
-      changeTab('basic');
-      window.setTimeout(() => document.getElementById('source-url')?.focus(), 0);
+      reportIssue({ message: '先填写源地址', tab: 'basic', field: 'url' });
       return;
     }
     const ruleError = firstNameRuleError(draft.name_rules, '名称规则');
     if (ruleError) {
-      setSaveError(ruleError);
-      changeTab('names');
+      reportIssue({ message: ruleError, tab: 'names' });
       return;
     }
     if (snapshot) {
@@ -355,34 +390,47 @@ export function SourceWorkspace({
     void doRead();
   };
 
-  const validate = (): string => {
-    if (!draft.name.trim()) return '名称不能为空';
-    if (!draft.url.trim()) return '地址不能为空';
+  const validate = (): ValidationIssue | null => {
+    if (!draft.name.trim()) {
+      return { message: '名称不能为空', tab: 'basic', field: 'name' };
+    }
+    if (!draft.url.trim()) {
+      return { message: '地址不能为空', tab: 'basic', field: 'url' };
+    }
     const ruleError = firstNameRuleError(draft.name_rules, '名称规则');
-    if (ruleError) return ruleError;
+    if (ruleError) return { message: ruleError, tab: 'names' };
     const groupPatterns = Object.entries(draft.group_include ?? {});
     const totalPatterns = groupPatterns.reduce((sum, [, patterns]) => sum + patterns.length, 0);
-    if (totalPatterns > 5000) return '组内白名单超过 5000 条规则';
+    if (totalPatterns > 5000) {
+      return { message: '组内白名单超过 5000 条规则', tab: 'channels' };
+    }
     for (const [group, patterns] of groupPatterns) {
-      if (!group.trim()) return '组内白名单不能有空分组名';
+      if (!group.trim()) {
+        return { message: '组内白名单不能有空分组名', tab: 'channels' };
+      }
       for (const pattern of patterns) {
-        if (!pattern.trim()) return `分组「${group}」的组内白名单有空规则`;
+        if (!pattern.trim()) {
+          return { message: `分组「${group}」的组内白名单有空规则`, tab: 'channels' };
+        }
         if (new TextEncoder().encode(pattern).length > 512) {
-          return `分组「${group}」的组内白名单规则超过 512 字节`;
+          return {
+            message: `分组「${group}」的组内白名单规则超过 512 字节`,
+            tab: 'channels',
+          };
         }
       }
     }
     if (Object.keys(draft.quality_groups ?? {}).length > 2000) {
-      return '源分组质量设置超过 2000 条';
+      return { message: '源分组质量设置超过 2000 条', tab: 'channels' };
     }
     if (Object.keys(draft.quality_channels ?? {}).length > 5000) {
-      return '源频道质量设置超过 5000 条';
+      return { message: '源频道质量设置超过 5000 条', tab: 'channels' };
     }
     if (overrideCount(draft.channel_overrides ?? {}) > MAX_CHANNEL_OVERRIDES) {
-      return `频道覆盖超过 ${MAX_CHANNEL_OVERRIDES} 条`;
+      return { message: `频道覆盖超过 ${MAX_CHANNEL_OVERRIDES} 条`, tab: 'channels' };
     }
     if (targetCount(draft.channel_overrides ?? {}) > MAX_CHANNEL_TARGET_GROUPS) {
-      return `频道单独目标超过 ${MAX_CHANNEL_TARGET_GROUPS} 条`;
+      return { message: `频道单独目标超过 ${MAX_CHANNEL_TARGET_GROUPS} 条`, tab: 'channels' };
     }
     for (const item of Object.values(draft.channel_overrides ?? {})) {
       const raw = item.target_group;
@@ -390,52 +438,66 @@ export function SourceWorkspace({
       const mode = String(raw.mode ?? '').trim().toLowerCase();
       const value = String(raw.value ?? '').trim();
       if (!['map', 'existing', 'new'].includes(mode)) {
-        return `频道目标方式不支持 ${raw.mode}`;
+        return { message: `频道目标方式不支持 ${raw.mode}`, tab: 'channels' };
       }
-      if (!value) return '频道目标分组不能为空';
+      if (!value) return { message: '频道目标分组不能为空', tab: 'channels' };
       if (/[\u0000-\u001f\u007f-\u009f]/.test(String(raw.value ?? ''))) {
-        return '频道目标分组不能包含控制字符';
+        return { message: '频道目标分组不能包含控制字符', tab: 'channels' };
       }
       if (new TextEncoder().encode(value).length > 512) {
-        return '频道目标分组超过 512 字节';
+        return { message: '频道目标分组超过 512 字节', tab: 'channels' };
       }
       if (draft.mode !== 'sync' && mode !== 'map') {
-        return '聚合源不能使用「并入已有组」或「新建组」频道目标';
+        return {
+          message: '聚合源不能使用「并入已有组」或「新建组」频道目标',
+          tab: 'channels',
+        };
       }
     }
     const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
     const ownTimes = draft.sync_daily_times ?? [];
-    if (ownTimes.length > 24) return '每天时间最多 24 个';
+    if (ownTimes.length > 24) return { message: '每天时间最多 24 个', tab: 'sync' };
     const badTime = ownTimes.find((value) => !clock.test(value));
-    if (badTime !== undefined) return `每天时间格式必须是 HH:MM：${badTime}`;
+    if (badTime !== undefined) {
+      return { message: `每天时间格式必须是 HH:MM：${badTime}`, tab: 'sync' };
+    }
     const effectiveTimes = ownTimes.length > 0 ? ownTimes : globalDailyTimes;
     if (draft.schedule === 'daily') {
-      if (effectiveTimes.length === 0) return '每天定时至少需要一个时间点';
-      if (effectiveTimes.length > 24) return '每天时间最多 24 个';
+      if (effectiveTimes.length === 0) {
+        return { message: '每天定时至少需要一个时间点', tab: 'sync' };
+      }
+      if (effectiveTimes.length > 24) return { message: '每天时间最多 24 个', tab: 'sync' };
       const badInherited = effectiveTimes.find((value) => !clock.test(value));
-      if (badInherited !== undefined) return `全局每天时间格式必须是 HH:MM：${badInherited}`;
+      if (badInherited !== undefined) {
+        return {
+          message: `全局每天时间格式必须是 HH:MM：${badInherited}`,
+          tab: 'sync',
+        };
+      }
     }
     if (draft.mode === 'sync') {
       const badExisting = Object.entries(draft.merge_into).some(
         ([from, to]) => !from.trim() || !to.trim(),
       );
-      if (badExisting) return '请为每个「并入已有组」选择目标分组';
+      if (badExisting) {
+        return { message: '请为每个「并入已有组」选择目标分组', tab: 'channels' };
+      }
       const badNew = Object.entries(draft.merge_new).some(
         ([from, to]) => !from.trim() || !to.trim(),
       );
-      if (badNew) return '请填写每个「新建组」的组名';
+      if (badNew) return { message: '请填写每个「新建组」的组名', tab: 'channels' };
     }
-    return '';
+    return null;
   };
 
   const persist = async (thenSync: boolean, keepContent: boolean | null) => {
-    const problem = validate();
-    if (problem) {
-      setSaveError(problem);
-      err(problem);
+    const issue = validate();
+    if (issue) {
+      reportIssue(issue);
       return false;
     }
     setSaveError('');
+    setFieldError(null);
     setSaving(true);
     const submitted = draft;
     try {
@@ -476,6 +538,29 @@ export function SourceWorkspace({
     }
   };
 
+  // Ctrl/Cmd+S：保存当前工作台草稿。用 ref 取最新的保存函数，监听只注册一次。
+  const saveRef = useRef<() => boolean>(() => false);
+  saveRef.current = () => {
+    if (!dirty || saving) return false;
+    void persist(false, null);
+    return true;
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.shiftKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== 's'
+      ) {
+        return;
+      }
+      if (saveRef.current()) event.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const saveContent = async (keep: boolean) => {
     setContentBusy(true);
     try {
@@ -506,25 +591,45 @@ export function SourceWorkspace({
     return list && list.length > 0 ? list : undefined;
   }, [snapshot, hook.status]);
 
-  const summary = useMemo(
-    () =>
-      [
-        { label: '管理集', value: counts?.members, tone: 'neutral' },
-        { label: '输出可见', value: counts?.visible, tone: 'ok' },
-        { label: '输出排除', value: counts?.output_excluded, tone: 'warn' },
-        { label: '保留救回', value: counts?.kept_rescued, tone: 'accent' },
-        { label: '组内未保留', value: counts?.group_not_in_include, tone: 'warn' },
-        { label: '源规则改名', value: counts?.rule_name_changed, tone: 'violet' },
-        { label: '全局改名', value: counts?.global_rule_name_changed, tone: 'violet' },
-        { label: '频道改名', value: counts?.channel_name_changed, tone: 'violet' },
-        {
-          label: '警告',
-          value: snapshot?.warnings.length,
-          tone: (snapshot?.warnings.length ?? 0) > 0 ? 'danger' : 'neutral',
-        },
-      ] as const,
-    [counts, snapshot],
-  );
+  const summary = useMemo<
+    { label: string; value: number | undefined; tone: string; title?: string }[]
+  >(() => {
+    const renamed = counts
+      ? counts.rule_name_changed + counts.global_rule_name_changed + counts.channel_name_changed
+      : undefined;
+    return [
+      { label: '管理集', value: counts?.members, tone: 'neutral' },
+      { label: '输出可见', value: counts?.visible, tone: 'ok' },
+      {
+        label: '输出排除',
+        value: counts?.output_excluded,
+        tone: (counts?.output_excluded ?? 0) > 0 ? 'warn' : 'neutral',
+      },
+      {
+        label: '保留救回',
+        value: counts?.kept_rescued,
+        tone: (counts?.kept_rescued ?? 0) > 0 ? 'accent' : 'neutral',
+      },
+      {
+        label: '组内未保留',
+        value: counts?.group_not_in_include,
+        tone: (counts?.group_not_in_include ?? 0) > 0 ? 'warn' : 'neutral',
+      },
+      {
+        label: '已改名',
+        value: renamed,
+        tone: (renamed ?? 0) > 0 ? 'violet' : 'neutral',
+        title: counts
+          ? `源规则 ${counts.rule_name_changed} · 全局 ${counts.global_rule_name_changed} · 频道 ${counts.channel_name_changed}`
+          : undefined,
+      },
+      {
+        label: '警告',
+        value: snapshot?.warnings.length,
+        tone: (snapshot?.warnings.length ?? 0) > 0 ? 'danger' : 'neutral',
+      },
+    ];
+  }, [counts, snapshot]);
 
   // 失效质量设置：只做可靠判断。快照未就绪或行不完整时不给清除入口。
   const allRowsComplete = Boolean(
@@ -621,12 +726,20 @@ export function SourceWorkspace({
           </div>
         </div>
         <div className="row source-head-actions">
-          <button className="ghost" onClick={() => changeTab('preview')} disabled={saving}>
-            预检
-          </button>
+          {tab !== 'preview' ? (
+            <button
+              className="ghost"
+              title="查看预检结果"
+              onClick={() => changeTab('preview')}
+              disabled={saving}
+            >
+              预检
+            </button>
+          ) : null}
           <button
             className="primary"
-            disabled={saving}
+            disabled={saving || !dirty}
+            title={dirty ? '保存修改（Ctrl/Cmd+S）' : '没有未保存的修改'}
             onClick={() => void persist(false, null)}
           >
             {saving ? '保存中…' : '保存'}
@@ -643,26 +756,30 @@ export function SourceWorkspace({
         onRead={requestRead}
       />
 
-      <div className="summary-strip" aria-live="polite">
-        {summary.map((item) => (
-          <div
-            className={`summary-item ${item.tone}${typeof item.value === 'number' ? '' : ' unset'}`}
-            key={item.label}
-          >
-            <span>{item.label}</span>
-            <strong>{valueOf(item.value)}</strong>
-          </div>
-        ))}
-        {snapshot?.sync ? (
-          <div className="summary-item neutral">
-            <span>同步差异</span>
-            <strong>
-              +{snapshot.sync.add} / ~{snapshot.sync.update} / -{snapshot.sync.remove}
-            </strong>
-          </div>
-        ) : null}
-        {hook.pending ? <span className="summary-pending">更新中…</span> : null}
-      </div>
+      {snapshot &&
+      (tab === 'channels' || tab === 'names' || tab === 'sync' || tab === 'preview') ? (
+        <div className="summary-strip" aria-live="polite">
+          {summary.map((item) => (
+            <div
+              className={`summary-item ${item.tone}${typeof item.value === 'number' ? '' : ' unset'}`}
+              key={item.label}
+              title={item.title}
+            >
+              <span>{item.label}</span>
+              <strong>{valueOf(item.value)}</strong>
+            </div>
+          ))}
+          {snapshot.sync ? (
+            <div className="summary-item neutral">
+              <span>同步差异</span>
+              <strong>
+                +{snapshot.sync.add} / ~{snapshot.sync.update} / -{snapshot.sync.remove}
+              </strong>
+            </div>
+          ) : null}
+          {hook.pending ? <span className="summary-pending">更新中…</span> : null}
+        </div>
+      ) : null}
 
       {saveError ? (
         <p className="msg danger" role="alert">
@@ -670,11 +787,26 @@ export function SourceWorkspace({
         </p>
       ) : null}
 
-      <Tabs tabs={tabItems} value={tab} onChange={changeTab} />
+      <Tabs
+        tabs={tabItems}
+        value={tab}
+        onChange={changeTab}
+        idPrefix="source-tab"
+      />
 
-      <div className="source-body">
+      <div
+        className="source-body"
+        role="tabpanel"
+        id={`source-tab-panel-${tab}`}
+        aria-labelledby={`source-tab-${tab}`}
+      >
         {tab === 'basic' ? (
-          <BasicSection draft={draft} patch={patch} onMode={modeChange} />
+          <BasicSection
+            draft={draft}
+            patch={patch}
+            onMode={modeChange}
+            fieldError={fieldError}
+          />
         ) : null}
 
         {tab === 'channels' ? (
@@ -923,32 +1055,51 @@ function BasicSection({
   draft,
   patch,
   onMode,
+  fieldError,
 }: {
   draft: EditableSource;
   patch: (value: Partial<EditableSource>) => void;
   onMode: (mode: string) => void;
+  fieldError: { field: FieldKey; message: string } | null;
 }) {
+  const nameError = fieldError?.field === 'name' ? fieldError.message : '';
+  const urlError = fieldError?.field === 'url' ? fieldError.message : '';
   return (
     <Card title="基本" note="名称、地址和处理方式。">
       <div className="form-grid two">
         <Field label="名称">
           <input
+            id="source-name"
             value={draft.name}
             placeholder="订阅源名称"
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? 'source-name-error' : undefined}
             onChange={(event) => patch({ name: event.target.value })}
           />
+          {nameError ? (
+            <p className="field-error" id="source-name-error" role="alert">
+              {nameError}
+            </p>
+          ) : null}
         </Field>
         <Field label="启用">
           <Switch checked={draft.enabled} onChange={(next) => patch({ enabled: next })} label="启用源" />
         </Field>
       </div>
-      <Field label="源地址" hint="支持 http(s) 的 M3U 地址。读取频道和保存都会使用这个地址。">
+      <Field label="源地址" hint="支持 http(s) 的 M3U 或 TXT 地址。读取频道和保存都会使用这个地址。">
         <input
           id="source-url"
           value={draft.url}
           placeholder="https://example.com/playlist.m3u"
+          aria-invalid={urlError ? true : undefined}
+          aria-describedby={urlError ? 'source-url-error' : undefined}
           onChange={(event) => patch({ url: event.target.value })}
         />
+        {urlError ? (
+          <p className="field-error" id="source-url-error" role="alert">
+            {urlError}
+          </p>
+        ) : null}
       </Field>
 
       <h3>处理方式</h3>

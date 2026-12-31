@@ -2364,8 +2364,9 @@ button.chip.danger-text:hover:not(:disabled) {
   text-decoration: underline;
 }
 
-/* 规则页：未保存提示条贴在视口底部。 */
-.quality-save-bar {
+/* 未保存提示条贴在视口底部：规则页与订阅源全局设置共用。 */
+.quality-save-bar,
+.save-bar {
   position: sticky;
   bottom: 12px;
   z-index: 20;
@@ -2382,10 +2383,13 @@ button.chip.danger-text:hover:not(:disabled) {
   box-shadow: var(--shadow-lg);
 }
 
-.quality-save-text {
+.quality-save-text,
+.save-bar-text {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
   color: var(--text2);
   font-size: 12.5px;
 }
@@ -2653,36 +2657,67 @@ button.chip.danger-text:hover:not(:disabled) {
   text-align: right;
 }
 
-/* 源列表：名称与操作不换行，内容过宽时由 table-wrap 横向滚动。 */
-.source-table .source-name {
-  min-width: 120px;
+/* 源列表：名称与地址合并在主列，操作不换行；过宽时由 table-wrap 横向滚动。 */
+.source-table {
+  margin-top: 0;
+}
+
+.source-table .source-main {
+  min-width: 220px;
+  max-width: 460px;
+}
+
+.source-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.source-title strong {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.source-url {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--text2);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.source-table .source-actions {
+.source-table .source-enable {
+  width: 52px;
+}
+
+/* 表格里的开关扩大可点击区域，轨道保持 36×20。 */
+.source-table .source-enable .switch {
+  width: 44px;
+  height: 32px;
+}
+
+.source-table .source-enable .switch span {
+  inset: 6px 4px;
+}
+
+.source-table .source-action-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
   white-space: nowrap;
 }
 
-/* 订阅源的启用/禁用按钮。按钮本身显示当前状态。 */
-.source-toggle {
-  min-width: 62px;
-  justify-content: center;
+.source-count-pair strong {
+  font-variant-numeric: tabular-nums;
 }
 
-.source-toggle.on {
-  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
-  background: var(--ok-weak);
-  color: var(--ok);
-}
-
-.source-toggle.on:hover:not(:disabled) {
-  border-color: var(--ok);
-  background: color-mix(in srgb, var(--ok-weak) 60%, var(--ok) 12%);
-}
-
-.source-toggle.off {
-  background: var(--panel-2);
-  color: var(--text3);
+.source-table .source-last {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 订阅源状态：徽章下一行显示结果摘要。 */
@@ -2691,15 +2726,73 @@ button.chip.danger-text:hover:not(:disabled) {
   flex-direction: column;
   align-items: flex-start;
   gap: 3px;
-  max-width: 220px;
+  max-width: 230px;
 }
 
 .source-status-note {
+  display: -webkit-box;
   max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* 订阅源列表卡内的筛选条。 */
+.subs-filter-bar {
+  margin-bottom: 12px;
+}
+
+/* 全局设置：分卡片呈现，保存条只在有改动时出现在视口底部。 */
+.subs-global {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.subs-global .card {
+  margin-bottom: 0;
+}
+
+.subs-global-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 8px 2px 0;
+}
+
+.subs-global-head > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.subs-global-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.subs-global-head .muted {
+  font-size: 12px;
+}
+
+.subs-global > .hint,
+.subs-global > .msg {
+  margin: 0 2px;
+}
+
+.subs-global .global-name-rules {
+  margin-top: 0;
+}
+
+.global-exclude {
+  margin-top: 12px;
 }
 
 /* 订阅源分组的最终结果。 */
@@ -3174,6 +3267,12 @@ details.block[open] > summary {
 
 .switch input:disabled + span {
   opacity: 0.5;
+}
+
+/* 原生复选框透明，焦点环画在可见轨道上。 */
+.switch input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* --- 提示条 --- */
@@ -6903,7 +7002,8 @@ button.tab.active:hover:not(:disabled) {
 }
 
 .source-back {
-  min-height: 40px;
+  height: var(--control-h);
+  padding: 0 12px;
   white-space: nowrap;
 }
 
@@ -6977,98 +7077,83 @@ button.tab.active:hover:not(:disabled) {
 .summary-strip {
   display: flex;
   flex-wrap: wrap;
-  align-items: stretch;
-  gap: 6px;
-  padding: 8px;
+  align-items: center;
+  gap: 0;
+  padding: 4px 6px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--panel);
 }
 
+/* 摘要用平坦的文字与分隔线，不给每个数字铺彩色底。 */
 .summary-item {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  min-width: 78px;
-  padding: 5px 10px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: var(--panel-2);
+  gap: 0;
+  min-width: 72px;
+  padding: 5px 12px;
+  border-left: 1px solid var(--line);
+}
+
+.summary-item:first-child {
+  border-left: 0;
 }
 
 .summary-item > span {
   color: var(--text3);
-  font-size: 11.5px;
-  line-height: 1.3;
+  font-size: 11px;
+  line-height: 1.35;
   white-space: nowrap;
 }
 
 .summary-item > strong {
   color: var(--text);
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 650;
-  line-height: 1.25;
+  line-height: 1.3;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.summary-item.ok {
-  border-color: color-mix(in srgb, var(--ok) 18%, transparent);
-  background: var(--ok-weak);
 }
 
 .summary-item.ok > strong {
   color: var(--ok-text);
 }
 
-.summary-item.warn {
-  border-color: color-mix(in srgb, var(--warn) 20%, transparent);
-  background: var(--warn-weak);
-}
-
 .summary-item.warn > strong {
   color: var(--warn-text);
-}
-
-.summary-item.accent {
-  border-color: var(--accent-line);
-  background: var(--accent-weak);
 }
 
 .summary-item.accent > strong {
   color: var(--accent-dark);
 }
 
-.summary-item.violet {
-  border-color: color-mix(in srgb, var(--violet) 20%, transparent);
-  background: var(--violet-weak);
-}
-
 .summary-item.violet > strong {
   color: var(--violet-text);
-}
-
-.summary-item.danger {
-  border-color: color-mix(in srgb, var(--danger) 20%, transparent);
-  background: var(--danger-weak);
 }
 
 .summary-item.danger > strong {
   color: var(--danger-text);
 }
 
-/* 未读取频道时显示占位符，不保留语义色。 */
-.summary-item.unset {
-  border-color: transparent;
-  background: var(--panel-2);
-}
-
+/* 未读取频道或值为空时只保留占位色。 */
 .summary-item.unset > strong {
   color: var(--text3);
 }
 
+.summary-strip .summary-pending {
+  margin-left: auto;
+  padding: 0 8px;
+}
+
 .source-body {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.source-body > .card {
+  margin-bottom: 0;
 }
 
 .source-mode-cards {
@@ -7082,12 +7167,12 @@ button.tab.active:hover:not(:disabled) {
   position: relative;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: flex-start;
   gap: 5px;
   height: auto;
   min-height: 76px;
-  padding: 12px;
+  padding: 12px 40px 12px 14px;
   text-align: left;
   white-space: normal;
   border: 1px solid var(--line);
@@ -7121,7 +7206,6 @@ button.tab.active:hover:not(:disabled) {
 }
 
 .source-mode-card.active strong {
-  padding-inline: 20px;
   color: var(--accent-dark);
 }
 
@@ -7951,7 +8035,7 @@ textarea.multiline {
   }
 
   .summary-strip {
-    gap: 4px 12px;
+    gap: 0;
   }
 
   .group-list {
@@ -7984,6 +8068,7 @@ textarea.multiline {
 
   .summary-item {
     min-width: 64px;
+    padding: 4px 8px;
   }
 
   .group-process-controls > input,
