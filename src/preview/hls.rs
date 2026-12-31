@@ -16,7 +16,31 @@ use crate::{preview::Session, state::AppState};
 pub enum ManifestKind {
     Hls,
     Dash,
+    Flv,
     Direct,
+}
+
+/// 正文是否以 FLV 魔数开头。
+pub fn looks_like_flv(body: &[u8]) -> bool {
+    body.starts_with(b"FLV")
+}
+
+/// 判定正文是 HLS、DASH、FLV 还是直链媒体。
+pub fn classify_manifest_bytes(body: &[u8], content_type: Option<&str>) -> ManifestKind {
+    let body = body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body);
+    if looks_like_flv(body) {
+        return ManifestKind::Flv;
+    }
+    let text = String::from_utf8_lossy(body);
+    let kind = classify_manifest(&text);
+    if kind == ManifestKind::Direct
+        && content_type
+            .map(|value| value.to_ascii_lowercase().contains("flv"))
+            .unwrap_or(false)
+    {
+        return ManifestKind::Flv;
+    }
+    kind
 }
 
 /// 单个会话最多记住的 URI 映射数量。
@@ -384,6 +408,18 @@ mod tests {
             ManifestKind::Dash
         );
         assert_eq!(classify_manifest("hello mp4"), ManifestKind::Direct);
+        assert_eq!(
+            classify_manifest_bytes(b"FLV\x01\x05\x00\x00\x00\x09", None),
+            ManifestKind::Flv
+        );
+        assert_eq!(
+            classify_manifest_bytes(b"binary", Some("video/x-flv")),
+            ManifestKind::Flv
+        );
+        assert_eq!(
+            classify_manifest_bytes(b"#EXTM3U\n", Some("video/x-flv")),
+            ManifestKind::Hls
+        );
     }
 
     #[test]

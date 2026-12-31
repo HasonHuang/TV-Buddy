@@ -27,6 +27,7 @@ use crate::{
 
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFLIGHT_LIMIT: usize = 4 * 1024 * 1024;
+const FIRST_SEGMENT_WAIT: Duration = Duration::from_secs(10);
 const SESSION_NOTE: &str = "临时预览，不修改配置";
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +115,10 @@ fn clearly_direct(body: &[u8]) -> bool {
     if *first == b'<' {
         return false;
     }
+    // FLV 魔数可能被网络分块拆开，等下一块再判断。
+    if rest.len() < 3 && b"FLV".starts_with(rest) {
+        return false;
+    }
     true
 }
 
@@ -129,29 +134,48 @@ async fn preflight(
     for (name, value) in &target.headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let mut response = tokio::time::timeout(PREFLIGHT_TIMEOUT, request.send())
-        .await
-        .map_err(|_| upstream_error())?
-        .map_err(|_| upstream_error())?;
+    let mut response = match tokio::time::timeout(PREFLIGHT_TIMEOUT, request.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error.without_url(), "预览预检连接失败");
+            return Err(upstream_error());
+        }
+        Err(_) => {
+            tracing::warn!("预览预检连接超时");
+            return Err(upstream_error());
+        }
+    };
     if !response.status().is_success() {
+        tracing::warn!(status = %response.status(), "预览预检上游状态异常");
         return Err(upstream_error());
     }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let mut body = Vec::new();
     while body.len() < PREFLIGHT_LIMIT {
         match tokio::time::timeout(PREFLIGHT_TIMEOUT, response.chunk()).await {
             Ok(Ok(Some(chunk))) => {
                 let remaining = PREFLIGHT_LIMIT - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if clearly_direct(&body) {
+                if hls::looks_like_flv(&body) || clearly_direct(&body) {
                     break;
                 }
             }
             Ok(Ok(None)) => break,
-            _ => return Err(upstream_error()),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error.without_url(), "预览预检读取失败");
+                return Err(upstream_error());
+            }
+            Err(_) => {
+                tracing::warn!("预览预检读取超时");
+                return Err(upstream_error());
+            }
         }
     }
-    let text = String::from_utf8_lossy(&body);
-    Ok(hls::classify_manifest(&text))
+    Ok(hls::classify_manifest_bytes(&body, content_type.as_deref()))
 }
 
 /// `POST /api/panel/play/session`：创建临时预览会话。
@@ -175,6 +199,7 @@ pub async fn create_session(
     let (kind, protocol, suffix) = match manifest {
         ManifestKind::Hls => (SessionKind::Hls, "hls", ".m3u8"),
         ManifestKind::Dash => (SessionKind::Dash, "hls", ".m3u8"),
+        ManifestKind::Flv => (SessionKind::Flv, "hls", ".m3u8"),
         ManifestKind::Direct => (SessionKind::Native, "native", "/direct"),
     };
     let self_base = base_url(&headers);
@@ -194,6 +219,9 @@ pub async fn create_session(
             )
         }
     };
+    if matches!(kind, SessionKind::Flv) {
+        state.preview_flv.ensure(&meta.id, target.clone());
+    }
     if matches!(kind, SessionKind::Dash) {
         let config = state.snapshot();
         let keep = config.cache.dash.playlist_min_secs.ceil().max(1.0) as u64;
@@ -233,6 +261,7 @@ pub async fn delete_session(
         return response;
     }
     if state.preview.remove(&id) {
+        state.preview_flv.remove(&id);
         state.dash_hls.preview_remove(&id);
         Json(json!({"ok": true})).into_response()
     } else {
@@ -242,6 +271,18 @@ pub async fn delete_session(
 
 fn session_not_found() -> Response {
     preview_error(StatusCode::NOT_FOUND, "not_found", "会话不存在")
+}
+
+fn starting_response() -> Response {
+    let mut response = preview_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "starting",
+        "预览流准备中",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 fn manifest_response(body: String) -> Response {
@@ -330,6 +371,19 @@ pub async fn play_root(
             Ok(body) => manifest_response(body),
             Err(response) => response,
         },
+        SessionKind::Flv => {
+            let Some(target) = session_target(&session) else {
+                return session_not_found();
+            };
+            let flv = state.preview_flv.ensure(&session.id, target);
+            if !flv.wait_ready(FIRST_SEGMENT_WAIT).await {
+                return starting_response();
+            }
+            match flv.playlist(&self_base) {
+                Some(body) => manifest_response(body),
+                None => starting_response(),
+            }
+        }
         SessionKind::Native => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
     }
 }
@@ -380,6 +434,18 @@ pub async fn play_rest(
                 return preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在");
             }
             native::stream_direct(&session, range_header(&headers)).await
+        }
+        SessionKind::Flv => {
+            let Some(name) = rest.strip_prefix("item/") else {
+                return preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在");
+            };
+            let Some(flv) = state.preview_flv.get(&sid) else {
+                return preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在");
+            };
+            match flv.segment(name) {
+                Some(bytes) => body_response("video/mp2t", bytes),
+                None => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
+            }
         }
     }
 }

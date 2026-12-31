@@ -91,6 +91,8 @@ pub struct AppState {
     pub preview_snapshots: crate::preview_snapshot::PreviewSnapshots,
     /// 临时预览会话。
     pub preview: crate::preview::Manager,
+    /// FLV 预览转封装会话。
+    pub preview_flv: Arc<crate::preview::flv::Manager>,
     /// 上游解析脚本结果缓存（SWR）。
     pub resolver: crate::resolver::Cache,
     /// Remux 会话。
@@ -245,6 +247,7 @@ impl AppState {
             sources: crate::source_cache::SourceCache::load(&cache_dir, sources_ttl),
             preview_snapshots: crate::preview_snapshot::PreviewSnapshots::new(),
             preview: crate::preview::Manager::new(),
+            preview_flv: Arc::new(crate::preview::flv::Manager::new()),
             resolver: crate::resolver::Cache::default(),
             remux: Arc::new(crate::remux::Manager::default()),
             dash_hls: Arc::new(crate::dash_hls::Manager::new()),

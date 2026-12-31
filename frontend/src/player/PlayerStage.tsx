@@ -279,7 +279,7 @@ export function PlayerStage({
             <div className="player-empty">
               <Icon name="tv" size={26} />
               <p>{emptyText}</p>
-              <span>支持 HLS（.m3u8）、DASH（.mpd）与直链媒体</span>
+              <span>支持 HLS（.m3u8）、DASH（.mpd）、FLV 直播流与直链媒体</span>
             </div>
           </div>
         </>

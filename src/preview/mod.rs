@@ -1,5 +1,6 @@
 //! 临时预览会话存储。
 
+pub mod flv;
 pub mod hls;
 pub mod native;
 pub mod target;
@@ -20,6 +21,7 @@ pub const MAX_SESSIONS: usize = 8;
 pub enum SessionKind {
     Hls,
     Dash,
+    Flv,
     Native,
 }
 

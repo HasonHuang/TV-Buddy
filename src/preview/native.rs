@@ -31,7 +31,7 @@ pub async fn stream_direct(session: &Arc<Session>, range: Option<&str>) -> Respo
 }
 
 /// 构造直链流式客户端：不设总超时，只在连接与读取阶段限时。
-fn stream_client(proxy: Option<&ProxyCfg>) -> reqwest::Client {
+pub(crate) fn stream_client(proxy: Option<&ProxyCfg>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))

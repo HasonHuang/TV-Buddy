@@ -358,6 +358,51 @@ async fn sync_removed_playlist(headers: axum::http::HeaderMap) -> Response {
         .into_response()
 }
 
+/// 构造一段最小 FLV 直播流：H.264 关键帧间隔 2 秒，带 AAC 音频。
+fn flv_preview_fixture() -> Vec<u8> {
+    fn tag(tag_type: u8, ts_ms: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag_type);
+        out.push((payload.len() >> 16) as u8);
+        out.push((payload.len() >> 8) as u8);
+        out.push(payload.len() as u8);
+        out.push((ts_ms >> 16) as u8);
+        out.push((ts_ms >> 8) as u8);
+        out.push(ts_ms as u8);
+        out.push((ts_ms >> 24) as u8);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&((11 + payload.len()) as u32).to_be_bytes());
+        out
+    }
+    let mut out = vec![b'F', b'L', b'V', 0x01, 0x05, 0, 0, 0, 9];
+    out.extend_from_slice(&0u32.to_be_bytes());
+    let sps = [0x67, 0x42, 0x00, 0x1e];
+    let pps = [0x68, 0xce, 0x3c, 0x80];
+    let mut avc = vec![
+        0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1,
+    ];
+    avc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avc.extend_from_slice(&sps);
+    avc.push(1);
+    avc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avc.extend_from_slice(&pps);
+    out.extend_from_slice(&tag(9, 0, &avc));
+    out.extend_from_slice(&tag(8, 0, &[0xaf, 0x00, 0x12, 0x10]));
+    let video = |ts: u32, key: bool, nal: &[u8]| {
+        let mut data = vec![if key { 0x17 } else { 0x27 }, 0x01, 0, 0, 0];
+        data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        data.extend_from_slice(nal);
+        tag(9, ts, &data)
+    };
+    out.extend_from_slice(&video(0, true, &[0x65, 1, 2, 3]));
+    out.extend_from_slice(&tag(8, 10, &[0xaf, 0x01, 1, 2, 3, 4]));
+    out.extend_from_slice(&video(1000, false, &[0x41, 4, 5]));
+    out.extend_from_slice(&video(2000, true, &[0x65, 6, 7, 8]));
+    out.extend_from_slice(&video(2500, false, &[0x41, 9]));
+    out
+}
+
 /// 伪上游：按路径返回清单或切片。
 async fn upstream_file(
     Path(path): Path<String>,
@@ -418,6 +463,13 @@ async fn upstream_file(
             .into_response();
     }
     // 重定向 MPD：入口先 307 到 /proxy/jump-dir/live.mpd，清单内 BaseURL 为相对地址。
+    if path == "live.flv" {
+        return (
+            [(header::CONTENT_TYPE, "video/x-flv")],
+            flv_preview_fixture(),
+        )
+            .into_response();
+    }
     if path == "clip.mp4" {
         let range = incoming
             .get(header::RANGE)
@@ -13028,6 +13080,55 @@ async fn preview_direct_streams_bytes_and_range() {
         response.bytes().await.expect("Range 正文").as_ref(),
         b"mp4-"
     );
+}
+
+#[tokio::test]
+async fn preview_flv_remuxes_to_hls_segments() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/live.flv", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["protocol"], json!("hls"));
+    let id = body["id"].as_str().expect("会话 ID").to_string();
+    let play_url = body["play_url"].as_str().expect("播放地址").to_string();
+    assert_eq!(
+        play_url,
+        format!("{}/api/preview/{id}.m3u8", fixture.base)
+    );
+    let response = fixture.client.get(&play_url).send().await.expect("FLV 清单");
+    assert_eq!(response.status(), StatusCode::OK);
+    let root = response.text().await.expect("清单正文");
+    assert!(root.starts_with("#EXTM3U"), "{root}");
+    assert!(root.contains("#EXT-X-INDEPENDENT-SEGMENTS"), "{root}");
+    assert!(root.contains(&format!("/api/preview/{id}/item/seg_")), "{root}");
+    assert!(!root.contains(&fixture.upstream), "{root}");
+    let segment = first_preview_line(&root, &format!("/api/preview/{id}/item/"));
+    let segment_url = if segment.starts_with("http") {
+        segment
+    } else {
+        format!("{}{}", fixture.base, segment)
+    };
+    let response = fixture.client.get(&segment_url).send().await.expect("FLV 切片");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp2t")
+    );
+    let bytes = response.bytes().await.expect("切片正文");
+    assert!(bytes.len() >= 188 && bytes.len() % 188 == 0, "{}", bytes.len());
+    assert!(bytes.chunks(188).all(|packet| packet[0] == 0x47));
+    let (status, deleted) = preview_delete(&fixture, Some(&admin), &id).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let response = fixture.client.get(&play_url).send().await.expect("失效清单");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

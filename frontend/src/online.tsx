@@ -300,7 +300,7 @@ export function OnlinePlayPage() {
       <PageHead
         icon="play"
         title="在线播放"
-        sub="粘贴 HLS、DASH 或直链媒体地址，在浏览器中预览并查看调试信息。"
+        sub="粘贴 HLS、DASH、FLV 直播流或直链媒体地址，在浏览器中预览并查看调试信息。"
       />
       <Card className="online-input-card">
         <form className="online-form" onSubmit={submit} noValidate>
