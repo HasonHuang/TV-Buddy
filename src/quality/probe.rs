@@ -351,7 +351,13 @@ async fn read_counted(
                 }
             }
             Ok(None) => break,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                // 已读到字节时保留部分结果，慢速流仍按实测速率判定。
+                if total > 0 {
+                    break;
+                }
+                return Err(error.to_string());
+            }
         }
     }
     Ok((total, started.elapsed()))
@@ -699,7 +705,8 @@ pub async fn probe(
         .contains("#EXT-X-STREAM-INF")
     {
         let Some(variant) = parse_master(&body_text, final_url.as_str(), max_resolution_px) else {
-            measurement = probe_error("主清单没有可用变体", true);
+            measurement.reachable = false;
+            measurement.error = Some("主清单没有可用变体".to_string());
             return ProbeOutput {
                 measurement,
                 bytes: total_bytes,
@@ -788,7 +795,8 @@ pub async fn probe(
     measurement.height = variant_height;
     let segments = parse_media_segments(&media_body, &media_url, limits.sample_segments);
     if segments.is_empty() {
-        measurement = probe_error("媒体清单没有可用切片", true);
+        measurement.reachable = false;
+        measurement.error = Some("媒体清单没有可用切片".to_string());
         return ProbeOutput {
             measurement,
             bytes: total_bytes,
@@ -916,8 +924,9 @@ pub async fn probe(
     drop(capture);
     total_bytes = total_bytes.saturating_add(sample_bytes);
     if sample_bytes == 0 || sample_time.is_zero() {
-        // 清单可读但所有样本切片都失败：按探测错误处理，不判不可达。
-        measurement = probe_error("切片全部失败", true);
+        // 清单可读但所有样本切片都未取到字节：按不可达处理，不再归于探测错误。
+        measurement.reachable = false;
+        measurement.error = Some("切片全部失败".to_string());
     } else {
         measurement.speed_mib =
             Some(sample_bytes as f64 / sample_time.as_secs_f64() / 1024.0 / 1024.0);
@@ -1361,7 +1370,7 @@ high/index.m3u8\n";
     }
 
     #[tokio::test]
-    async fn probe_marks_all_failed_segments_as_probe_error() {
+    async fn probe_marks_all_failed_segments_unreachable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1402,9 +1411,113 @@ high/index.m3u8\n";
             &ProbeGates::unlimited(),
         )
         .await;
-        assert!(out.measurement.reachable, "清单本身可读");
-        assert!(out.measurement.probe_error, "切片全部失败按探测错误处理");
+        assert!(!out.measurement.reachable, "切片全部失败按不可达处理");
+        assert!(!out.measurement.probe_error, "切片全部失败不按探测错误处理");
         assert_eq!(out.measurement.error.as_deref(), Some("切片全部失败"));
+    }
+
+    #[tokio::test]
+    async fn probe_marks_empty_playlist_structures_unreachable() {
+        let url = serve_once(
+            "/live.m3u8",
+            "application/vnd.apple.mpegurl",
+            "#EXTM3U\n".to_string(),
+            "200 OK",
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &url,
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable, "没有可用切片按不可达处理");
+        assert!(!out.measurement.probe_error);
+        assert_eq!(
+            out.measurement.error.as_deref(),
+            Some("媒体清单没有可用切片")
+        );
+
+        let url = serve_once(
+            "/master.m3u8",
+            "application/vnd.apple.mpegurl",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n".to_string(),
+            "200 OK",
+        )
+        .await;
+        let out = probe(
+            &client,
+            &url,
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable, "没有可用变体按不可达处理");
+        assert!(!out.measurement.probe_error);
+        assert_eq!(out.measurement.error.as_deref(), Some("主清单没有可用变体"));
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_partial_bytes_when_segment_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                } else {
+                    // 发送响应头与部分正文后停顿，触发读取超时。
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&vec![0x47u8; 8192]).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let limits = ProbeLimits {
+            speed_timeout: Duration::from_millis(200),
+            max_sample_secs: 5.0,
+            ..ProbeLimits::for_test()
+        };
+        let out = probe(
+            &client,
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error, "慢速流不得判探测错误");
+        assert!(
+            out.measurement.speed_mib.is_some(),
+            "超时前读到的字节必须计入速率"
+        );
     }
 
     #[tokio::test]

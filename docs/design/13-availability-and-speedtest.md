@@ -474,7 +474,7 @@ effective.enabled =
 | `track_missing` | 缺少要求的视频或音频轨道 | 是 |
 | `ip_mismatch` | 协议族不符合要求 | 是 |
 | `ad` | 识别为短循环或广告占位 | 是 |
-| `probe_error` | 探测程序错误、解析脚本失败、不支持的探测格式、有效清单的结构解析失败 | **否**。按未知处理 |
+| `probe_error` | 探测程序不支持的情况：解析脚本失败、不支持的探测格式、不支持的协议 | **否**。按未知处理 |
 | `unknown` | 没有结果或结果已过期 | 否 |
 
 补充规则：
@@ -574,7 +574,8 @@ effective.enabled =
 - 按 HLS 处理时，正文必须以 `#EXTM3U` 开头。允许 UTF-8 BOM 与前导空白。
 - 正文不符合时，记 `unreachable`。例如 HTTP 200 的 HTML 错误页或空正文。
 - 主清单中的变体响应同样校验。变体 HTTP 非 2xx 或正文不是有效 HLS 清单时，记 `unreachable`。
-- 正文以 `#EXTM3U` 开头但缺少可用结构时，仍按各节约定记 `probe_error`。例如主清单没有变体、媒体清单没有切片、切片全部失败。
+- 正文以 `#EXTM3U` 开头但缺少可用结构时，按不可达处理。例如主清单没有变体、媒体清单没有切片、切片全部失败。这类清单无法播放，不属于探测程序能力限制。
+- 只读取到部分切片字节就超时时，用已读字节与耗时计算速率，按速率规则判定。
 
 主清单：
 
@@ -584,7 +585,7 @@ effective.enabled =
    - 设置了 `max_resolution` 时，先选不超过上限的最高码率变体。
    - 上限内没有变体时，选最高码率变体。结果记 `resolution_high`，不记 `probe_error`。该频道确实超过管理员设定的上限。
    - 未设置上限时，选最高码率变体。
-   - 清单没有任何变体时，记 `probe_error`。
+   - 清单没有任何变体时，记 `unreachable`。
 4. 记录清单的 `RESOLUTION`。宽度或高度为空时，`full` 档可用采集字节补充分辨率，见 §5.6。
 
 媒体清单：
@@ -595,7 +596,8 @@ effective.enabled =
 4. 并发下载采样切片，并发上限 2。每切片受 `sample_bytes_kb` 与 `sample_secs` 限制。
 5. 速率 = 总字节 / 总耗时 / 1024 / 1024，单位 MiB/s。
 6. 延迟 = 各切片首包时间平均值。
-7. 没有切片或全部下载失败 → `probe_error`。
+7. 没有切片或全部下载失败 → `unreachable`。
+8. 只下载到部分字节即超时 → 用已读字节与耗时计算速率。
 
 fMP4 限制见 §5.6。
 
@@ -718,7 +720,7 @@ delay_ms  = 首字节时间 - 请求开始时间
 | 正文为空 | `unreachable` |
 | 响应不是有效 HLS 清单（非 `#EXTM3U`、空正文、HTML 错误页） | `unreachable` |
 | 变体 HTTP 4xx / 5xx 或变体响应不是有效 HLS 清单 | `unreachable` |
-| 有效清单但没有切片 | `probe_error` |
+| 有效清单但没有切片 | `unreachable` |
 | `ffprobe` 失败或超时 | 分辨率保持未知。使用兜底速率。不记 `probe_error` |
 | 解析脚本失败 | `probe_error` |
 | 达到阈值但未通过 | 对应阈值原因 |
@@ -1443,7 +1445,7 @@ limit_by_count  = max_channels_per_run（0 表示不限）
 | 重定向链 | 跟随到最终地址。超过上限 → `probe_error`。 |
 | 空正文 | `unreachable`。 |
 | 响应 200 但正文不是 HLS 清单（如 HTML 错误页） | `unreachable`，按失败处理。 |
-| 有效 HLS 清单但切片全部失败 | `probe_error`，不隐藏。 |
+| 有效 HLS 清单但切片全部失败 | `unreachable`，按失败处理。 |
 | 短循环广告清单 | `ad`。 |
 | 无清单的连续流 | 按采样测速。 |
 | `ffprobe` 缺失 | 仍可判定，分辨率保持未知，使用兜底速率。 |
