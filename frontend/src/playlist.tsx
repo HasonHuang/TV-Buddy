@@ -131,14 +131,53 @@ type ExistingGroup = {
   id: string;
   name: string;
   origin?: string;
+  source_id?: string;
+  source_group?: string;
   channels?: {
     id: string;
     mode?: string | null;
     source_id?: string;
     sync_follow?: boolean;
     mode_source?: string;
+    extra?: Record<string, unknown>;
   }[];
 };
+
+/** 从当前同步频道提取每个源的上游分组及频道数。 */
+function buildSourceGroups(
+  groups: ExistingGroup[],
+): Record<string, { name: string; count: number }[]> {
+  const map = new Map<string, Map<string, number>>();
+  const add = (sourceId: string, name: string, count: number) => {
+    const trimmed = name.trim();
+    if (!sourceId || !trimmed) return;
+    const byGroup = map.get(sourceId) ?? new Map<string, number>();
+    byGroup.set(trimmed, (byGroup.get(trimmed) ?? 0) + count);
+    map.set(sourceId, byGroup);
+  };
+  for (const group of groups) {
+    if (group.source_id && group.source_group) {
+      add(group.source_id, group.source_group, 0);
+    }
+    for (const channel of group.channels ?? []) {
+      const sourceId = channel.source_id || group.source_id || '';
+      const raw = channel.extra?.group_title;
+      const title =
+        typeof raw === 'string' && raw.trim() !== ''
+          ? raw
+          : group.source_group ?? '';
+      add(sourceId, title, 1);
+    }
+  }
+  return Object.fromEntries(
+    [...map.entries()].map(([sourceId, byGroup]) => [
+      sourceId,
+      [...byGroup.entries()]
+        .map(([name, count]) => ({ name, count }))
+        .sort((left, right) => left.name.localeCompare(right.name)),
+    ]),
+  );
+}
 
 const WORKSPACE_TABS: WorkspaceTab[] = [
   'basic',
@@ -474,6 +513,7 @@ export function PlaylistPage({
             include: [...(rule.include ?? [])],
             exclude: [...(rule.exclude ?? [])],
             sources: [...(rule.sources ?? [])],
+            groups: [...(rule.groups ?? [])],
           })),
           sync_enabled: next.sync_enabled ?? true,
           sync_schedule: next.sync_schedule ?? 'interval',
@@ -1527,6 +1567,7 @@ export function PlaylistPage({
                 saveIssue={globalSaveIssue}
                 onChange={(group_matches) => setGlobal({ ...global, group_matches })}
                 groups={allGroups}
+                sourceGroups={buildSourceGroups(allGroups)}
                 sources={sources.map((source) => ({
                   id: source.id,
                   name: source.name || source.id,

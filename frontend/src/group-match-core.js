@@ -4,6 +4,8 @@ const MAX_RULES = 64;
 const MAX_PATTERNS_TOTAL = 2000;
 const MAX_PATTERN_BYTES = 256;
 const MAX_PER_LIST = 64;
+const MAX_GROUPS = 200;
+const MAX_GROUP_BYTES = 512;
 
 function controlOf(text) {
   return /[\u0000-\u001f\u007f-\u009f]/.test(text);
@@ -32,6 +34,15 @@ export function groupMatchError(rules) {
       if (!sourceId.trim() || sourceId.length > 128 || controlOf(sourceId)) {
         return `${label}的源 ID 不合法`;
       }
+    }
+    const groups = rule.groups ?? [];
+    if (groups.length > MAX_GROUPS) return `${label}的上游分组超过 ${MAX_GROUPS} 个`;
+    for (const group of groups) {
+      if (!group.trim()) return `${label}的上游分组不能为空`;
+      if (byteLength(group) > MAX_GROUP_BYTES) {
+        return `${label}的上游分组超过 ${MAX_GROUP_BYTES} 字节`;
+      }
+      if (controlOf(group)) return `${label}的上游分组包含控制字符`;
     }
     if (!rule.target_group.trim()) return `${label}的目标分组不能为空`;
     if (byteLength(rule.target_group) > 512 || controlOf(rule.target_group)) {

@@ -27,6 +27,7 @@ export function PatternListEditor({
   suggestions,
   suggestionPrefix = '',
   suggestionHint,
+  suggestionEmpty = '没有匹配的已加载频道；按回车添加当前输入。',
   hideHead = false,
   placeholder = '输入名称、前缀或通配符，回车添加',
   error,
@@ -45,6 +46,8 @@ export function PatternListEditor({
   /** 建议插入的前缀，例如 `name:`。 */
   suggestionPrefix?: string;
   suggestionHint?: string;
+  /** 建议列表为空时的说明文本。 */
+  suggestionEmpty?: string;
   /** 外层已有标题时隐藏内部标题与计数。 */
   hideHead?: boolean;
   placeholder?: string;
@@ -239,9 +242,7 @@ export function PatternListEditor({
               aria-label={`${label}建议`}
             >
               {filtered.length === 0 ? (
-                <div className="name-suggest-empty">
-                  没有匹配的已加载频道；按回车添加当前输入。
-                </div>
+                <div className="name-suggest-empty">{suggestionEmpty}</div>
               ) : (
                 filtered.map((item, index) => (
                   <button

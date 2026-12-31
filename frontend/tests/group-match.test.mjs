@@ -12,6 +12,7 @@ const rule = (overrides = {}) => ({
   enabled: true,
   source_scope: 'all',
   sources: [],
+  groups: [],
   target_group: 'health',
   include: ['卫生'],
   exclude: [],
@@ -39,6 +40,13 @@ test('groupMatchError 校验结构与配额', () => {
     return rule({ id: `gm-${index}`, include, exclude });
   });
   assert.match(groupMatchError(many), /匹配模式超过 2000 条/);
+});
+
+test('groupMatchError 校验上游分组', () => {
+  assert.equal(groupMatchError([rule({ groups: ['卫生频道'] })]), '');
+  assert.match(groupMatchError([rule({ groups: [''] })]), /上游分组不能为空/);
+  assert.match(groupMatchError([rule({ groups: ['x'.repeat(513)] })]), /超过 512 字节/);
+  assert.match(groupMatchError([rule({ groups: ['卫生\u0000'] })]), /控制字符/);
 });
 
 test('mergePreviewRetry 保留其他源并重算计数', () => {

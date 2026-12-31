@@ -303,6 +303,8 @@ fn parse_resolution_px(value: &str, label: &str) -> anyhow::Result<Option<u64>> 
 /// 全局频道匹配规则的常量。
 pub(crate) const MAX_GROUP_MATCH_RULES: usize = 64;
 const MAX_GROUP_MATCH_SOURCES: usize = 200;
+const MAX_GROUP_MATCH_GROUPS: usize = 200;
+const MAX_GROUP_MATCH_GROUP_BYTES: usize = 512;
 const MAX_GROUP_MATCH_PER_LIST: usize = 64;
 const MAX_GROUP_MATCH_TOTAL: usize = 2000;
 const MAX_GROUP_MATCH_PATTERN_BYTES: usize = 256;
@@ -429,6 +431,41 @@ fn validate_group_matches_inner(
                     "group_match_invalid",
                     format!("{label}的源 id 不合法"),
                     "sources",
+                    None,
+                ));
+            }
+        }
+        if rule.groups.len() > MAX_GROUP_MATCH_GROUPS {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的上游分组超过 {MAX_GROUP_MATCH_GROUPS} 个"),
+                "groups",
+                None,
+            ));
+        }
+        for group in &rule.groups {
+            let group = group.trim();
+            if group.is_empty() {
+                return Err(rule_err(
+                    "group_match_invalid",
+                    format!("{label}的上游分组不能为空"),
+                    "groups",
+                    None,
+                ));
+            }
+            if group.len() > MAX_GROUP_MATCH_GROUP_BYTES {
+                return Err(rule_err(
+                    "group_match_invalid",
+                    format!("{label}的上游分组超过 {MAX_GROUP_MATCH_GROUP_BYTES} 字节"),
+                    "groups",
+                    None,
+                ));
+            }
+            if group.chars().any(char::is_control) {
+                return Err(rule_err(
+                    "group_match_invalid",
+                    format!("{label}的上游分组包含控制字符"),
+                    "groups",
                     None,
                 ));
             }
@@ -1196,6 +1233,22 @@ mod tests {
         config.playlist.group_matches.push(rule.clone());
         assert!(crate::config::validate(&config).is_err(), "重复 id 拒绝");
 
+        config.playlist.group_matches = vec![GroupMatchRule {
+            id: "gm-groups".into(),
+            source_scope: "all".into(),
+            target_group: "missing".into(),
+            groups: vec!["央视频道".into()],
+            include: vec!["卫生".into()],
+            ..GroupMatchRule::default()
+        }];
+        assert!(
+            crate::config::validate(&config).is_ok(),
+            "上游分组可正常保存"
+        );
+        config.playlist.group_matches[0].groups = vec!["卫生\u{0}".into()];
+        let issue = crate::config::validate_group_matches_elements(&config.playlist.group_matches)
+            .expect_err("分组控制字符拒绝");
+        assert_eq!(issue.field.as_deref(), Some("groups"));
         config.playlist.group_matches = vec![GroupMatchRule {
             id: "gm-1".into(),
             source_scope: "all".into(),
