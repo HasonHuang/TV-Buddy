@@ -978,6 +978,14 @@ pub(crate) fn match_global_rule(
         let Some(target_name) = source.manual_groups.get(target_group) else {
             continue;
         };
+        if !rule.groups.is_empty()
+            && !rule
+                .groups
+                .iter()
+                .any(|group| group.trim() == original.trim())
+        {
+            continue;
+        }
         if !matches_filter(&rule.include, &item) {
             continue;
         }

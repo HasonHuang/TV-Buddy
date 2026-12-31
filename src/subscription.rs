@@ -8197,6 +8197,49 @@ mod tests {
     }
 
     #[test]
+    fn global_match_rule_lists_upstream_groups() {
+        let mut config = config_with_health_group();
+        let mut rule = global_rule("gm-1", "health", &["卫生"]);
+        rule.groups = vec!["卫生分组".into()];
+        config.playlist.group_matches.push(rule);
+        let source = source();
+        let entries = urls(&[
+            ("卫生甲", "卫生分组", "http://up/a.m3u8"),
+            ("卫生乙", "其他分组", "http://up/b.m3u8"),
+        ]);
+        let plan = plan(&config, &source, &entries);
+        let matched = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "卫生甲")
+            .unwrap();
+        assert_eq!(matched.match_rule, "gm-1");
+        assert_eq!(matched.target, "mgid:health");
+        let other = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "卫生乙")
+            .unwrap();
+        assert_eq!(other.match_rule, "");
+        assert_ne!(other.target, "mgid:health");
+    }
+
+    #[test]
+    fn plan_hash_changes_when_rule_group_scope_changes() {
+        let mut config = config_with_health_group();
+        let mut rule = global_rule("gm-1", "health", &["卫生"]);
+        rule.groups = vec!["卫生分组".into()];
+        config.playlist.group_matches.push(rule);
+        let source = source();
+        let before = crate::quality::identity::plan_hash(&config, &source);
+        config.playlist.group_matches[0].groups = vec!["其他分组".into()];
+        assert_ne!(
+            crate::quality::identity::plan_hash(&config, &source),
+            before
+        );
+    }
+
+    #[test]
     fn global_match_priority_and_scope() {
         let mut config = config_with_health_group();
         let mut first = global_rule("gm-1", "health", &["卫生"]);

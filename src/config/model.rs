@@ -1830,6 +1830,8 @@ pub struct GroupMatchRule {
     pub source_scope: String,
     /// `source_scope = selected` 时的源 id 列表。
     pub sources: Vec<String>,
+    /// 限定的上游原分组名。空列表表示不限制分组。
+    pub groups: Vec<String>,
     /// 目标手工分组 id。
     pub target_group: String,
     /// 命中的匹配模式。至少一条。
@@ -1847,6 +1849,7 @@ impl Default for GroupMatchRule {
             enabled: true,
             source_scope: "all".into(),
             sources: Vec::new(),
+            groups: Vec::new(),
             target_group: String::new(),
             include: Vec::new(),
             exclude: Vec::new(),
@@ -1861,6 +1864,7 @@ impl GroupMatchRule {
         self.id = self.id.trim().to_string();
         self.source_scope = self.source_scope.trim().to_lowercase();
         self.sources = normalize_list(std::mem::take(&mut self.sources));
+        self.groups = normalize_list(std::mem::take(&mut self.groups));
         self.target_group = self.target_group.trim().to_string();
         self.include = normalize_list(std::mem::take(&mut self.include));
         self.exclude = normalize_list(std::mem::take(&mut self.exclude));

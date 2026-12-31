@@ -21,6 +21,11 @@ export type GroupMatchSource = {
   mode: string;
 };
 
+export type GroupMatchSourceGroup = {
+  name: string;
+  count: number;
+};
+
 export type GroupMatchSaveIssue = {
   ruleIndex?: number;
   field?: string;
@@ -103,6 +108,7 @@ function cleanRules(rules: GroupMatchRule[]): GroupMatchRule[] {
     enabled: rule.enabled,
     source_scope: rule.source_scope === 'selected' ? 'selected' : 'all',
     sources: [...new Set(rule.sources.map((item) => item.trim()).filter(Boolean))],
+    groups: [...new Set((rule.groups ?? []).map((item) => item.trim()).filter(Boolean))],
     target_group: rule.target_group.trim(),
     include: [...new Set(rule.include.map((item) => item.trim()).filter(Boolean))],
     exclude: [...new Set(rule.exclude.map((item) => item.trim()).filter(Boolean))],
@@ -115,6 +121,7 @@ function RuleCard({
   rule,
   groups,
   sources,
+  sourceGroups,
   onPatch,
   onMove,
   onDelete,
@@ -128,6 +135,7 @@ function RuleCard({
   rule: GroupMatchRule;
   groups: GroupMatchGroup[];
   sources: GroupMatchSource[];
+  sourceGroups: Record<string, GroupMatchSourceGroup[]>;
   onPatch: (next: Partial<GroupMatchRule>) => void;
   onMove: (to: number, intent: string) => void;
   onDelete: () => void;
@@ -167,6 +175,21 @@ function RuleCard({
         },
     );
   const patternTotal = rule.include.length + rule.exclude.length;
+  const allowedSourceIds =
+    rule.source_scope === 'all'
+      ? usableSources.map((source) => source.id)
+      : usableSources
+          .filter((source) => rule.sources.includes(source.id))
+          .map((source) => source.id);
+  const groupCounts = new Map<string, number>();
+  for (const sourceId of allowedSourceIds) {
+    for (const item of sourceGroups[sourceId] ?? []) {
+      groupCounts.set(item.name, (groupCounts.get(item.name) ?? 0) + item.count);
+    }
+  }
+  const groupSuggestions = [...groupCounts.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, count]) => ({ name, count, groups: [] as string[] }));
 
   const createGroup = async () => {
     const name = newGroupName.trim();
@@ -298,7 +321,7 @@ function RuleCard({
       {open ? (
         <>
           {issue &&
-          !['target_group', 'include', 'exclude', 'sources', 'source_scope'].includes(
+          !['target_group', 'include', 'exclude', 'groups', 'sources', 'source_scope'].includes(
             issue.field ?? '',
           ) ? (
             <p className="field-error" role="alert">
@@ -419,6 +442,24 @@ function RuleCard({
               ) : null}
             </div>
           ) : null}
+          <Field
+            label="参与分组"
+            tip="选择这条规则检查哪些上游分组。留空时检查全部上游分组。系统使用上游原分组名，不使用分组映射后的目标名。"
+          >
+            <PatternListEditor
+              label="参与分组"
+              noun="上游分组"
+              hideHead
+              value={rule.groups ?? []}
+              onChange={(groups) => onPatch({ groups })}
+              error={issue?.field === 'groups' ? issue.message : undefined}
+              placeholder="输入上游分组名，然后按回车添加"
+              hint="留空时匹配全部上游分组。例：央视频道、卫生频道。"
+              suggestions={groupSuggestions}
+              suggestionEmpty="没有匹配的已加载上游分组；按回车添加当前输入。"
+              max={200}
+            />
+          </Field>
           <Field label="匹配频道" tip="频道命中任意一条匹配模式时，改派到目标分组。系统按上游频道名匹配。系统不使用改名后的频道名。">
             <PatternListEditor
               label="匹配频道"
@@ -753,6 +794,7 @@ export function GroupMatchesEditor({
   onChange,
   groups,
   sources,
+  sourceGroups = {},
   onGroupsRefresh,
   saveIssue,
 }: {
@@ -760,6 +802,7 @@ export function GroupMatchesEditor({
   onChange: (next: GroupMatchRule[]) => void;
   groups: GroupMatchGroup[];
   sources: GroupMatchSource[];
+  sourceGroups?: Record<string, GroupMatchSourceGroup[]>;
   onGroupsRefresh: () => Promise<void>;
   saveIssue?: GroupMatchSaveIssue | null;
 }) {
@@ -795,6 +838,7 @@ export function GroupMatchesEditor({
       enabled: true,
       source_scope: 'all',
       sources: [],
+      groups: [],
       target_group: firstManual?.id ?? '',
       include: [],
       exclude: [],
@@ -954,6 +998,7 @@ export function GroupMatchesEditor({
               rule={rule}
               groups={effectiveGroups}
               sources={sources}
+              sourceGroups={sourceGroups}
               open={openIds.includes(rule.id)}
               onToggle={() =>
                 setOpenIds((current) =>

@@ -166,9 +166,15 @@ struct GroupMatchProjection<'a> {
     target_group: &'a str,
     target_name: &'a str,
     access: &'a str,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    groups: &'a [String],
     include: &'a [String],
     exclude: &'a [String],
     quality: Option<&'a crate::config::model::QualityOverride>,
+}
+
+fn slice_is_empty<T>(value: &[T]) -> bool {
+    value.is_empty()
 }
 
 #[derive(Serialize)]
@@ -329,6 +335,7 @@ pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
                         target_group: rule.target_group.trim(),
                         target_name: target.map(|group| group.name.as_str()).unwrap_or(""),
                         access: target.map(|group| group.access.as_str()).unwrap_or(""),
+                        groups: &rule.groups,
                         include: &rule.include,
                         exclude: &rule.exclude,
                         quality: target.and_then(|group| group.quality.as_ref()),

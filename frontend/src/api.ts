@@ -674,6 +674,8 @@ export type GroupMatchRule = {
   /** `all` 或 `selected`。 */
   source_scope: string;
   sources: string[];
+  /** 限定的上游原分组名。空列表表示不限制分组。 */
+  groups: string[];
   target_group: string;
   include: string[];
   exclude: string[];
