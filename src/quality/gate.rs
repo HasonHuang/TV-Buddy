@@ -205,6 +205,9 @@ pub fn select_targets(
             target_group: planned_group
                 .map(|group| group.name.clone())
                 .unwrap_or_default(),
+            source_name: planned.source_name.clone(),
+            source_group: planned.source_group.clone(),
+            tvg_id: planned.tvg_id.clone().unwrap_or_default(),
             url: planned.url.clone(),
             existing_url: existing.map(|(_, channel)| channel.url.clone()),
             headers,
@@ -474,6 +477,9 @@ fn result_for(
         source_generation: 0,
         attempts: 0,
         guard_scope: "source".into(),
+        source_name: candidate.source_name.clone(),
+        source_group: candidate.source_group.clone(),
+        tvg_id: candidate.tvg_id.clone(),
     }
 }
 
@@ -1350,6 +1356,7 @@ mod tests {
                 source_name: (*key).into(),
                 rule_key: (*key).into(),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: "http://up/live.m3u8".into(),
                 source_group: "体育".into(),
                 target: "group:体育".into(),
@@ -1418,6 +1425,9 @@ mod tests {
             },
             name: key.into(),
             target_group: "体育".into(),
+            source_name: String::new(),
+            source_group: String::new(),
+            tvg_id: String::new(),
             url: "http://up/new.m3u8".into(),
             existing_url: url_change.then(|| "http://up/old.m3u8".into()),
             headers: Vec::new(),

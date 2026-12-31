@@ -9375,3 +9375,17 @@ input[type='checkbox']:indeterminate {
     max-width: 100%;
   }
 }
+
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-error {
+  margin: 4px 0 0;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+}

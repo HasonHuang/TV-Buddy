@@ -110,6 +110,16 @@ fn mark_group_channels_manual(old: &Group, updated: &mut Group) {
     for channel in &mut updated.channels {
         let old_channel = old.channels.iter().find(|old| old.id == channel.id);
         restore_mode_source(channel, old_channel);
+        match old_channel.and_then(|old| old.extra.get("match_rule")) {
+            Some(value) => {
+                channel
+                    .extra
+                    .insert("match_rule".to_string(), value.clone());
+            }
+            None => {
+                channel.extra.remove("match_rule");
+            }
+        }
         if let Some(old_channel) = old_channel {
             if old_channel.mode != channel.mode
                 || old_channel.url != channel.url
@@ -140,7 +150,25 @@ pub async fn create_group(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = body_id(&body)?;
+    let raw_id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let id = if raw_id.is_empty() {
+        let mut candidate = format!("g-{}", uuid::Uuid::new_v4().simple());
+        candidate.truncate(14);
+        candidate
+    } else {
+        raw_id
+    };
+    let mut body = body;
+    if let Some(map) = body.as_object_mut() {
+        map.insert("id".into(), Value::String(id.clone()));
+    } else {
+        return Err(ApiError::bad_request("请求体必须是 JSON 对象"));
+    }
     if state.snapshot().group(&id).is_some() {
         return Err(ApiError::conflict("Group id already exists"));
     }
@@ -152,15 +180,19 @@ pub async fn create_group(
         restore_mode_source(channel, None);
     }
 
+    let created = group.clone();
     state
         .mutate(|config| {
+            if config.group(&id).is_some() {
+                anyhow::bail!("Group id already exists: {id}");
+            }
             config.groups.push(group);
             Ok(())
         })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     tracing::info!(group = %id, "新建分组");
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "group": created })))
 }
 
 /// `PUT /api/panel/groups/{gid}`——局部更新。
@@ -292,9 +324,28 @@ pub async fn delete_group(
     };
     state
         .mutate(|config| {
-            // 同步分组删除：把现有频道的键写入源排除。不写 `group:`，
-            // 避免同组的新频道被永久排除。
-            subscription::exclude_channels(config, &group.channels);
+            // 全局匹配规则指向已删除分组：停用规则，保留目标 id 供界面提示。
+            for rule in &mut config.playlist.group_matches {
+                if rule.target_group.trim() == gid {
+                    rule.enabled = false;
+                }
+            }
+            // 规则改派进来的频道不写入源级排除；其他同步频道沿用现有语义。
+            let excluded: Vec<Channel> = group
+                .channels
+                .iter()
+                .filter(|channel| {
+                    channel
+                        .extra
+                        .get("match_rule")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                })
+                .cloned()
+                .collect();
+            subscription::exclude_channels(config, &excluded);
             config.groups.retain(|item| item.id != gid);
             Ok(())
         })
@@ -383,8 +434,9 @@ pub async fn create_channel(
         return Err(ApiError::conflict("Channel id already exists"));
     }
     let mut channel: Channel = merge_into(&Channel::default(), &body)?;
-    // 手工频道没有上游原名。
+    // 手工频道没有上游原名，也不能伪造全局匹配来源标记。
     channel.source_name.clear();
+    channel.extra.remove("match_rule");
     validate_channel_mode(group, &channel)?;
     if body.get("mode").is_some() {
         channel.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
@@ -429,6 +481,16 @@ pub async fn update_channel(
     updated.source_name = channel.source_name.clone();
     // 来源标记由服务端维护。客户端带来的值一律丢弃。
     updated.set_mode_source(channel.mode_source());
+    match channel.extra.get("match_rule") {
+        Some(value) => {
+            updated
+                .extra
+                .insert("match_rule".to_string(), value.clone());
+        }
+        None => {
+            updated.extra.remove("match_rule");
+        }
+    }
     validate_channel_mode(group, &updated)?;
     if body.get("mode").is_some() {
         updated.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
@@ -563,10 +625,13 @@ async fn import(
         .ok_or_else(|| ApiError::bad_request("请求体必须是分组数组"))?;
     let mut groups: Vec<Group> = Vec::with_capacity(items.len());
     for item in items {
-        let group: Group = serde_json::from_value(item.clone())
+        let mut group: Group = serde_json::from_value(item.clone())
             .map_err(|err| ApiError::bad_request(format!("分组字段不合法: {err}")))?;
         if group.id.trim().is_empty() || group.name.trim().is_empty() {
             return Err(ApiError::bad_request("分组 id 与名称不能为空"));
+        }
+        for channel in &mut group.channels {
+            channel.extra.remove("match_rule");
         }
         groups.push(group);
     }

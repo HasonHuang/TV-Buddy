@@ -764,7 +764,7 @@ fn group_rules_map<'a>(
     config
         .groups
         .iter()
-        .filter(|group| identity::related_group(group, source))
+        .filter(|group| identity::related_group(config, group, source))
         .map(|group| (group.id.as_str(), rule_part(group.quality.as_ref())))
         .collect()
 }
@@ -798,7 +798,7 @@ fn group_enabled_map<'a>(
     config
         .groups
         .iter()
-        .filter(|group| identity::related_group(group, source))
+        .filter(|group| identity::related_group(config, group, source))
         .map(|group| (group.id.as_str(), enabled_part(group.quality.as_ref())))
         .collect()
 }
@@ -1217,6 +1217,9 @@ fn flush_rows_tx(
             source_generation: generation,
             attempts: 0,
             guard_scope: GuardScope::Source.as_str().into(),
+            source_name: planned.source_name.clone(),
+            source_group: planned.source_group.clone(),
+            tvg_id: planned.tvg_id.clone().unwrap_or_default(),
         };
         results.push(result);
         TaskStore::delete_pending_tx(tx, row.id)?;
@@ -1606,6 +1609,7 @@ mod tests {
                 source_name: format!("频道{key}"),
                 rule_key: format!("url:{}", crate::naming::address_hash(url)),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: url.into(),
                 source_group: group_name.into(),
                 target: format!("group:{group_name}"),

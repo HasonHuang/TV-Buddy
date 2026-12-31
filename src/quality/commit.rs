@@ -817,6 +817,19 @@ fn validate_manual(
         cid: channel.id.clone(),
         name: channel.name.clone(),
         target_group: group.name.clone(),
+        source_name: channel.source_name.clone(),
+        source_group: channel
+            .extra
+            .get("group_title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        tvg_id: channel
+            .extra
+            .get("tvg_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         url: channel.url.clone(),
         existing_url: None,
         headers: Vec::new(),
@@ -1236,6 +1249,19 @@ pub(crate) fn materialized_candidate(
         cid: channel.id.clone(),
         name: channel.name.clone(),
         target_group: group.name.clone(),
+        source_name: channel.source_name.clone(),
+        source_group: channel
+            .extra
+            .get("group_title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        tvg_id: channel
+            .extra
+            .get("tvg_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         url: channel.url.clone(),
         existing_url: None,
         headers,
@@ -1409,6 +1435,20 @@ fn verdict_for(
     }
 }
 
+/// 编译定向应用拒绝的原因。
+fn rejection_verdict(reason: &str, reachable: bool) -> Verdict {
+    let reason = match reason.trim() {
+        "url_duplicate" => Reason::UrlDuplicate,
+        "target_missing" => Reason::TargetMissing,
+        _ => Reason::Unknown,
+    };
+    Verdict {
+        ok: false,
+        reachable,
+        reason,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_result(
     candidate: &Candidate,
@@ -1480,6 +1520,9 @@ fn build_result(
         source_generation,
         attempts,
         guard_scope: guard_scope.to_string(),
+        source_name: candidate.source_name.clone(),
+        source_group: candidate.source_group.clone(),
+        tvg_id: candidate.tvg_id.clone(),
     }
 }
 
@@ -1651,7 +1694,31 @@ fn process_sync(
             }
         };
         if !applied.applied {
-            anyhow::bail!("免检 flush 定向应用失败");
+            if applied.reason.is_empty() {
+                anyhow::bail!("免检 flush 定向应用失败");
+            }
+            if let Some(row) = &resolved.pending {
+                TaskStore::delete_pending_tx(tx, row.id)?;
+            }
+            let verdict = rejection_verdict(&applied.reason, resolved.measurement.reachable);
+            let result = build_result(
+                &candidate,
+                probe,
+                &resolved.measurement,
+                &verdict,
+                Action::Rejected,
+                now,
+                false,
+                false,
+                resolved.source_generation,
+                new_attempts,
+                "source",
+                now_after_backoff(now, new_attempts),
+                now,
+            );
+            results.push(result);
+            stats.rejected = stats.rejected.saturating_add(1);
+            return Ok(applied_gid_cid);
         }
         *dirty = true;
         if let Some(row) = &resolved.pending {
@@ -1695,6 +1762,7 @@ fn process_sync(
     let next_check_at: i64;
     let mut pending_update: Option<(PendingState, u32, GuardScope, i64)> = None;
     let mut delete_pending_row = false;
+    let mut apply_rejection: Option<String> = None;
 
     if is_probe_error {
         action = Action::Skipped;
@@ -1770,16 +1838,24 @@ fn process_sync(
                         &payload.group,
                     )?;
                     if !applied.applied {
-                        anyhow::bail!("新候选定向应用失败");
+                        if applied.reason.is_empty() {
+                            anyhow::bail!("新候选定向应用失败");
+                        }
+                        apply_rejection = Some(applied.reason.clone());
+                        delete_pending_row = true;
+                        action = Action::Rejected;
+                        attempts = new_attempts;
+                        next_check_at = now_after_backoff(now, attempts);
+                    } else {
+                        *dirty = true;
+                        candidate.gid = applied.gid.clone();
+                        candidate.cid = applied.cid.clone();
+                        applied_gid_cid = Some((applied.gid, applied.cid));
+                        delete_pending_row = true;
+                        action = Action::Admitted;
+                        attempts = 0;
+                        next_check_at = measured_at.saturating_add(interval_secs);
                     }
-                    *dirty = true;
-                    candidate.gid = applied.gid.clone();
-                    candidate.cid = applied.cid.clone();
-                    applied_gid_cid = Some((applied.gid, applied.cid));
-                    delete_pending_row = true;
-                    action = Action::Admitted;
-                    attempts = 0;
-                    next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     action = Action::Rejected;
                     attempts = new_attempts;
@@ -1823,22 +1899,30 @@ fn process_sync(
                         &payload.group,
                     )?;
                     if !applied.applied {
-                        anyhow::bail!("URL 变化定向应用失败");
+                        if applied.reason.is_empty() {
+                            anyhow::bail!("URL 变化定向应用失败");
+                        }
+                        apply_rejection = Some(applied.reason.clone());
+                        delete_pending_row = true;
+                        action = Action::Rejected;
+                        attempts = new_attempts;
+                        next_check_at = now_after_backoff(now, attempts);
+                    } else {
+                        *dirty = true;
+                        migrate_result_keys(
+                            tx,
+                            quality_store,
+                            &resolved.source.id,
+                            &applied.migrations,
+                        )?;
+                        candidate.gid = applied.gid.clone();
+                        candidate.cid = applied.cid.clone();
+                        applied_gid_cid = Some((applied.gid, applied.cid));
+                        delete_pending_row = true;
+                        action = Action::Admitted;
+                        attempts = 0;
+                        next_check_at = measured_at.saturating_add(interval_secs);
                     }
-                    *dirty = true;
-                    migrate_result_keys(
-                        tx,
-                        quality_store,
-                        &resolved.source.id,
-                        &applied.migrations,
-                    )?;
-                    candidate.gid = applied.gid.clone();
-                    candidate.cid = applied.cid.clone();
-                    applied_gid_cid = Some((applied.gid, applied.cid));
-                    delete_pending_row = true;
-                    action = Action::Admitted;
-                    attempts = 0;
-                    next_check_at = measured_at.saturating_add(interval_secs);
                 } else {
                     let (gid, cid) = resolved
                         .existing
@@ -1909,6 +1993,11 @@ fn process_sync(
     let guard_scope_text = match action {
         Action::Held | Action::RemovalPaused => held_scope.as_str(),
         _ => "source",
+    };
+    let verdict = if let Some(reason) = apply_rejection.as_deref() {
+        rejection_verdict(reason, verdict.reachable)
+    } else {
+        verdict
     };
     let result = build_result(
         &candidate,
@@ -2237,6 +2326,7 @@ mod tests {
                 source_name: format!("频道{key}"),
                 rule_key: rule_key.into(),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: url.into(),
                 source_group: group_name.into(),
                 target: format!("group:{group_name}"),
@@ -3713,6 +3803,130 @@ mod tests {
             .iter()
             .flat_map(|group| group.channels.iter())
             .all(|channel| channel.source_key != "k1"));
+    }
+
+    fn pending_global_match_new(
+        state: &SourceState,
+        key: &str,
+        url: &str,
+        target_group: &str,
+        target_name: &str,
+    ) -> crate::quality::task_store::NewPending {
+        let mut payload = planned_payload(key, url, key, target_name);
+        payload.channel.target = format!("mgid:{target_group}");
+        payload.group.target = format!("mgid:{target_group}");
+        payload.group.merge_id = target_group.to_string();
+        payload.group.name = target_name.to_string();
+        let mut row = pending_new(state, key, url, target_name);
+        row.payload = serde_json::to_string(&payload).expect("序列化载荷");
+        row
+    }
+
+    fn config_with_global_target_conflict() -> Config {
+        let mut config = base_config();
+        config.groups.push(Group {
+            id: "m1".into(),
+            name: "卫生频道".into(),
+            origin: "manual".into(),
+            channels: vec![Channel {
+                id: "m-existing".into(),
+                name: "占位".into(),
+                url: "http://up/k1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn commit_new_candidate_rejection_keeps_apply_reason() {
+        let fixture = Fixture::new(config_with_global_target_conflict());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_global_match_new(
+                &state,
+                "k1",
+                "http://up/k1.m3u8",
+                "m1",
+                "卫生频道",
+            )],
+        );
+        let samples =
+            fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], fixture.now - 2);
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &samples,
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("sync:s1:k1").expect("拒绝结果");
+        assert_eq!(result.action, "rejected");
+        assert!(!result.ok, "地址冲突必须记为失败");
+        assert_eq!(result.reason, "url_duplicate");
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_rejected_candidate_records_result_reason() {
+        let fixture = Fixture::new(config_with_global_target_conflict());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let rows = fixture.seed_pending(
+            "s1",
+            &[pending_global_match_new(
+                &state,
+                "k1",
+                "http://up/k1.m3u8",
+                "m1",
+                "卫生频道",
+            )],
+        );
+        fixture
+            .update_config(|config| {
+                let source = config
+                    .playlist
+                    .sources
+                    .iter_mut()
+                    .find(|source| source.id == "s1")
+                    .unwrap();
+                source.quality_channels.insert(
+                    format!("url:{}", crate::naming::address_hash("http://up/k1.m3u8")),
+                    false,
+                );
+            })
+            .await;
+        let samples =
+            fixture.prepare_samples(&state, &rows, &[SampleOutcome::Fail], fixture.now - 2);
+        let task = admission_task(&fixture, "s1", "inc", 1);
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &samples,
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("sync:s1:k1").expect("flush 拒绝结果");
+        assert_eq!(result.action, "rejected");
+        assert!(!result.ok);
+        assert_eq!(result.reason, "url_duplicate");
+        assert!(fixture
+            .state
+            .task_store
+            .pending_for_source("s1")
+            .expect("查询 pending")
+            .is_empty());
     }
 
     #[tokio::test]

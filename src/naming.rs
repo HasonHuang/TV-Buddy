@@ -254,7 +254,7 @@ fn with_url_suffix(base: String, url: &str) -> String {
 }
 
 /// 去掉规则键末尾的 `#<8 hex>` 后缀。`url:` 键不带后缀。
-fn key_base(key: &str) -> &str {
+pub(crate) fn key_base(key: &str) -> &str {
     if let Some((head, tail)) = key.rsplit_once('#') {
         if tail.len() == 8 && tail.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return head;

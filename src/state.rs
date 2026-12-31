@@ -1609,6 +1609,7 @@ mod tests {
                 source_name: "频道k1".into(),
                 rule_key: format!("url:{}", crate::naming::address_hash("http://up/k1.m3u8")),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: "http://up/k1.m3u8".into(),
                 source_group: "新组".into(),
                 target: "group:新组".into(),

@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { api, ApiError } from './api';
-import type { ChannelOverride, NameRule, QualityOverrideLike } from './api';
+import type { ChannelOverride, GroupMatchRule, NameRule, QualityOverrideLike } from './api';
 import { modeText } from './modes';
 import { DailyTimesInput } from './daily-times';
 import { NameRuleEditor } from './name-rules';
 import { PatternListEditor } from './pattern-list';
+import { GroupMatchesEditor, groupMatchError } from './group-matches';
+import type { GroupMatchSaveIssue } from './group-matches';
 import { SourceWorkspace } from './source/workspace';
 import type { EditableRule, WorkspaceTab } from './source/model';
 import {
@@ -76,6 +78,7 @@ type GlobalCfg = {
   merge_position: string;
   global_exclude: string[];
   name_rules: EditableRule[];
+  group_matches: GroupMatchRule[];
   sync_enabled: boolean;
   sync_schedule: string;
   sync_interval_secs: number;
@@ -189,6 +192,7 @@ const GLOBAL_DEFAULT: GlobalCfg = {
   merge_position: 'bottom',
   global_exclude: [],
   name_rules: [],
+  group_matches: [],
   sync_enabled: true,
   sync_schedule: 'interval',
   sync_interval_secs: 21600,
@@ -365,6 +369,7 @@ export function PlaylistPage({
   const [loading, setLoading] = useState(true);
   const [statuses, setStatuses] = useState<Record<string, Status>>({});
   const [pending, setPending] = useState<Pending | null>(null);
+  const [ruleDeleteConfirm, setRuleDeleteConfirm] = useState<Source | null>(null);
   const [allGroups, setAllGroups] = useState<ExistingGroup[]>([]);
   const [unauthorizedSync, setUnauthorizedSync] = useState(0);
   /** 正在切换启用状态的源 id。 */
@@ -376,6 +381,14 @@ export function PlaylistPage({
   const [workspaceKey, setWorkspaceKey] = useState(0);
   const [pendingLeave, setPendingLeave] = useState<string | null>(null);
   const subsDirtyRef = useRef(false);
+  const workspaceDirtyRef = useRef(false);
+  const globalDirtyRef = useRef(false);
+  const globalBaseRef = useRef('');
+  const [globalSaving, setGlobalSaving] = useState(false);
+  const [globalNotice, setGlobalNotice] = useState('');
+  const [globalSaveIssue, setGlobalSaveIssue] = useState<GroupMatchSaveIssue | null>(null);
+  const globalRef = useRef(global);
+  globalRef.current = global;
   const savedIdRef = useRef('');
   const [savedWorkspaceId, setSavedWorkspaceId] = useState('');
   const [backfill, setBackfill] = useState<{
@@ -385,22 +398,72 @@ export function PlaylistPage({
   } | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
 
+  const reportDirty = useCallback(() => {
+    const dirty = workspaceDirtyRef.current || globalDirtyRef.current;
+    subsDirtyRef.current = dirty;
+    onDirtyChange?.(dirty);
+  }, [onDirtyChange]);
+
   const markDirty = useCallback(
     (dirty: boolean) => {
-      subsDirtyRef.current = dirty;
-      onDirtyChange?.(dirty);
+      workspaceDirtyRef.current = dirty;
+      reportDirty();
     },
-    [onDirtyChange],
+    [reportDirty],
   );
+
+  useEffect(() => {
+    if (!globalBaseRef.current) return;
+    setGlobalSaveIssue(null);
+    const dirty = JSON.stringify(global) !== globalBaseRef.current;
+    if (dirty !== globalDirtyRef.current) {
+      globalDirtyRef.current = dirty;
+      reportDirty();
+    }
+    if (dirty && globalNotice) setGlobalNotice('');
+  }, [global, reportDirty]);
+
+  useEffect(() => {
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (!subsDirtyRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, []);
 
   const load = useCallback(async () => {
     try {
       const next = await api<GlobalResponse>('GET', '/playlist');
-      setGlobal({
-        ...GLOBAL_DEFAULT,
-        ...next,
-        name_rules: editableRulesFromWire(next.name_rules),
-      });
+      if (!globalDirtyRef.current) {
+        const nextGlobal: GlobalCfg = {
+          merge_ttl_secs: next.merge_ttl_secs ?? GLOBAL_DEFAULT.merge_ttl_secs,
+          merge_position: next.merge_position ?? GLOBAL_DEFAULT.merge_position,
+          global_exclude: next.global_exclude ?? [],
+          name_rules: editableRulesFromWire(next.name_rules),
+          group_matches: (next.group_matches ?? []).map((rule) => ({
+            ...rule,
+            include: [...(rule.include ?? [])],
+            exclude: [...(rule.exclude ?? [])],
+            sources: [...(rule.sources ?? [])],
+          })),
+          sync_enabled: next.sync_enabled ?? true,
+          sync_schedule: next.sync_schedule ?? 'interval',
+          sync_interval_secs: next.sync_interval_secs ?? 21600,
+          sync_daily_times: next.sync_daily_times ?? ['03:30'],
+          sync_allow_empty: next.sync_allow_empty ?? false,
+          sync_warn_removal_ratio: next.sync_warn_removal_ratio ?? 0.2,
+          sync_max_channels: next.sync_max_channels ?? 20000,
+          sync_total_warn: next.sync_total_warn ?? 5000,
+          sync_concurrency: next.sync_concurrency ?? 1,
+          sync_fetch_timeout_secs: next.sync_fetch_timeout_secs ?? 25,
+        };
+        globalBaseRef.current = JSON.stringify(nextGlobal);
+        globalDirtyRef.current = false;
+        setGlobal(nextGlobal);
+        reportDirty();
+      }
       setSources((next.sources ?? []).map((source) => ({ ...blankSource(), ...source })));
       const status = await api<{ sources: Status[] }>('GET', '/subs/status').catch(() => ({
         sources: [],
@@ -434,7 +497,7 @@ export function PlaylistPage({
     } finally {
       setLoading(false);
     }
-  }, [err]);
+  }, [err, reportDirty]);
 
   const loadGroups = useCallback(async () => {
     try {
@@ -482,6 +545,7 @@ export function PlaylistPage({
   }, []);
 
   const saveGlobal = async () => {
+    if (globalSaving) return;
     if (global.sync_schedule === 'daily' && cleanDailyTimes(global.sync_daily_times).length === 0) {
       err('每天定时至少需要一个时间点');
       return;
@@ -491,18 +555,54 @@ export function PlaylistPage({
       err(ruleError);
       return;
     }
+    const matchError = groupMatchError(global.group_matches);
+    if (matchError) {
+      err(matchError);
+      return;
+    }
     const nameRules: NameRule[] = wireRulesFromEditable(global.name_rules);
+    const submittedJson = JSON.stringify(global);
+    setGlobalSaving(true);
     try {
       await api('PUT', '/playlist/settings', {
         ...global,
         name_rules: nameRules,
         sync_daily_times: cleanDailyTimes(global.sync_daily_times),
       });
-      ok('全局设置已保存');
+      const unchanged = JSON.stringify(globalRef.current) === submittedJson;
+      if (unchanged) {
+        globalBaseRef.current = submittedJson;
+        globalDirtyRef.current = false;
+        reportDirty();
+        ok('全局设置已保存');
+      } else {
+        ok('全局设置已保存，新的修改仍为草稿');
+      }
+      setGlobalNotice(
+        unchanged
+          ? '已保存，受影响源将自动同步。'
+          : '已保存，受影响源将自动同步。保存期间的新修改仍为草稿。',
+      );
+      setGlobalSaveIssue(null);
       clearSnapshots();
       await load();
+      await loadGroups();
     } catch (error) {
-      err(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setGlobalNotice(`保存失败：${message}`);
+      if (error instanceof ApiError && error.code === 'group_match_invalid') {
+        setGlobalSaveIssue({
+          ruleIndex: error.ruleIndex,
+          field: error.field,
+          patternIndex: error.patternIndex,
+          message,
+        });
+      } else {
+        setGlobalSaveIssue(null);
+      }
+      err(message);
+    } finally {
+      setGlobalSaving(false);
     }
   };
 
@@ -516,6 +616,10 @@ export function PlaylistPage({
     const hash = source?.id
       ? `#/subs/${encodeURIComponent(source.id)}`
       : '#/subs/new/basic';
+    if (subsDirtyRef.current) {
+      setPendingLeave(hash);
+      return;
+    }
     savedIdRef.current = '';
     setSavedWorkspaceId('');
     window.history.pushState(null, '', hash);
@@ -571,7 +675,7 @@ export function PlaylistPage({
         setRoute(next);
         return;
       }
-      if (subsDirtyRef.current && current.kind !== 'list') {
+      if (subsDirtyRef.current) {
         const oldHash = event.oldURL ? new URL(event.oldURL).hash : '#/subs';
         window.history.pushState(null, '', oldHash || '#/subs');
         setPendingLeave(nextHash);
@@ -662,10 +766,44 @@ export function PlaylistPage({
     }
   };
 
-  const askDelete = async (source: Source) => {
+  /** 删除源后，服务端会从规则源范围移除该 id。草稿未保存时同步本地与基线。 */
+  const pruneDeletedSource = (sourceId: string) => {
+    const prune = (cfg: GlobalCfg): GlobalCfg => {
+      let changed = false;
+      const group_matches = cfg.group_matches.map((rule) => {
+        if (!rule.sources.includes(sourceId)) return rule;
+        changed = true;
+        return { ...rule, sources: rule.sources.filter((id) => id !== sourceId) };
+      });
+      return changed ? { ...cfg, group_matches } : cfg;
+    };
+    const current = globalRef.current;
+    const draft = prune(current);
+    if (draft !== current) {
+      globalRef.current = draft;
+      setGlobal(draft);
+    }
+    if (globalBaseRef.current) {
+      try {
+        const parsed = JSON.parse(globalBaseRef.current) as GlobalCfg;
+        const base = prune(parsed);
+        if (base !== parsed) globalBaseRef.current = JSON.stringify(base);
+      } catch {
+        // 基线损坏时保留原值，等下次加载恢复。
+      }
+      const dirty = JSON.stringify(globalRef.current) !== globalBaseRef.current;
+      if (dirty !== globalDirtyRef.current) {
+        globalDirtyRef.current = dirty;
+        reportDirty();
+      }
+    }
+  };
+
+  const deleteSourceNow = async (source: Source) => {
     try {
       await api('DELETE', `/playlist/sources/${encodeURIComponent(source.id)}`);
       dropSnapshot(source.id);
+      pruneDeletedSource(source.id);
       ok('源已删除，频道保留为本地频道');
       await load();
     } catch (error) {
@@ -682,6 +820,15 @@ export function PlaylistPage({
     }
   };
 
+  const askDelete = async (source: Source) => {
+    const refs = global.group_matches.filter((rule) => rule.sources.includes(source.id)).length;
+    if (refs > 0) {
+      setRuleDeleteConfirm(source);
+      return;
+    }
+    await deleteSourceNow(source);
+  };
+
   const resolveDelete = async (toManual: boolean) => {
     if (!pending || pending.kind !== 'delete') return;
     try {
@@ -691,6 +838,7 @@ export function PlaylistPage({
       );
       ok(toManual ? '源已删除，频道转为本地频道' : '源与频道已删除');
       dropSnapshot(pending.id);
+      pruneDeletedSource(pending.id);
       setPending(null);
       await load();
     } catch (error) {
@@ -731,6 +879,13 @@ export function PlaylistPage({
             existingGroups={allGroups.map(({ id, name }) => ({ id, name }))}
             backfillCount={backfillCount}
             globalDailyTimes={global.sync_daily_times}
+            matchRuleRefs={
+              global.group_matches.filter(
+                (rule) =>
+                  rule.enabled &&
+                  (rule.source_scope === 'all' || rule.sources.includes(initial.id)),
+              ).length
+            }
             onTabChange={changeWorkspaceTab}
             onClose={closeWorkspace}
             onSave={persistSource}
@@ -760,6 +915,9 @@ export function PlaylistPage({
             onCancel={() => setPendingLeave(null)}
             onConfirm={() => {
               const target = pendingLeave;
+              workspaceDirtyRef.current = false;
+              globalDirtyRef.current = false;
+              globalBaseRef.current = '';
               markDirty(false);
               setPendingLeave(null);
               window.history.pushState(null, '', target);
@@ -767,6 +925,7 @@ export function PlaylistPage({
               if (routeFromHash(target).kind !== 'list') {
                 setWorkspaceKey((value) => value + 1);
               }
+              void load();
             }}
           />
         ) : null}
@@ -918,8 +1077,19 @@ export function PlaylistPage({
       <div className="card">
         <div className="row between">
           <h2>全局设置</h2>
-          <button onClick={() => void saveGlobal()}>保存全局设置</button>
+          <button
+            title="系统保存所有全局设置。规则变化后，系统自动同步受影响的托管源。"
+            disabled={globalSaving}
+            onClick={() => void saveGlobal()}
+          >
+            {globalSaving ? '保存中…' : '保存全局设置'}
+          </button>
         </div>
+        {globalNotice ? (
+          <p className="hint" role="status">
+            {globalNotice}
+          </p>
+        ) : null}
         <div className="form-grid four">
           <label>
             聚合缓存（秒）
@@ -1087,6 +1257,19 @@ export function PlaylistPage({
             onChange={(rules) => setGlobal({ ...global, name_rules: rules })}
           />
         </details>
+        <GroupMatchesEditor
+          rules={global.group_matches}
+          saveIssue={globalSaveIssue}
+          onChange={(group_matches) => setGlobal({ ...global, group_matches })}
+          groups={allGroups}
+          sources={sources.map((source) => ({
+            id: source.id,
+            name: source.name || source.id,
+            enabled: source.enabled,
+            mode: source.mode,
+          }))}
+          onGroupsRefresh={loadGroups}
+        />
         <div className="span-all">
           <PatternListEditor
             label="全局排除"
@@ -1100,6 +1283,43 @@ export function PlaylistPage({
       )}
 
 
+      {pendingLeave ? (
+        <Confirm
+          title="离开全局设置？"
+          text="当前有未保存的修改。离开后这些修改会丢失。"
+          confirmText="放弃修改并离开"
+          onCancel={() => setPendingLeave(null)}
+          onConfirm={() => {
+            const target = pendingLeave;
+            workspaceDirtyRef.current = false;
+            globalDirtyRef.current = false;
+            globalBaseRef.current = '';
+            markDirty(false);
+            setPendingLeave(null);
+            window.history.pushState(null, '', target);
+            setRoute(routeFromHash(target));
+            if (routeFromHash(target).kind !== 'list') {
+              setWorkspaceKey((value) => value + 1);
+            }
+            void load();
+          }}
+        />
+      ) : null}
+      {ruleDeleteConfirm ? (
+        <Confirm
+          title="删除订阅源？"
+          text={`有 ${
+            global.group_matches.filter((rule) => rule.sources.includes(ruleDeleteConfirm.id)).length
+          } 条全局频道匹配规则引用这个源。删除源后，系统从这些规则的源范围中移除这个源。确认删除「${ruleDeleteConfirm.name || ruleDeleteConfirm.id}」？`}
+          confirmText="删除源"
+          onCancel={() => setRuleDeleteConfirm(null)}
+          onConfirm={() => {
+            const source = ruleDeleteConfirm;
+            setRuleDeleteConfirm(null);
+            if (source) void deleteSourceNow(source);
+          }}
+        />
+      ) : null}
       {pending && (
         <Modal
           title="这个源已有内容"
@@ -1124,6 +1344,12 @@ export function PlaylistPage({
           </p>
           <p className="muted">保留为本地频道：频道和分组都保留，只是不再跟随源。</p>
           <p className="muted">一并删除：删除这个源创建的分组和频道。</p>
+          {global.group_matches.some((rule) => rule.sources.includes(pending.id)) ? (
+            <p className="muted">
+              有 {global.group_matches.filter((rule) => rule.sources.includes(pending.id)).length}{' '}
+              条全局频道匹配规则引用这个源。删除源后，系统从这些规则的源范围中移除这个源。
+            </p>
+          ) : null}
         </Modal>
       )}
 

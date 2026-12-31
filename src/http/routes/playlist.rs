@@ -27,8 +27,21 @@ pub async fn get(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) ->
 pub async fn update(
     PanelAuth(_): PanelAuth,
     State(state): State<Arc<AppState>>,
-    Json(mut cfg): Json<PlaylistCfg>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let has_group_matches = body.get("group_matches").is_some();
+    let mut cfg: PlaylistCfg = serde_json::from_value(body)
+        .map_err(|error| ApiError::bad_request(format!("配置字段不合法：{error}")))?;
+    crate::config::validate_group_matches_elements(&cfg.group_matches)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
+    if !has_group_matches {
+        cfg.group_matches = state.snapshot().playlist.group_matches.clone();
+    }
+    for rule in &mut cfg.group_matches {
+        rule.normalize();
+    }
+    crate::config::validate_group_matches_detailed(&cfg.group_matches)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
     cfg.merge_ttl_secs = cfg.merge_ttl_secs.clamp(30, 86_400);
     if cfg.merge_position != "top" && cfg.merge_position != "bottom" {
         return Err(ApiError::bad_request("merge_position 只能是 top 或 bottom"));
@@ -79,8 +92,21 @@ pub async fn update(
 pub async fn update_settings(
     PanelAuth(_): PanelAuth,
     State(state): State<Arc<AppState>>,
-    Json(cfg): Json<PlaylistCfg>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let has_group_matches = body.get("group_matches").is_some();
+    let mut cfg: PlaylistCfg = serde_json::from_value(body)
+        .map_err(|error| ApiError::bad_request(format!("配置字段不合法：{error}")))?;
+    crate::config::validate_group_matches_elements(&cfg.group_matches)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
+    if !has_group_matches {
+        cfg.group_matches = state.snapshot().playlist.group_matches.clone();
+    }
+    for rule in &mut cfg.group_matches {
+        rule.normalize();
+    }
+    crate::config::validate_group_matches_detailed(&cfg.group_matches)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
     if cfg.merge_position != "top" && cfg.merge_position != "bottom" {
         return Err(ApiError::bad_request("merge_position 只能是 top 或 bottom"));
     }
@@ -108,6 +134,7 @@ fn apply_global_settings(target: &mut PlaylistCfg, cfg: &PlaylistCfg) {
     target.merge_position = cfg.merge_position.clone();
     target.global_exclude = cfg.global_exclude.clone();
     target.name_rules = cfg.name_rules.clone();
+    target.group_matches = cfg.group_matches.clone();
     target.sync_enabled = cfg.sync_enabled;
     target.sync_schedule = cfg.sync_schedule.clone();
     target.sync_interval_secs = cfg.sync_interval_secs;
@@ -566,6 +593,9 @@ pub async fn delete_source(
                 })
                 .collect();
             config.playlist.sources.retain(|item| item.id != id);
+            for rule in &mut config.playlist.group_matches {
+                rule.sources.retain(|source_id| source_id != &id);
+            }
             if content > 0 {
                 detached = if to_manual {
                     subscription::detach_source(config, &id)
@@ -990,4 +1020,399 @@ mod tests {
             "关闭 ffprobe 时删除路由不得触发可用性检测"
         );
     }
+
+    #[test]
+    fn preview_row_status_prefers_blocked_and_duplicate_over_already() {
+        assert_eq!(preview_row_status(true, false, false, true, true), "fixed");
+        assert_eq!(
+            preview_row_status(false, false, false, false, true),
+            "blocked"
+        );
+        assert_eq!(
+            preview_row_status(false, false, true, false, true),
+            "blocked"
+        );
+        assert_eq!(
+            preview_row_status(false, true, true, true, true),
+            "duplicate"
+        );
+        assert_eq!(
+            preview_row_status(false, true, true, false, true),
+            "already"
+        );
+        assert_eq!(preview_row_status(false, true, true, false, false), "move");
+    }
+}
+
+/// 归类预览行状态。过滤与地址冲突优先于「已在目标组」。
+fn preview_row_status(
+    fixed: bool,
+    visible: bool,
+    member: bool,
+    duplicate: bool,
+    already: bool,
+) -> &'static str {
+    if fixed {
+        "fixed"
+    } else if !visible || !member {
+        "blocked"
+    } else if duplicate {
+        "duplicate"
+    } else if already {
+        "already"
+    } else {
+        "move"
+    }
+}
+
+/// `POST /api/panel/playlist/group-matches/preview`——按规则草稿模拟全局频道匹配。
+pub async fn preview_group_matches(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::time::Duration;
+
+    use crate::config::model::GroupMatchRule;
+
+    let raw_rules = body
+        .get("rules")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let mut rules: Vec<GroupMatchRule> = serde_json::from_value(raw_rules)
+        .map_err(|error| ApiError::bad_request(format!("规则字段不合法：{error}")))?;
+    if rules.is_empty() {
+        return Err(ApiError::bad_request("至少需要一条规则"));
+    }
+    crate::config::validate_group_matches_elements(&rules)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
+    for rule in &mut rules {
+        rule.normalize();
+    }
+    crate::config::validate_group_matches_detailed(&rules)
+        .map_err(|issue| ApiError::bad_request_json(issue.to_json()))?;
+
+    let config = state.snapshot();
+    let mut ignored: Vec<Value> = Vec::new();
+    let requested: Vec<String> = match body.get("source_ids") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(_) => return Err(ApiError::bad_request("source_ids 必须是数组")),
+        None => config
+            .playlist
+            .sources
+            .iter()
+            .filter(|source| source.enabled && source.mode == "sync")
+            .map(|source| source.id.clone())
+            .collect(),
+    };
+    let mut seen_ids = HashSet::new();
+    let mut requested_set = HashSet::new();
+    for id in requested {
+        if !seen_ids.insert(id.clone()) {
+            ignored.push(json!({ "source_id": id, "reason": "duplicate" }));
+            continue;
+        }
+        match config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == id)
+        {
+            None => ignored.push(json!({ "source_id": id, "reason": "unknown" })),
+            Some(source) if source.mode != "sync" => {
+                ignored.push(json!({ "source_id": id, "reason": "not_sync" }))
+            }
+            Some(source) if !source.enabled => {
+                ignored.push(json!({ "source_id": id, "reason": "disabled" }))
+            }
+            Some(source) => {
+                requested_set.insert(source.id.clone());
+            }
+        }
+    }
+    // 按配置顺序处理，避免跨源去重结果随请求顺序变化。
+    let selected: Vec<crate::config::model::PlaylistSource> = config
+        .playlist
+        .sources
+        .iter()
+        .filter(|source| requested_set.contains(&source.id))
+        .cloned()
+        .collect();
+    if selected.len() > 50 {
+        return Err(ApiError::bad_request("单次预览最多 50 个源"));
+    }
+
+    let manual_groups: BTreeMap<String, String> = config
+        .groups
+        .iter()
+        .filter(|group| group.origin != "sync")
+        .map(|group| (group.id.clone(), group.name.clone()))
+        .collect();
+    let mut warnings: Vec<Value> = Vec::new();
+    for rule in &rules {
+        if !rule.enabled {
+            continue;
+        }
+        if !manual_groups.contains_key(rule.target_group.trim()) {
+            warnings.push(json!({
+                "rule_id": rule.id,
+                "code": "target_deleted",
+                "message": "目标分组不存在或不是手工分组",
+            }));
+        }
+    }
+
+    let playlist = config.playlist.clone();
+    let fetch_timeout = Duration::from_secs(config.playlist.sync_fetch_timeout_secs.clamp(1, 15));
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut set = tokio::task::JoinSet::new();
+    for source in &selected {
+        let state = state.clone();
+        let source = source.clone();
+        let playlist = playlist.clone();
+        let sem = sem.clone();
+        let rules = rules.clone();
+        let global_exclude = config.playlist.global_exclude.clone();
+        let preview_source = {
+            let mut ps = subscription::preview_source(&config, &source);
+            ps.global_group_matches = rules;
+            ps
+        };
+        set.spawn(async move {
+            let id = source.id.clone();
+            let name = source.name.clone();
+            let _permit = sem.acquire_owned().await.ok();
+            let body = match tokio::time::timeout(
+                fetch_timeout,
+                super::subs::fetch_for(&state, &source, &playlist),
+            )
+            .await
+            {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    let message = match error {
+                        ApiError::BadGateway(message)
+                        | ApiError::BadRequest(message)
+                        | ApiError::Internal(message) => message,
+                        _ => "抓取失败".to_string(),
+                    };
+                    return (
+                        id,
+                        name,
+                        Err(crate::quality::identity::sanitize_error_text(&message)),
+                    );
+                }
+                Err(_) => return (id, name, Err("抓取超时".to_string())),
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return (id, name, Err("总超时".to_string()));
+            }
+            let computed = tokio::task::spawn_blocking(move || {
+                let entries = crate::m3u::parse_auto(&body);
+                crate::subs::preview_with_scope(
+                    &entries,
+                    &preview_source,
+                    &global_exclude,
+                    0,
+                    usize::MAX,
+                    None,
+                )
+            })
+            .await;
+            match computed {
+                Ok(result) => (id, name, Ok(result)),
+                Err(error) => (id, name, Err(format!("预览计算失败：{error}"))),
+            }
+        });
+    }
+    let mut fetched: HashMap<String, Result<crate::subs::PreviewResult, String>> = HashMap::new();
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            set.abort_all();
+            break;
+        }
+        match tokio::time::timeout(left, set.join_next()).await {
+            Ok(Some(Ok((id, _, result)))) => {
+                fetched.insert(id, result);
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    // 不等待被中止的任务；JoinSet 释放时继续中止。
+    drop(set);
+
+    let output_index = crate::naming::OutputIndex::new(&config);
+    // 前面处理过的预览源中可见频道的地址。
+    let mut prior_visible_urls: HashSet<String> = HashSet::new();
+    let mut total_non_stay = 0usize;
+    let mut source_payloads: Vec<Value> = Vec::new();
+
+    for source in &selected {
+        let source_id = source.id.clone();
+        let source_name = source.name.clone();
+        let Some(result) = fetched.remove(&source_id) else {
+            source_payloads.push(json!({
+                "source_id": source_id,
+                "source_name": source_name,
+                "status": "failed",
+                "error": "总超时",
+                "counts": Value::Null,
+                "rows_truncated": false,
+                "rows": [],
+            }));
+            continue;
+        };
+        let computed = match result {
+            Ok(computed) => computed,
+            Err(error) => {
+                source_payloads.push(json!({
+                    "source_id": source_id,
+                    "source_name": source_name,
+                    "status": "failed",
+                    "error": error,
+                    "counts": Value::Null,
+                    "rows_truncated": false,
+                    "rows": [],
+                }));
+                continue;
+            }
+        };
+
+        let mut existing: HashMap<String, (String, bool)> = HashMap::new();
+        for group in &config.groups {
+            for channel in &group.channels {
+                if channel.source_id == source_id {
+                    existing.insert(
+                        crate::naming::channel_rule_key(channel),
+                        (group.id.clone(), channel.sync_follow),
+                    );
+                }
+            }
+        }
+        // 其他来源（含手工）已占用的可见地址，与 plan() 一致。
+        let mut external_urls: HashSet<String> = HashSet::new();
+        for group in &config.groups {
+            for channel in &group.channels {
+                let url = channel.url.trim();
+                if channel.source_id != source_id
+                    && !url.is_empty()
+                    && !output_index.hidden(channel)
+                {
+                    external_urls.insert(url.to_string());
+                }
+            }
+        }
+        external_urls.extend(prior_visible_urls.iter().cloned());
+
+        let visible_urls_same: HashSet<String> = computed
+            .rows
+            .iter()
+            .filter(|row| matches!(row.state.as_str(), "visible" | "kept"))
+            .map(|row| row.url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .collect();
+
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut rows: Vec<Value> = Vec::new();
+        let mut rows_truncated = false;
+        let mut source_non_stay = 0usize;
+        let mut local_seen: HashSet<String> = HashSet::new();
+        let mut accepted_visible: Vec<String> = Vec::new();
+        for row in &computed.rows {
+            let visible = matches!(row.state.as_str(), "visible" | "kept");
+            let member = visible || row.state == "excluded";
+            let url = row.url.trim();
+            let mut duplicate = false;
+            if member {
+                duplicate = url.is_empty()
+                    || external_urls.contains(url)
+                    || (!visible && visible_urls_same.contains(url))
+                    || local_seen.contains(url);
+                if !duplicate {
+                    local_seen.insert(url.to_string());
+                    if visible {
+                        accepted_visible.push(url.to_string());
+                    }
+                }
+            }
+            let hit = row.global_match.as_ref().or(row.fixed_rule_match.as_ref());
+            let Some(hit) = hit else {
+                *counts.entry("stay").or_insert(0) += 1;
+                continue;
+            };
+            let existing_info = existing.get(&row.key);
+            let fixed =
+                row.fixed_rule_match.is_some() || existing_info.is_some_and(|(_, follow)| !follow);
+            let already = existing_info.is_some_and(|(gid, _)| gid == &hit.target_group);
+            let status = preview_row_status(fixed, visible, member, duplicate, already);
+            *counts.entry(status).or_insert(0) += 1;
+            total_non_stay += 1;
+            source_non_stay += 1;
+            if rows.len() >= 200 {
+                rows_truncated = true;
+                continue;
+            }
+            let reason = if status == "blocked" {
+                Some(format!("{}:{}", row.base_state, row.action))
+            } else if status == "duplicate" {
+                Some("url_duplicate".to_string())
+            } else {
+                None
+            };
+            rows.push(json!({
+                "key": row.key,
+                "raw_name": row.raw_name,
+                "name": row.final_name,
+                "original_group": row.original_group,
+                "rule_id": hit.rule_id,
+                "rule_index": hit.rule_index,
+                "target_group": hit.target_group,
+                "target_name": hit.target_name,
+                "status": status,
+                "reason": reason,
+            }));
+        }
+        for url in accepted_visible {
+            prior_visible_urls.insert(url);
+        }
+        let counts_json = json!({
+            "move": counts.get("move").copied().unwrap_or(0),
+            "fixed": counts.get("fixed").copied().unwrap_or(0),
+            "blocked": counts.get("blocked").copied().unwrap_or(0),
+            "duplicate": counts.get("duplicate").copied().unwrap_or(0),
+            "already": counts.get("already").copied().unwrap_or(0),
+            "stay": counts.get("stay").copied().unwrap_or(0),
+        });
+        source_payloads.push(json!({
+            "source_id": source_id,
+            "source_name": source_name,
+            "status": "ok",
+            "counts": counts_json,
+            "rows_truncated": rows_truncated,
+            "rows_remaining": source_non_stay.saturating_sub(rows.len()),
+            "rows": rows,
+        }));
+    }
+
+    Ok(Json(json!({
+        "total": total_non_stay,
+        "rows_total": total_non_stay,
+        "warnings": warnings,
+        "ignored_sources": ignored,
+        "sources": source_payloads,
+    })))
 }

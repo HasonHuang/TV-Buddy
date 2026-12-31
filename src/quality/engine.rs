@@ -203,6 +203,19 @@ pub fn due_targets(
                     cid: channel.id.clone(),
                     name: channel.name.clone(),
                     target_group: group.name.clone(),
+                    source_name: channel.source_name.clone(),
+                    source_group: channel
+                        .extra
+                        .get("group_title")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    tvg_id: channel
+                        .extra
+                        .get("tvg_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     url: channel.url.clone(),
                     existing_url: None,
                     headers: candidate_headers(group, channel),
@@ -855,6 +868,9 @@ fn result_for(
         source_generation: 0,
         attempts: 0,
         guard_scope: "source".into(),
+        source_name: candidate.source_name.clone(),
+        source_group: candidate.source_group.clone(),
+        tvg_id: candidate.tvg_id.clone(),
     }
 }
 
@@ -887,6 +903,9 @@ mod tests {
             cid: "c".into(),
             name: "c".into(),
             target_group: "组".into(),
+            source_name: String::new(),
+            source_group: String::new(),
+            tvg_id: String::new(),
             url: "http://up/live.m3u8".into(),
             existing_url: None,
             headers: Vec::new(),

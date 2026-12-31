@@ -40,7 +40,7 @@ fn looks_like_m3u(text: &str) -> bool {
 /// 解析 TXT（tvlist）正文。
 ///
 /// 分组行形如 `分组名,#genre#`。频道行形如 `频道名,地址`。
-/// 地址可用 `#` 分隔多个。格式不符的行丢弃。
+/// 地址可用 `#` 分隔多个。仅当 `#` 后是带协议前缀的新地址时拆分，保留 URL 片段。格式不符的行丢弃。
 pub fn parse_tvlist(text: &str) -> Vec<Entry> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut entries = Vec::new();
@@ -66,7 +66,7 @@ pub fn parse_tvlist(text: &str) -> Vec<Entry> {
         if name.is_empty() {
             continue;
         }
-        for address in right.split('#').map(str::trim) {
+        for address in split_tvlist_addresses(right) {
             if !looks_like_url(address) {
                 continue;
             }
@@ -83,6 +83,34 @@ pub fn parse_tvlist(text: &str) -> Vec<Entry> {
 
 fn looks_like_url(value: &str) -> bool {
     !value.is_empty() && value.contains("://") && !value.chars().any(char::is_whitespace)
+}
+
+/// 按「`#` 后紧跟新的 URL 协议前缀」拆分 TXT 多地址，保留普通 URL 片段。
+fn split_tvlist_addresses(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, ch) in value.char_indices() {
+        if ch != '#' {
+            continue;
+        }
+        let rest = value[index + 1..].trim_start();
+        if looks_like_url_prefix(rest) {
+            parts.push(value[start..index].trim());
+            start = index + 1;
+        }
+    }
+    parts.push(value[start..].trim());
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+fn looks_like_url_prefix(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
 }
 
 /// 解析 M3U 正文。没有地址行的条目丢弃。
@@ -345,6 +373,18 @@ CCTV-2,http://up/2.m3u8#http://up/3.m3u8\n\
         assert_eq!(entries[1].url, "http://up/1.m3u8");
         assert_eq!(entries[2].url, "http://up/2.m3u8");
         assert_eq!(entries[3].url, "http://up/3.m3u8");
+    }
+
+    #[test]
+    fn parse_tvlist_preserves_url_fragment() {
+        let entries = parse_tvlist(
+            "CCTV-1,http://up/1.m3u8#token\n\
+             CCTV-2,http://up/2.m3u8#frag#http://up/3.m3u8\n",
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].url, "http://up/1.m3u8#token");
+        assert_eq!(entries[1].url, "http://up/2.m3u8#frag");
+        assert_eq!(entries[2].url, "http://up/3.m3u8");
     }
 
     #[test]

@@ -231,6 +231,9 @@ impl Config {
         for rule in &mut self.playlist.name_rules {
             rule.normalize();
         }
+        for rule in &mut self.playlist.group_matches {
+            rule.normalize();
+        }
         self.playlist.sync_daily_times =
             normalize_daily_times(std::mem::take(&mut self.playlist.sync_daily_times));
         strip_legacy(&mut self.playlist.extra, &["sync_daily_at"]);
@@ -1547,6 +1550,8 @@ pub struct PlaylistCfg {
     /// 全局频道改名规则。源级未命中时按序首条命中。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub name_rules: Vec<NameRule>,
+    /// 全局频道匹配规则。按顺序首条命中生效。空列表仍写出。
+    pub group_matches: Vec<GroupMatchRule>,
     /// 自动同步总开关。手动触发不受限。
     pub sync_enabled: bool,
     /// 全局默认调度：`interval` 或 `daily`。
@@ -1580,6 +1585,7 @@ impl Default for PlaylistCfg {
             merge_position: "bottom".into(),
             global_exclude: Vec::new(),
             name_rules: Vec::new(),
+            group_matches: Vec::new(),
             sync_enabled: true,
             sync_schedule: "interval".into(),
             sync_interval_secs: 21600,
@@ -1810,6 +1816,79 @@ impl<'de> Deserialize<'de> for NameRule {
 
         deserializer.deserialize_map(NameRuleVisitor)
     }
+}
+
+/// 全局频道匹配规则。按顺序首条命中生效。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GroupMatchRule {
+    /// 规则稳定键。
+    pub id: String,
+    /// 关闭后保留规则，不参与匹配。
+    pub enabled: bool,
+    /// `all`：全部已启用托管源。`selected`：只匹配 `sources`。
+    pub source_scope: String,
+    /// `source_scope = selected` 时的源 id 列表。
+    pub sources: Vec<String>,
+    /// 目标手工分组 id。
+    pub target_group: String,
+    /// 命中的匹配模式。至少一条。
+    pub include: Vec<String>,
+    /// 跳过的匹配模式。命中任意一条时跳过本规则。
+    pub exclude: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for GroupMatchRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            source_scope: "all".into(),
+            sources: Vec::new(),
+            target_group: String::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            extra: Extra::new(),
+        }
+    }
+}
+
+impl GroupMatchRule {
+    /// 清理首尾空白并去重。不删除控制字符，交给校验拒绝。
+    pub fn normalize(&mut self) {
+        self.id = self.id.trim().to_string();
+        self.source_scope = self.source_scope.trim().to_lowercase();
+        self.sources = normalize_list(std::mem::take(&mut self.sources));
+        self.target_group = self.target_group.trim().to_string();
+        self.include = normalize_list(std::mem::take(&mut self.include));
+        self.exclude = normalize_list(std::mem::take(&mut self.exclude));
+    }
+
+    /// 规则是否对指定源生效（不检查目标分组）。
+    pub fn matches_source(&self, source: &PlaylistSource) -> bool {
+        if !self.enabled || source.mode != "sync" || !source.enabled {
+            return false;
+        }
+        match self.source_scope.as_str() {
+            "all" => true,
+            "selected" => self.sources.iter().any(|id| id == &source.id),
+            _ => false,
+        }
+    }
+}
+
+fn normalize_list(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.trim().to_string();
+        if value.is_empty() || out.contains(&value) {
+            continue;
+        }
+        out.push(value);
+    }
+    out
 }
 
 /// 频道单独目标分组。

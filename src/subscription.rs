@@ -66,6 +66,9 @@ pub struct PlannedChannel {
     pub rule_key: String,
     /// 是否从输出播放列表/EPG 隐藏。频道仍是计划成员。
     pub output_hidden: bool,
+    /// 命中的全局频道匹配规则 id。空表示不是规则命中。
+    #[serde(default)]
+    pub match_rule: String,
     pub url: String,
     /// 上游原分组名。写入 `group_title`，用于显示。
     pub source_group: String,
@@ -132,6 +135,8 @@ pub struct ApplyStats {
     pub groups: usize,
     /// 同步键迁移：`(旧 source_key, 新 source_key)`。结果行需要跟着迁移。
     pub migrations: Vec<(String, String)>,
+    /// 应用后本源的频道位置：`(source_key, gid, cid, 分组名)`。
+    pub locations: Vec<(String, String, String, String)>,
 }
 
 /// 同步保持的现有频道身份。
@@ -190,6 +195,8 @@ pub struct AppliedTargets {
     pub new_key: String,
     /// `(旧 source_key, 新 source_key)`。
     pub migrations: Vec<(String, String)>,
+    /// 未应用原因。空表示没有额外说明。
+    pub reason: String,
 }
 
 /// 预检差异。只读，不写配置。
@@ -261,6 +268,23 @@ pub fn preview_source(config: &Config, source: &PlaylistSource) -> PreviewSource
             .groups
             .iter()
             .map(|group| (group.id.clone(), group.name.clone()))
+            .collect(),
+        manual_groups: config
+            .groups
+            .iter()
+            .filter(|group| group.origin != "sync")
+            .map(|group| (group.id.clone(), group.name.clone()))
+            .collect(),
+        source_id: source.id.clone(),
+        source_mode: source.mode.clone(),
+        source_enabled: source.enabled,
+        global_group_matches: config.playlist.group_matches.clone(),
+        fixed_keys: config
+            .groups
+            .iter()
+            .flat_map(|group| group.channels.iter())
+            .filter(|channel| channel.source_id == source.id && !channel.sync_follow)
+            .map(crate::naming::channel_rule_key)
             .collect(),
     }
 }
@@ -447,9 +471,20 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
                     name,
                 )
             }
-            _ => (group_merge_id, group_identity, group_display),
+            _ => match &item.global_match {
+                Some(hit) => (
+                    hit.target_group.clone(),
+                    format!("mgid:{}", hit.target_group),
+                    hit.target_name.clone(),
+                ),
+                None => (group_merge_id, group_identity, group_display),
+            },
         };
-        let name = format!("{prefix}{display_group}");
+        let name = if target.starts_with("mgid:") {
+            display_group.clone()
+        } else {
+            format!("{prefix}{display_group}")
+        };
         match groups.iter_mut().find(|group| group.target == target) {
             Some(group) => group.count += 1,
             None => groups.push(PlannedGroup {
@@ -485,6 +520,11 @@ pub fn plan(config: &Config, source: &PlaylistSource, entries: &[Entry]) -> Plan
             source_name,
             rule_key,
             output_hidden: item.output_hidden,
+            match_rule: item
+                .global_match
+                .as_ref()
+                .map(|hit| hit.rule_id.clone())
+                .unwrap_or_default(),
             url,
             source_group: item.original.clone(),
             target,
@@ -516,6 +556,16 @@ pub(crate) fn find_target_group(
     source: &PlaylistSource,
     planned: &PlannedGroup,
 ) -> Option<usize> {
+    // 全局匹配目标只按手工分组 id 精确查找，禁止标记回退。
+    if planned.target.starts_with("mgid:") {
+        let id = planned.merge_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        return groups
+            .iter()
+            .position(|group| group.id == id && group.origin != "sync");
+    }
     let explicit = !planned.merge_id.is_empty();
     if explicit {
         let by_id = groups.iter().position(|g| g.id == planned.merge_id);
@@ -570,6 +620,9 @@ fn ensure_target_group(
             (groups[idx].id.clone(), false)
         }
         None => {
+            if planned.target.starts_with("mgid:") {
+                return (String::new(), false);
+            }
             let mut group = Group {
                 id: unique_group_id(groups, &name),
                 name,
@@ -775,6 +828,9 @@ pub fn apply(
             });
         let dash = sample.map(|channel| channel.dash).unwrap_or(false);
         let (id, created) = ensure_target_group(&mut groups, source, &playlist, planned, dash);
+        if id.is_empty() {
+            continue;
+        }
         if created {
             stats.groups_created += 1;
         }
@@ -833,6 +889,7 @@ pub fn apply(
             if channel.sync_follow {
                 remove_keys.insert(channel.source_key.clone());
             } else {
+                channel.extra.remove("match_rule");
                 stats.skipped_removals += 1;
             }
             continue;
@@ -851,10 +908,22 @@ pub fn apply(
         if let Some(migration) = migrate_source_key(channel, &planned_key) {
             stats.migrations.push(migration);
         }
+        let wanted = target_index.get(&planned.target).copied();
         if !channel.sync_follow {
+            // 固定频道不移动。规则不再命中或目标已变时清除来源标记。
+            if planned.match_rule.trim().is_empty() || wanted != Some(gidx) {
+                channel.extra.remove("match_rule");
+            } else {
+                set_extra(channel, "match_rule", Some(planned.match_rule.as_str()));
+            }
             continue;
         }
-        let wanted = target_index.get(&planned.target).copied().unwrap_or(gidx);
+        if wanted.is_none() && planned.target.starts_with("mgid:") {
+            // 目标分组缺失：保持频道原地，等下一次同步恢复。
+            channel.extra.remove("match_rule");
+            continue;
+        }
+        let wanted = wanted.unwrap_or(gidx);
         if wanted != gidx {
             move_keys.insert(planned_key);
         } else if update_fields(source, channel, planned) {
@@ -889,6 +958,10 @@ pub fn apply(
             };
             let planned = &plan.channels[pidx];
             let Some(&gidx) = target_index.get(&planned.target) else {
+                if planned.target.starts_with("mgid:") {
+                    // 全局匹配目标丢失：本候选作废，等待下一次同步恢复。
+                    continue;
+                }
                 // 目标分组丢失：放回最后一个分组，避免丢数据。
                 let mut channel = channel;
                 update_fields(source, &mut channel, planned);
@@ -969,6 +1042,23 @@ pub fn apply(
         }
     }
 
+    stats.locations = groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .channels
+                .iter()
+                .filter(|channel| channel.source_id == source.id && !channel.source_key.is_empty())
+                .map(move |channel| {
+                    (
+                        channel.source_key.clone(),
+                        group.id.clone(),
+                        channel.id.clone(),
+                        group.name.clone(),
+                    )
+                })
+        })
+        .collect();
     stats.channels = groups
         .iter()
         .flat_map(|group| group.channels.iter())
@@ -985,11 +1075,14 @@ pub fn apply(
 
 /// 旧频道所属分组的替换定位键。无法确认时返回 `None`。
 fn replacement_group_key(
+    config: &Config,
     group: &Group,
     source: &PlaylistSource,
     channel: &Channel,
 ) -> Option<String> {
-    let explicit = !group.id.is_empty() && source.references_group_id(&group.id);
+    let explicit = !group.id.is_empty()
+        && (source.references_group_id(&group.id)
+            || crate::quality::identity::rule_targets_group(config, source, &group.id));
     if explicit {
         return Some(format!("gid:{}", group.id));
     }
@@ -1069,7 +1162,7 @@ pub fn match_replacements(
             if channel.source_id != source.id || channel.source_key.is_empty() {
                 continue;
             }
-            let group_key = replacement_group_key(group, source, channel);
+            let group_key = replacement_group_key(config, group, source, channel);
             let ordinal = match group_key.as_ref() {
                 Some(key) => {
                     let count = group_counts.entry(key.clone()).or_insert(0);
@@ -1590,6 +1683,24 @@ pub fn remove_source_channel(config: &mut Config, source_id: &str, gid: &str, ci
     true
 }
 
+/// 同一地址是否已被其他可见频道占用。
+fn visible_url_conflict(config: &Config, source_id: &str, source_key: &str, url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let index = crate::naming::OutputIndex::new(config);
+    config
+        .groups
+        .iter()
+        .flat_map(|group| group.channels.iter())
+        .any(|channel| {
+            channel.url.trim() == url
+                && !(channel.source_id == source_id && channel.source_key == source_key)
+                && !index.hidden(channel)
+        })
+}
+
 /// 应用通过判定的新候选。创建目标分组并回填 `gid/cid`。
 pub fn apply_new_candidate(
     config: &mut Config,
@@ -1606,8 +1717,22 @@ pub fn apply_new_candidate(
     if exists {
         return Ok(AppliedTargets::default());
     }
+    if group.target.starts_with("mgid:")
+        && visible_url_conflict(config, &source.id, &channel.key, &channel.url)
+    {
+        return Ok(AppliedTargets {
+            reason: "url_duplicate".into(),
+            ..AppliedTargets::default()
+        });
+    }
     let playlist = config.playlist.clone();
     let (gid, _) = ensure_target_group(&mut config.groups, source, &playlist, group, channel.dash);
+    if gid.is_empty() {
+        return Ok(AppliedTargets {
+            reason: "target_missing".into(),
+            ..AppliedTargets::default()
+        });
+    }
     let Some(gidx) = config.groups.iter().position(|item| item.id == gid) else {
         bail!("目标分组不存在");
     };
@@ -1621,6 +1746,7 @@ pub fn apply_new_candidate(
         cid,
         new_key: channel.key.clone(),
         migrations: Vec::new(),
+        reason: String::new(),
     })
 }
 
@@ -1645,9 +1771,23 @@ pub fn apply_url_change(
     };
     let old_gid = config.groups[old_gidx].id.clone();
     let old_marker = sync_marker(&config.groups[old_gidx], SYNC_TARGET_KEY).to_string();
+    if group.target.starts_with("mgid:")
+        && visible_url_conflict(config, &source.id, existing_key, &channel.url)
+    {
+        return Ok(AppliedTargets {
+            reason: "url_duplicate".into(),
+            ..AppliedTargets::default()
+        });
+    }
     let playlist = config.playlist.clone();
     let (target_gid, _) =
         ensure_target_group(&mut config.groups, source, &playlist, group, channel.dash);
+    if target_gid.is_empty() {
+        return Ok(AppliedTargets {
+            reason: "target_missing".into(),
+            ..AppliedTargets::default()
+        });
+    }
     let mut migrations = Vec::new();
     let (gid, cid) = if old_gid == target_gid {
         let mut result = None;
@@ -1700,6 +1840,7 @@ pub fn apply_url_change(
         cid,
         new_key: channel.key.clone(),
         migrations,
+        reason: String::new(),
     })
 }
 
@@ -2341,6 +2482,12 @@ fn sync_commit(
             tracing::warn!(source = id, %error, "迁移结果失败");
         }
     }
+    if let Err(error) = state
+        .quality_store
+        .update_sync_locations(id, &outcome.stats.locations)
+    {
+        tracing::warn!(source = id, %error, "更新结果位置失败");
+    }
     // 提交后仍持 admission_lock：替换或取消该源槽的任务。
     if outcome.pending_count > 0 {
         let task = Task::admission_sync(
@@ -2879,6 +3026,12 @@ pub async fn sync_locked(
             tracing::warn!(source = id, %error, "迁移结果失败");
         }
     }
+    if let Err(error) = state
+        .quality_store
+        .update_sync_locations(id, &stats.locations)
+    {
+        tracing::warn!(source = id, %error, "更新结果位置失败");
+    }
     let shrink_permille = if existing == 0 {
         0
     } else {
@@ -3165,6 +3318,7 @@ pub fn detach_source(config: &mut Config, id: &str) -> usize {
                 channel.source_id.clear();
                 channel.source_key.clear();
                 channel.sync_follow = true;
+                channel.extra.remove("match_rule");
                 channel.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
                 count += 1;
             }
@@ -3194,6 +3348,7 @@ pub fn detach_channel(config: &mut Config, gid: &str, cid: &str) -> bool {
             channel.source_id.clear();
             channel.source_key.clear();
             channel.sync_follow = true;
+            channel.extra.remove("match_rule");
             channel.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
             found = true;
         }
@@ -3238,6 +3393,7 @@ pub fn detach_group(config: &mut Config, gid: &str) -> bool {
         channel.source_id.clear();
         channel.source_key.clear();
         channel.sync_follow = true;
+        channel.extra.remove("match_rule");
         channel.set_mode_source(crate::config::model::MODE_SOURCE_MANUAL);
     }
     true
@@ -3801,6 +3957,7 @@ fn write_upstream(channel: &mut Channel, planned: &PlannedChannel) {
     set_extra(channel, "tvg_name", planned.tvg_name.as_deref());
     set_extra(channel, "tvg_logo", planned.tvg_logo.as_deref());
     set_extra(channel, "group_title", Some(planned.source_group.as_str()));
+    set_extra(channel, "match_rule", Some(planned.match_rule.as_str()));
 }
 
 fn set_extra(channel: &mut Channel, key: &str, value: Option<&str>) {
@@ -3844,6 +4001,7 @@ fn same_upstream(channel: &Channel, planned: &PlannedChannel) -> bool {
         && extra_str(channel, "tvg_name") == planned.tvg_name.as_deref().unwrap_or("")
         && extra_str(channel, "tvg_logo") == planned.tvg_logo.as_deref().unwrap_or("")
         && extra_str(channel, "group_title") == planned.source_group
+        && extra_str(channel, "match_rule") == planned.match_rule.trim()
 }
 
 fn now_secs() -> u64 {
@@ -4999,8 +5157,16 @@ mod tests {
         let source = source();
         let entries = urls(&[("c1", "央视", "http://up/c1.m3u8")]);
         run(&mut config, &source, &entries);
+        config.groups[0].channels[0].extra.insert(
+            "match_rule".into(),
+            serde_json::Value::String("gm-1".into()),
+        );
         let count = detach_source(&mut config, "s1");
         assert_eq!(count, 1);
+        assert!(config.groups[0].channels[0]
+            .extra
+            .get("match_rule")
+            .is_none());
         assert_eq!(config.groups.len(), 1);
         assert_eq!(config.groups[0].origin, "manual");
         assert_eq!(config.groups[0].channels.len(), 1);
@@ -7955,8 +8121,271 @@ mod tests {
             ..Channel::default()
         };
         assert_eq!(
-            replacement_group_key(&group, &source, &channel).as_deref(),
+            replacement_group_key(&config_with_source(), &group, &source, &channel).as_deref(),
             Some("gid:g-manual")
         );
+    }
+
+    fn global_rule(
+        id: &str,
+        target: &str,
+        include: &[&str],
+    ) -> crate::config::model::GroupMatchRule {
+        crate::config::model::GroupMatchRule {
+            id: id.into(),
+            enabled: true,
+            source_scope: "all".into(),
+            sources: Vec::new(),
+            target_group: target.into(),
+            include: include.iter().map(|item| item.to_string()).collect(),
+            exclude: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    fn config_with_health_group() -> Config {
+        let mut config = config_with_source();
+        config.groups.push(Group {
+            id: "health".into(),
+            name: "卫生频道".into(),
+            origin: "manual".into(),
+            ..Group::default()
+        });
+        config
+    }
+
+    #[test]
+    fn global_match_moves_channel_to_manual_group() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let source = source();
+        let entries = urls(&[
+            ("某卫生频道", "卫视频道", "http://up/h.m3u8"),
+            ("北京卫视", "卫视频道", "http://up/b.m3u8"),
+        ]);
+        let plan = plan(&config, &source, &entries);
+        let hit = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "某卫生频道")
+            .unwrap();
+        assert_eq!(hit.target, "mgid:health");
+        assert_eq!(hit.match_rule, "gm-1");
+        let group = plan
+            .groups
+            .iter()
+            .find(|item| item.target == "mgid:health")
+            .unwrap();
+        assert_eq!(group.name, "卫生频道");
+
+        run(&mut config, &source, &entries);
+        let health = config.group("health").unwrap();
+        assert_eq!(health.name, "卫生频道");
+        assert_eq!(health.channels.len(), 1);
+        assert_eq!(health.channels[0].name, "某卫生频道");
+        assert_eq!(
+            health.channels[0]
+                .extra
+                .get("match_rule")
+                .and_then(Value::as_str),
+            Some("gm-1")
+        );
+        assert!(config.groups.iter().any(|group| group.name == "卫视频道"));
+    }
+
+    #[test]
+    fn global_match_priority_and_scope() {
+        let mut config = config_with_health_group();
+        let mut first = global_rule("gm-1", "health", &["卫生"]);
+        first.exclude.push("*回放*".into());
+        config.playlist.group_matches.push(first);
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-2", "health", &["卫生"]));
+        let mut other = global_rule("gm-3", "health", &["北京"]);
+        other.source_scope = "selected".into();
+        other.sources.push("other".into());
+        config.playlist.group_matches.push(other);
+        let source = source();
+        let entries = urls(&[
+            ("卫生回放", "卫视频道", "http://up/r.m3u8"),
+            ("北京卫视", "卫视频道", "http://up/b.m3u8"),
+        ]);
+        let plan = plan(&config, &source, &entries);
+        let replay = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "卫生回放")
+            .unwrap();
+        assert_eq!(replay.match_rule, "gm-2", "第一条排除后命中下一条");
+        let beijing = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "北京卫视")
+            .unwrap();
+        assert_eq!(beijing.match_rule, "", "源范围不匹配时规则不生效");
+    }
+
+    #[test]
+    fn global_match_skips_missing_or_sync_target() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "missing", &["卫生"]));
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-2", "health", &["卫生"]));
+        let source = source();
+        let entries = urls(&[("某卫生频道", "卫视频道", "http://up/h.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        let hit = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "某卫生频道")
+            .unwrap();
+        assert_eq!(hit.match_rule, "gm-2");
+    }
+
+    #[test]
+    fn channel_target_wins_over_global_match() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let mut source = source();
+        let entries = urls(&[("某卫生频道", "卫视频道", "http://up/h.m3u8")]);
+        set_channel_target(&mut source, &entries[0], "卫视频道", "new", "专题");
+        let plan = plan(&config, &source, &entries);
+        let item = plan
+            .channels
+            .iter()
+            .find(|item| item.name == "某卫生频道")
+            .unwrap();
+        assert!(item.target.starts_with("new:"));
+        assert_eq!(item.match_rule, "");
+    }
+
+    #[test]
+    fn global_match_bypasses_group_drop_but_not_source_filter() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let mut source = source();
+        source.unlisted_groups = "drop".into();
+        source.exclude = vec!["*回放*".into()];
+        let entries = urls(&[
+            ("某卫生频道", "卫视频道", "http://up/h.m3u8"),
+            ("某卫生回放", "卫视频道", "http://up/r.m3u8"),
+        ]);
+        let plan = plan(&config, &source, &entries);
+        assert!(plan
+            .channels
+            .iter()
+            .any(|item| item.name == "某卫生频道" && item.target == "mgid:health"));
+        assert!(!plan.channels.iter().any(|item| item.name == "某卫生回放"));
+    }
+
+    #[test]
+    fn global_match_group_filter_uses_original_group() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let mut source = source();
+        source.exclude = vec!["group:卫生频道".into()];
+        let entries = urls(&[("某卫生频道", "卫视频道", "http://up/h.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        assert!(plan.channels.iter().any(|item| item.name == "某卫生频道"));
+    }
+
+    #[test]
+    fn fixed_channel_skips_global_rule_in_preview() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let source = source();
+        let entries = urls(&[("某卫生频道", "卫视频道", "http://up/h.m3u8")]);
+        let mut ps = preview_source(&config, &source);
+        let key = crate::naming::RefParts::from_entry(&entries[0], "卫视频道").key;
+        ps.fixed_keys.insert(key);
+        let detailed = subs::select_detailed(&entries, &ps, &[]);
+        let row = &detailed.rows[0];
+        assert!(row.global_match.is_none());
+        assert!(row.fixed_rule_match.is_some());
+        assert_eq!(row.group.as_deref(), Some("卫视频道"));
+    }
+
+    #[test]
+    fn plan_hash_changes_when_rule_target_access_changes() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let source = source();
+        let before = crate::quality::identity::plan_hash(&config, &source);
+        config
+            .groups
+            .iter_mut()
+            .find(|group| group.id == "health")
+            .unwrap()
+            .access = "archived".into();
+        assert_ne!(
+            crate::quality::identity::plan_hash(&config, &source),
+            before
+        );
+    }
+
+    #[test]
+    fn global_rule_new_candidate_rejects_duplicate_url() {
+        let mut config = config_with_health_group();
+        config
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        let source = source();
+        let entries = urls(&[("某卫生频道", "卫视频道", "http://up/h.m3u8")]);
+        let plan = plan(&config, &source, &entries);
+        let channel = &plan.channels[0];
+        let group = plan
+            .groups
+            .iter()
+            .find(|item| item.target == "mgid:health")
+            .unwrap();
+        // 先放入一条其他源的同地址可见频道。
+        config.groups[0].channels.push(Channel {
+            id: "other".into(),
+            url: "http://up/h.m3u8".into(),
+            source_id: "s2".into(),
+            ..Channel::default()
+        });
+        let applied = apply_new_candidate(&mut config, &source, channel, group).unwrap();
+        assert!(!applied.applied);
+        assert_eq!(applied.reason, "url_duplicate");
+    }
+
+    #[test]
+    fn plan_hash_changes_with_applicable_global_rule() {
+        let config = config_with_health_group();
+        let source = source();
+        let base = crate::quality::identity::plan_hash(&config, &source);
+        let mut changed = config.clone();
+        changed
+            .playlist
+            .group_matches
+            .push(global_rule("gm-1", "health", &["卫生"]));
+        assert_ne!(crate::quality::identity::plan_hash(&changed, &source), base);
     }
 }

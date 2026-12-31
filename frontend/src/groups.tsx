@@ -98,6 +98,8 @@ export type Group = {
   channels?: Channel[];
   /** 排序视图。只保存名称项与区，不改变基础频道顺序。 */
   sort_view?: SortView | null;
+  /** 引用这个分组作为目标的全局频道匹配规则数。 */
+  match_rule_refs?: number;
   [key: string]: unknown;
 };
 
@@ -159,6 +161,8 @@ export type GroupSummary = {
   source_id?: string;
   source_group?: string;
   sort_view?: SortView | null;
+  /** 引用这个分组作为目标的全局频道匹配规则数。 */
+  match_rule_refs?: number;
   channel_total: number;
   quality_summary: {
     tested: number;
@@ -826,6 +830,7 @@ export function GroupsPage({
       cid?: string;
       label: string;
       synced?: boolean;
+      refs?: number;
     } | null
   >(null);
   const [importing, setImporting] = useState<{ kind: 'json' | 'm3u'; force: boolean } | null>(null);
@@ -2102,6 +2107,10 @@ export function GroupsPage({
     setSearchCollapsed([]);
   };
   const selectedLooseChannels = selectedChannels.filter((item) => !selected.includes(item.gid));
+  const batchRuleRefs = selected.reduce(
+    (sum, id) => sum + (groups.find((group) => group.id === id)?.match_rule_refs ?? 0),
+    0,
+  );
   const selectionText = [
     selected.length > 0 ? `${selected.length} 个分组` : '',
     selectedChannels.length > 0 ? `${selectedChannels.length} 个频道` : '',
@@ -2674,6 +2683,7 @@ export function GroupsPage({
                           kind: 'group',
                           gid: group.id,
                           label: group.name || group.id,
+                          refs: group.match_rule_refs ?? 0,
                         })
                       }
                     >
@@ -3874,13 +3884,17 @@ export function GroupsPage({
       {confirmBatch ? (
         <Confirm
           title="批量删除选中项？"
-          text={
+          text={`${
             selected.length > 0 && selectedLooseChannels.length > 0
               ? `将删除选中的 ${selected.length} 个分组及其全部频道，以及 ${selectedLooseChannels.length} 个其他频道。这个操作不能撤销。`
               : selected.length > 0
                 ? `将删除选中的 ${selected.length} 个分组及其全部频道。这个操作不能撤销。`
                 : `将删除选中的 ${selectedLooseChannels.length} 个频道。这个操作不能撤销。`
-          }
+          }${
+            batchRuleRefs > 0
+              ? `有 ${batchRuleRefs} 条全局频道匹配规则使用选中的分组作为目标。删除分组后，系统停用这些规则。`
+              : ''
+          }`}
           confirmText="删除选中项"
           onCancel={() => setConfirmBatch(false)}
           onConfirm={() => {
@@ -3894,9 +3908,15 @@ export function GroupsPage({
         <Confirm
           title={removing.kind === 'group' ? '删除分组' : '删除频道'}
           text={
-            removing.synced
-              ? `确认删除「${removing.label}」？此操作不可撤销。这个频道来自订阅源，删除后会加入排除列表，下次同步不会恢复。`
-              : `确认删除「${removing.label}」？此操作不可撤销。`
+            removing.kind === 'group'
+              ? `确认删除「${removing.label}」？此操作不可撤销。${
+                  (removing.refs ?? 0) > 0
+                    ? `有 ${removing.refs} 条全局频道匹配规则使用这个分组作为目标。删除分组后，系统停用这些规则。`
+                    : ''
+                }`
+              : removing.synced
+                ? `确认删除「${removing.label}」？此操作不可撤销。这个频道来自订阅源，删除后会加入排除列表，下次同步不会恢复。`
+                : `确认删除「${removing.label}」？此操作不可撤销。`
           }
           onCancel={() => setRemoving(null)}
           onConfirm={() => void doRemove()}

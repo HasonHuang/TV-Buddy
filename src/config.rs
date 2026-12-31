@@ -300,6 +300,233 @@ fn parse_resolution_px(value: &str, label: &str) -> anyhow::Result<Option<u64>> 
 /// 校验订阅与同步设置。
 ///
 /// 只拦会破坏运行的值。调度值与抓取参数可以留空，留空表示继承。
+/// 全局频道匹配规则的常量。
+pub(crate) const MAX_GROUP_MATCH_RULES: usize = 64;
+const MAX_GROUP_MATCH_SOURCES: usize = 200;
+const MAX_GROUP_MATCH_PER_LIST: usize = 64;
+const MAX_GROUP_MATCH_TOTAL: usize = 2000;
+const MAX_GROUP_MATCH_PATTERN_BYTES: usize = 256;
+const MAX_GROUP_MATCH_ID_CHARS: usize = 64;
+
+/// 全局频道匹配规则的结构错误。带规则与字段定位。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupMatchIssue {
+    pub code: &'static str,
+    pub message: String,
+    pub rule_index: Option<usize>,
+    pub field: Option<&'static str>,
+    pub pattern_index: Option<usize>,
+}
+
+impl GroupMatchIssue {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "error": self.message,
+            "code": self.code,
+        });
+        if let Some(index) = self.rule_index {
+            body["rule_index"] = serde_json::json!(index);
+        }
+        if let Some(field) = self.field {
+            body["field"] = serde_json::json!(field);
+        }
+        if let Some(index) = self.pattern_index {
+            body["pattern_index"] = serde_json::json!(index);
+        }
+        body
+    }
+}
+
+/// 校验原始输入的字段、模式与配额，在归一前去重前拒绝超限输入。
+pub(crate) fn validate_group_matches_elements(
+    rules: &[crate::config::model::GroupMatchRule],
+) -> Result<(), GroupMatchIssue> {
+    validate_group_matches_inner(rules, true)
+}
+
+/// 校验全局频道匹配规则的结构与配额并返回定位信息。不校验引用存在性。
+pub(crate) fn validate_group_matches_detailed(
+    rules: &[crate::config::model::GroupMatchRule],
+) -> Result<(), GroupMatchIssue> {
+    validate_group_matches_inner(rules, true)
+}
+
+fn validate_group_matches_inner(
+    rules: &[crate::config::model::GroupMatchRule],
+    check_quota: bool,
+) -> Result<(), GroupMatchIssue> {
+    let err = |code: &'static str, message: String| GroupMatchIssue {
+        code,
+        message,
+        rule_index: None,
+        field: None,
+        pattern_index: None,
+    };
+    if check_quota && rules.len() > MAX_GROUP_MATCH_RULES {
+        return Err(err(
+            "group_match_invalid",
+            format!("全局频道匹配规则超过 {MAX_GROUP_MATCH_RULES} 条"),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut total_patterns = 0usize;
+    for (index, rule) in rules.iter().enumerate() {
+        let label = format!("第 {} 条规则", index + 1);
+        let rule_err = |code: &'static str,
+                        message: String,
+                        field: &'static str,
+                        pattern_index: Option<usize>| GroupMatchIssue {
+            code,
+            message,
+            rule_index: Some(index),
+            field: Some(field),
+            pattern_index,
+        };
+        if rule.id.is_empty()
+            || rule.id.len() > MAX_GROUP_MATCH_ID_CHARS
+            || !rule
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的 id 不合法"),
+                "id",
+                None,
+            ));
+        }
+        if !ids.insert(&rule.id) {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的 id 重复：{}", rule.id),
+                "id",
+                None,
+            ));
+        }
+        if rule.source_scope != "all" && rule.source_scope != "selected" {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的 source_scope 只能是 all 或 selected"),
+                "source_scope",
+                None,
+            ));
+        }
+        if rule.sources.len() > MAX_GROUP_MATCH_SOURCES {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的源超过 {MAX_GROUP_MATCH_SOURCES} 个"),
+                "sources",
+                None,
+            ));
+        }
+        for source_id in &rule.sources {
+            if source_id.trim().is_empty()
+                || source_id.trim().len() > 128
+                || source_id.chars().any(char::is_control)
+            {
+                return Err(rule_err(
+                    "group_match_invalid",
+                    format!("{label}的源 id 不合法"),
+                    "sources",
+                    None,
+                ));
+            }
+        }
+        if rule.target_group.trim().is_empty() {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的目标分组不能为空"),
+                "target_group",
+                None,
+            ));
+        }
+        if rule.target_group.trim().len() > 512 || rule.target_group.chars().any(char::is_control) {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的目标分组超过 512 字节或包含控制字符"),
+                "target_group",
+                None,
+            ));
+        }
+        if rule.include.is_empty() {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}至少需要一条匹配模式"),
+                "include",
+                None,
+            ));
+        }
+        if check_quota
+            && (rule.include.len() > MAX_GROUP_MATCH_PER_LIST
+                || rule.exclude.len() > MAX_GROUP_MATCH_PER_LIST)
+        {
+            return Err(rule_err(
+                "group_match_invalid",
+                format!("{label}的匹配模式超过 {MAX_GROUP_MATCH_PER_LIST} 条"),
+                if rule.include.len() > MAX_GROUP_MATCH_PER_LIST {
+                    "include"
+                } else {
+                    "exclude"
+                },
+                None,
+            ));
+        }
+        for (field, list) in [("include", &rule.include), ("exclude", &rule.exclude)] {
+            for (pattern_index, pattern) in list.iter().enumerate() {
+                let trimmed = pattern.trim();
+                if trimmed.is_empty() {
+                    return Err(rule_err(
+                        "group_match_invalid",
+                        format!("{label}的 {field} 第 {} 个匹配模式为空", pattern_index + 1),
+                        field,
+                        Some(pattern_index),
+                    ));
+                }
+                if trimmed.len() > MAX_GROUP_MATCH_PATTERN_BYTES {
+                    return Err(rule_err(
+                        "group_match_invalid",
+                        format!(
+                            "{label}的 {field} 第 {} 个匹配模式超过 {MAX_GROUP_MATCH_PATTERN_BYTES} 字节",
+                            pattern_index + 1
+                        ),
+                        field,
+                        Some(pattern_index),
+                    ));
+                }
+                if pattern.chars().any(char::is_control) {
+                    return Err(rule_err(
+                        "group_match_invalid",
+                        format!(
+                            "{label}的 {field} 第 {} 个匹配模式包含控制字符",
+                            pattern_index + 1
+                        ),
+                        field,
+                        Some(pattern_index),
+                    ));
+                }
+            }
+        }
+        if check_quota {
+            total_patterns += rule.include.len() + rule.exclude.len();
+        }
+    }
+    if check_quota && total_patterns > MAX_GROUP_MATCH_TOTAL {
+        return Err(err(
+            "group_match_invalid",
+            format!("全局频道匹配模式超过 {MAX_GROUP_MATCH_TOTAL} 条"),
+        ));
+    }
+    Ok(())
+}
+
+/// 校验全局频道匹配规则的结构。错误转成 anyhow 供配置校验使用。
+pub(crate) fn validate_group_matches(
+    rules: &[crate::config::model::GroupMatchRule],
+) -> anyhow::Result<()> {
+    validate_group_matches_detailed(rules).map_err(|issue| anyhow::anyhow!("{}", issue.message))
+}
+
 fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Result<()> {
     match playlist.sync_schedule.as_str() {
         "interval" | "daily" => {}
@@ -310,6 +537,7 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
         bail!("playlist.sync_interval_secs 必须在 300–2592000 之间");
     }
     crate::naming::validate_rules(&playlist.name_rules, "全局名称规则")?;
+    validate_group_matches(&playlist.group_matches)?;
     if playlist.sync_schedule == "daily" {
         if playlist.sync_daily_times.is_empty() {
             bail!("playlist.sync_daily_times 至少需要一个 HH:MM");
@@ -933,5 +1161,61 @@ mod tests {
         );
         config.quality.probe_cache_max_entries = 2048;
         assert!(crate::config::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn group_match_validation_checks_structure_not_references() {
+        use crate::config::model::GroupMatchRule;
+        let mut config = Config::default();
+        let mut rule = GroupMatchRule {
+            id: "gm-1".into(),
+            source_scope: "all".into(),
+            target_group: "missing".into(),
+            include: vec!["卫生".into()],
+            ..GroupMatchRule::default()
+        };
+        config.playlist.group_matches.push(rule.clone());
+        assert!(crate::config::validate(&config).is_ok(), "悬空引用允许保存");
+        assert!(rule.enabled, "缺省启用");
+
+        rule.include.clear();
+        config.playlist.group_matches[0] = rule.clone();
+        assert!(crate::config::validate(&config).is_err(), "空匹配列表拒绝");
+
+        rule.include = vec!["卫生".into()];
+        rule.id = "bad id".into();
+        config.playlist.group_matches[0] = rule.clone();
+        assert!(crate::config::validate(&config).is_err(), "非法 id 拒绝");
+
+        rule.id = "gm-1".into();
+        rule.include = vec!["卫生\u{0}".into()];
+        config.playlist.group_matches[0] = rule.clone();
+        assert!(crate::config::validate(&config).is_err(), "控制字符拒绝");
+
+        rule.include = vec!["卫生".into()];
+        config.playlist.group_matches.push(rule.clone());
+        assert!(crate::config::validate(&config).is_err(), "重复 id 拒绝");
+
+        config.playlist.group_matches = vec![GroupMatchRule {
+            id: "gm-1".into(),
+            source_scope: "all".into(),
+            target_group: "missing".into(),
+            include: vec!["卫生".into(); 65],
+            ..GroupMatchRule::default()
+        }];
+        let issue = crate::config::validate_group_matches_elements(&config.playlist.group_matches)
+            .expect_err("原始输入重复模式也计入配额");
+        assert_eq!(issue.field.as_deref(), Some("include"));
+        let mut normalized = config.playlist.group_matches.clone();
+        normalized[0].normalize();
+        assert!(
+            crate::config::validate_group_matches_detailed(&normalized).is_ok(),
+            "归一后去重不掩盖原始超限"
+        );
+
+        let json = serde_json::to_string(&crate::config::model::PlaylistCfg::default()).unwrap();
+        assert!(json.contains("\"group_matches\":[]"), "空列表仍写出");
+        let parsed: crate::config::model::PlaylistCfg = serde_json::from_str("{}").unwrap();
+        assert!(parsed.group_matches.is_empty());
     }
 }

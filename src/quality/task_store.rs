@@ -1473,6 +1473,7 @@ mod tests {
                 source_name: "源名".into(),
                 rule_key: "rule".into(),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: "http://up/live.m3u8".into(),
                 source_group: "体育".into(),
                 target: "group:体育".into(),

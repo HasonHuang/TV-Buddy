@@ -29,6 +29,10 @@ export function PatternListEditor({
   suggestionHint,
   hideHead = false,
   placeholder = '输入名称、前缀或通配符，回车添加',
+  error,
+  describedBy,
+  required,
+  noun = '规则',
 }: {
   label: string;
   hint?: string;
@@ -44,6 +48,13 @@ export function PatternListEditor({
   /** 外层已有标题时隐藏内部标题与计数。 */
   hideHead?: boolean;
   placeholder?: string;
+  /** 字段级错误。显示在下方并关联输入框。 */
+  error?: string;
+  /** 外部提示元素的 id，追加到 `aria-describedby`。 */
+  describedBy?: string;
+  required?: boolean;
+  /** 列表条目名称。默认「规则」。 */
+  noun?: string;
 }) {
   const id = useId();
   const listId = `${id}-list`;
@@ -121,7 +132,7 @@ export function PatternListEditor({
     onChange(next);
     setBulk(next.join('\n'));
     setBulkDirty(false);
-    setNotice(`已应用 ${next.length} 条${label}规则`);
+    setNotice(`已应用 ${next.length} 条${label}${noun}`);
     return true;
   };
 
@@ -140,7 +151,7 @@ export function PatternListEditor({
         </div>
       )}
       {hint ? <p className="hint">{hint}</p> : null}
-      <div className="pattern-chips" aria-label={`${label}规则`}>
+      <div className="pattern-chips" aria-label={`${label}${noun}`}>
         {value.map((pattern, index) => (
           <span className="pattern-chip" key={`${id}-${pattern}`}>
             <span className="pattern-text" dir="auto" title={pattern}>
@@ -149,8 +160,8 @@ export function PatternListEditor({
             <button
               type="button"
               className="pattern-chip-remove"
-              aria-label={`删除${label}规则 ${index + 1}：${pattern}`}
-              title={`删除${label}规则 ${index + 1}`}
+              aria-label={`移除${label}${noun} ${index + 1}：${pattern}`}
+              title={`移除这条${noun}`}
               disabled={disabled}
               onClick={() => {
                 onChange(value.filter((_, current) => current !== index));
@@ -162,7 +173,11 @@ export function PatternListEditor({
             </button>
           </span>
         ))}
-        {value.length === 0 ? <span className="muted">还没有规则。</span> : null}
+        {value.length === 0 ? (
+          <span className="muted">
+            {required ? `至少添加一条${noun}。` : `还没有${noun}。`}
+          </span>
+        ) : null}
       </div>
       <div className="pattern-add">
         <div className="pattern-suggest" ref={wrapRef}>
@@ -171,7 +186,9 @@ export function PatternListEditor({
             value={draft}
             disabled={disabled}
             placeholder={placeholder}
-            aria-label={`添加${label}规则`}
+            aria-label={`添加${label}${noun}`}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={[describedBy, error ? `${id}-error` : ''].filter(Boolean).join(' ') || undefined}
             aria-autocomplete={usableSuggestions.length > 0 ? 'list' : undefined}
             aria-expanded={usableSuggestions.length > 0 ? open : undefined}
             aria-controls={usableSuggestions.length > 0 ? listId : undefined}
@@ -264,12 +281,17 @@ export function PatternListEditor({
         </button>
       </div>
       {suggestionHint ? <p className="hint">{suggestionHint}</p> : null}
+      {error ? (
+        <p className="field-error" id={`${id}-error`} role="alert">
+          {error}
+        </p>
+      ) : null}
       <details className="pattern-bulk">
         <summary>批量编辑</summary>
-        <p className="hint">每行一条；失焦或点「应用批量规则」即生效。</p>
+        <p className="hint">每行一条；失焦或点「应用批量{noun}」即生效。</p>
         <textarea
           className="multiline"
-          aria-label={`${label}批量规则`}
+          aria-label={`${label}批量${noun}`}
           spellCheck={false}
           value={bulk}
           disabled={disabled}
@@ -289,7 +311,7 @@ export function PatternListEditor({
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => applyBulk()}
           >
-            应用批量规则
+            应用批量{noun}
           </button>
           {bulkDirty ? <span className="hint">有未应用的修改。</span> : null}
         </div>
