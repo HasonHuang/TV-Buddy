@@ -15,6 +15,8 @@ pub enum ApiError {
     Unauthorized(Value),
     Forbidden(String),
     BadRequest(String),
+    /// 带结构化字段的 400。
+    BadRequestJson(Value),
     /// M1 起使用（订阅与频道接口）。
     #[allow(dead_code)]
     NotFound(String),
@@ -32,6 +34,10 @@ pub enum ApiError {
 impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
+    }
+
+    pub fn bad_request_json(body: Value) -> Self {
+        Self::BadRequestJson(body)
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -76,6 +82,7 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized(body) => (StatusCode::UNAUTHORIZED, body),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, json!({ "error": message })),
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, json!({ "error": message })),
+            ApiError::BadRequestJson(body) => (StatusCode::BAD_REQUEST, body),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, json!({ "error": message })),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, json!({ "error": message })),
             ApiError::ConflictBody(body) => (StatusCode::CONFLICT, body),

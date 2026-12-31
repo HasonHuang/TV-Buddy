@@ -36,6 +36,7 @@ import { BulkTargetModal, ChannelTargetPopover } from './channel-target';
 import {
   channelFinalGroupOf,
   channelTargetFromRow,
+  channelTargetOf,
   hasNameOrAction,
   MAX_CHANNEL_OVERRIDES,
   MAX_CHANNEL_TARGET_GROUPS,
@@ -294,8 +295,11 @@ export function ChannelTable({
   const resolveExisting = (id: string) =>
     existingGroups.find((group) => group.id === id)?.name ?? '（目标分组已删除）';
   const unlistedDrop = unlistedModeOf(source) === 'drop';
-  const finalGroupFor = (row: PreviewChannel, override?: ChannelOverride) =>
-    channelFinalGroupOf(
+  const finalGroupFor = (row: PreviewChannel, override?: ChannelOverride) => {
+    const target =
+      override !== undefined ? channelTargetOf(override) : channelTargetFromRow(row.channel_target);
+    if (!target && row.global_match && !row.fixed) return row.global_match.target_name;
+    return channelFinalGroupOf(
       source,
       row.original_group,
       override,
@@ -303,13 +307,14 @@ export function ChannelTable({
       unlistedDrop,
       channelTargetFromRow(row.channel_target),
     );
+  };
 
   const filtered = useMemo(() => {
     const needle = keyword.trim().toLowerCase();
     return views.filter((view) => {
       if (filter !== 'all' && view.state !== filter) return false;
       if (onlyRenamed && !view.renamed) return false;
-      if (onlyTargeted && !view.target) return false;
+      if (onlyTargeted && !view.target && !view.row.global_match) return false;
       if (!needle) return true;
       const { row } = view;
       const finalGroup = finalGroupFor(row, view.override);
@@ -842,6 +847,14 @@ export function ChannelTable({
                           title="已单独设置目标分组，不随分组目标变化"
                         >
                           <Badge tone="info">改派</Badge>
+                        </span>
+                      ) : null}
+                      {!hasTarget && row.global_match && !row.fixed ? (
+                        <span
+                          className="channel-target-flag"
+                          title="全局频道匹配规则将这个频道改派到当前分组。下一次同步继续按规则处理。"
+                        >
+                          <Badge tone="info">全局规则 {row.global_match.rule_index + 1}</Badge>
                         </span>
                       ) : null}
                     </td>

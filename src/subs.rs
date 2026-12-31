@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::model::{ChannelGroupTarget, ChannelOverride, NameRule};
+use crate::config::model::{ChannelGroupTarget, ChannelOverride, GroupMatchRule, NameRule};
 use crate::m3u::Entry;
 use crate::naming::{Action, MatchedOverride, RefParts, Resolver, RuleScope};
 
@@ -38,6 +38,16 @@ pub struct PreviewSource {
     pub channel_overrides: BTreeMap<String, ChannelOverride>,
     /// 已有分组 id → 名称。服务端填充，用于解析 `existing` 频道目标。
     pub existing_groups: BTreeMap<String, String>,
+    /// 手工分组 id → 名称。全局频道匹配只允许手工分组。
+    pub manual_groups: BTreeMap<String, String>,
+    /// 当前源信息。服务端填充，用于判断全局规则是否生效。
+    pub source_id: String,
+    pub source_mode: String,
+    pub source_enabled: bool,
+    /// 全局频道匹配规则。服务端填充，客户端不能覆盖。
+    pub global_group_matches: Vec<GroupMatchRule>,
+    /// 已固定（`sync_follow=false`）频道的规则键。服务端填充。
+    pub fixed_keys: HashSet<String>,
 }
 
 impl PreviewSource {
@@ -47,6 +57,16 @@ impl PreviewSource {
             self.unlisted_groups = "keep".to_string();
         }
     }
+}
+
+/// 命中的全局频道匹配规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalMatch {
+    pub rule_id: String,
+    /// 规则在全局规则列表中的下标，0 起。
+    pub rule_index: usize,
+    pub target_group: String,
+    pub target_name: String,
 }
 
 /// 分组的最终目标类型。用于预检分组汇总。
@@ -309,6 +329,10 @@ pub struct PreviewRow {
     pub channel_target: Option<PreviewChannelTarget>,
     /// 命中的覆盖键。回退匹配时与行键不同。
     pub override_key: Option<String>,
+    /// 命中的全局频道匹配规则。未命中或未启用时为 `None`。
+    pub global_match: Option<GlobalMatch>,
+    /// 固定频道命中规则。只用于全局预览的固定计数，不参与最终目标。
+    pub fixed_rule_match: Option<GlobalMatch>,
 }
 
 /// 预检行上的频道单独目标。
@@ -356,6 +380,20 @@ pub struct GroupSummary {
     pub channel_targets: usize,
     /// 按目标显示名聚合的频道单独目标数。
     pub channel_target_groups: Vec<ChannelTargetCount>,
+    /// 命中全局匹配规则的频道数。
+    pub global_matches: usize,
+    /// 按目标分组聚合的全局匹配数。
+    pub global_match_groups: Vec<GlobalMatchCount>,
+}
+
+/// 按规则目标聚合的全局匹配数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalMatchCount {
+    pub rule_id: String,
+    pub rule_index: usize,
+    pub target_group: String,
+    pub target_name: String,
+    pub count: usize,
 }
 
 /// 单条名称规则的命中样例。
@@ -688,6 +726,8 @@ pub fn preview_with_scope(
                 ambiguous: 0,
                 channel_targets: 0,
                 channel_target_groups: Vec::new(),
+                global_matches: 0,
+                global_match_groups: Vec::new(),
             }
         });
         summary.total += 1;
@@ -742,6 +782,22 @@ pub fn preview_with_scope(
                 });
             }
         }
+        if let Some(hit) = &row.global_match {
+            summary.global_matches += 1;
+            if let Some(count) = summary.global_match_groups.iter_mut().find(|count| {
+                count.rule_id == hit.rule_id && count.target_group == hit.target_group
+            }) {
+                count.count += 1;
+            } else {
+                summary.global_match_groups.push(GlobalMatchCount {
+                    rule_id: hit.rule_id.clone(),
+                    rule_index: hit.rule_index,
+                    target_group: hit.target_group.clone(),
+                    target_name: hit.target_name.clone(),
+                    count: 1,
+                });
+            }
+        }
 
         if in_scope && row_limit > 0 && rows.len() < row_limit {
             rows.push(PreviewRow {
@@ -777,6 +833,8 @@ pub fn preview_with_scope(
                         value: target.value.clone(),
                     }),
                 override_key: row.matched_key.clone(),
+                global_match: row.global_match.clone(),
+                fixed_rule_match: row.fixed_rule_match.clone(),
             });
         }
     }
@@ -861,6 +919,10 @@ pub struct Row<'a> {
     pub ambiguous: bool,
     /// 生效的频道单独目标。
     pub channel_target: Option<ResolvedChannelTarget>,
+    /// 命中的全局频道匹配规则。
+    pub global_match: Option<GlobalMatch>,
+    /// 固定频道命中的规则。不改变目标，只用于预览说明。
+    pub fixed_rule_match: Option<GlobalMatch>,
 }
 
 /// 生效的频道单独目标。
@@ -873,6 +935,63 @@ pub struct ResolvedChannelTarget {
     pub display: String,
     /// `map` 目标名与分组默认目标相同，沿用分组目标身份。
     pub inherit_group_target: bool,
+}
+
+/// 判断一条规则是否对当前源生效。
+fn rule_applies_to_source(rule: &GroupMatchRule, source: &PreviewSource) -> bool {
+    if !rule.enabled || source.source_mode != "sync" || !source.source_enabled {
+        return false;
+    }
+    match rule.source_scope.trim() {
+        "all" => true,
+        "selected" => rule
+            .sources
+            .iter()
+            .any(|id| id.trim() == source.source_id.trim()),
+        _ => false,
+    }
+}
+
+/// 按顺序匹配全局频道匹配规则。只返回目标分组仍存在且为手工分组的首条规则。
+pub(crate) fn match_global_rule(
+    entry: &Entry,
+    original: &str,
+    parts: &RefParts,
+    source: &PreviewSource,
+) -> Option<GlobalMatch> {
+    if source.global_group_matches.is_empty() {
+        return None;
+    }
+    let item = FilterItem {
+        name: &parts.name,
+        original,
+        group: original,
+        tvg_id: parts.tvg_id.as_str(),
+        url: &entry.url,
+        key: &parts.key,
+    };
+    for (rule_index, rule) in source.global_group_matches.iter().enumerate() {
+        if !rule_applies_to_source(rule, source) {
+            continue;
+        }
+        let target_group = rule.target_group.trim();
+        let Some(target_name) = source.manual_groups.get(target_group) else {
+            continue;
+        };
+        if !matches_filter(&rule.include, &item) {
+            continue;
+        }
+        if matches_filter(&rule.exclude, &item) {
+            continue;
+        }
+        return Some(GlobalMatch {
+            rule_id: rule.id.clone(),
+            rule_index,
+            target_group: target_group.to_string(),
+            target_name: target_name.clone(),
+        });
+    }
+    None
 }
 
 /// 解析频道单独目标。空值或未知方式返回 `None`。
@@ -1069,6 +1188,15 @@ pub fn select_detailed<'a>(
             )
         });
         let has_channel_target = channel_target.is_some();
+        let fixed = source.fixed_keys.contains(&parts.key);
+        let candidate_match = if has_channel_target {
+            None
+        } else {
+            match_global_rule(entry, &original, &parts, source)
+        };
+        let fixed_rule_match = if fixed { candidate_match.clone() } else { None };
+        let global_match = if fixed { None } else { candidate_match };
+        let has_explicit_target = has_channel_target || global_match.is_some();
         let group: Option<String> = if has_channel_target {
             Some(
                 channel_target
@@ -1076,6 +1204,8 @@ pub fn select_detailed<'a>(
                     .map(|target| target.display.clone())
                     .unwrap_or_default(),
             )
+        } else if let Some(hit) = &global_match {
+            Some(hit.target_name.clone())
         } else {
             group_default
         };
@@ -1097,15 +1227,23 @@ pub fn select_detailed<'a>(
                 matched_key,
                 ambiguous: is_ambiguous,
                 channel_target: None,
+                global_match: None,
+                fixed_rule_match: None,
             });
             continue;
         };
         after_group += 1;
 
+        // 全局匹配规则的 `group:` 过滤只看上游原分组，不看目标分组名。
+        let filter_group: &str = if global_match.is_some() {
+            &original
+        } else {
+            &group
+        };
         let item = FilterItem {
             name: &parts.name,
             original: &original,
-            group: &group,
+            group: filter_group,
             tvg_id: entry.tvg_id.as_deref().unwrap_or_default(),
             url: &entry.url,
             key: &parts.key,
@@ -1116,7 +1254,7 @@ pub fn select_detailed<'a>(
             &source.group_include,
             global_exclude,
             &item,
-            has_channel_target,
+            has_explicit_target,
         );
 
         if decision.global {
@@ -1133,6 +1271,8 @@ pub fn select_detailed<'a>(
                 matched_key,
                 ambiguous: is_ambiguous,
                 channel_target: channel_target.clone(),
+                global_match: global_match.clone(),
+                fixed_rule_match: fixed_rule_match.clone(),
             });
             continue;
         }
@@ -1180,6 +1320,7 @@ pub fn select_detailed<'a>(
                 action,
                 output_hidden,
                 channel_target: channel_target.clone(),
+                global_match: global_match.clone(),
             });
         }
         rows.push(Row {
@@ -1195,6 +1336,8 @@ pub fn select_detailed<'a>(
             matched_key,
             ambiguous: is_ambiguous,
             channel_target,
+            global_match,
+            fixed_rule_match,
         });
     }
 
@@ -1230,6 +1373,8 @@ pub struct Selected<'a> {
     pub output_hidden: bool,
     /// 生效的频道单独目标。
     pub channel_target: Option<ResolvedChannelTarget>,
+    /// 命中的全局频道匹配规则。
+    pub global_match: Option<GlobalMatch>,
 }
 
 /// 过滤需要的频道字段。预检、托管同步与聚合共用。

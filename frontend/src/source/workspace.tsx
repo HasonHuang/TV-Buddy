@@ -147,6 +147,7 @@ export function SourceWorkspace({
   existingGroups,
   backfillCount,
   globalDailyTimes,
+  matchRuleRefs = 0,
   onTabChange,
   onClose,
   onSave,
@@ -160,6 +161,8 @@ export function SourceWorkspace({
   existingGroups: ExistingGroupOption[];
   backfillCount: number;
   globalDailyTimes: string[];
+  /** 引用当前源的全局频道匹配规则数。 */
+  matchRuleRefs?: number;
   onTabChange: (tab: WorkspaceTab) => void;
   onClose: () => void;
   onSave: (
@@ -795,7 +798,11 @@ export function SourceWorkspace({
               stripped.cleared > 0
                 ? `，以及 ${stripped.cleared} 条频道目标中的「并入已有组」「新建组」设置`
                 : ''
-            }。保存时这些设置会丢失。`;
+            }。保存时这些设置会丢失。${
+              matchRuleRefs > 0
+                ? `有 ${matchRuleRefs} 条全局频道匹配规则引用这个源。源改为聚合源后，这些规则不再匹配这个源。`
+                : ''
+            }`;
           })()}
           confirmText="切换并清空"
           onCancel={() => setPendingMode(null)}

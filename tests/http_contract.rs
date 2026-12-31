@@ -13394,3 +13394,144 @@ async fn preview_dash_falls_back_to_next_base_url() {
     );
     assert_eq!(POOL_B_HITS.load(Ordering::SeqCst), 1);
 }
+
+async fn response_json(response: reqwest::Response) -> serde_json::Value {
+    let bytes = response.bytes().await.expect("读取响应体");
+    serde_json::from_slice(&bytes).expect("解析响应 JSON")
+}
+
+#[tokio::test]
+async fn group_match_settings_cascade_and_preview_contract() {
+    let fixture = fixture().await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+    let base = fixture.base.clone();
+
+    let get_playlist = || {
+        fixture
+            .client
+            .get(format!("{base}/api/panel/playlist"))
+            .header("authorization", &auth)
+            .send()
+    };
+    let put_settings = |body: serde_json::Value| {
+        fixture
+            .client
+            .put(format!("{base}/api/panel/playlist/settings"))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+
+    let mut playlist: serde_json::Value =
+        response_json(get_playlist().await.expect("读取 playlist")).await;
+    assert_eq!(playlist["group_matches"], serde_json::json!([]));
+
+    let rule = json!({
+        "id": "gm-1",
+        "enabled": true,
+        "source_scope": "selected",
+        "sources": ["s-missing"],
+        "target_group": "pg",
+        "include": ["卫生"],
+        "exclude": []
+    });
+    playlist["group_matches"] = json!([rule]);
+    let response = put_settings(playlist.clone()).await.expect("保存规则");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let saved: serde_json::Value =
+        response_json(get_playlist().await.expect("再读 playlist")).await;
+    assert_eq!(saved["group_matches"][0]["id"], "gm-1");
+    assert_eq!(saved["group_matches"][0]["target_group"], "pg");
+
+    // 缺少字段时保留现有规则。
+    let mut without = playlist.clone();
+    without
+        .as_object_mut()
+        .expect("对象")
+        .remove("group_matches");
+    let response = put_settings(without).await.expect("缺键保存");
+    assert_eq!(response.status(), StatusCode::OK);
+    let kept: serde_json::Value = response_json(get_playlist().await.expect("读取")).await;
+    assert_eq!(kept["group_matches"].as_array().expect("数组").len(), 1);
+
+    // 结构化 400。
+    let mut invalid = playlist.clone();
+    invalid["group_matches"] = json!([{
+        "id": "gm-2",
+        "target_group": "pg",
+        "include": []
+    }]);
+    let response = put_settings(invalid.clone()).await.expect("非法规则");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response_json(response).await;
+    assert_eq!(body["code"], "group_match_invalid");
+    assert_eq!(body["rule_index"], 0);
+    assert_eq!(body["field"], "include");
+
+    // 预览校验与空源成功响应。
+    let response = fixture
+        .client
+        .post(format!("{base}/api/panel/playlist/group-matches/preview"))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(json!({ "rules": invalid["group_matches"], "source_ids": [] }).to_string())
+        .send()
+        .await
+        .expect("非法预览");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response_json(response).await;
+    assert_eq!(body["rule_index"], 0);
+
+    let response = fixture
+        .client
+        .post(format!("{base}/api/panel/playlist/group-matches/preview"))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(json!({ "rules": [rule], "source_ids": [] }).to_string())
+        .send()
+        .await
+        .expect("空源预览");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response_json(response).await;
+    assert_eq!(body["total"], 0);
+    assert_eq!(body["sources"], serde_json::json!([]));
+
+    // 分组引用计数与删除分组级联停用规则。
+    let groups: serde_json::Value = response_json(
+        fixture
+            .client
+            .get(format!("{base}/api/panel/groups"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("读取分组"),
+    )
+    .await;
+    let pg = groups["items"]
+        .as_array()
+        .expect("分组数组")
+        .iter()
+        .find(|item| item["id"] == "pg")
+        .expect("应有 pg");
+    assert_eq!(pg["match_rule_refs"], 1);
+    let response = fixture
+        .client
+        .delete(format!("{base}/api/panel/groups/pg"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("删除分组");
+    assert_eq!(response.status(), StatusCode::OK);
+    let after: serde_json::Value = response_json(get_playlist().await.expect("读取")).await;
+    assert_eq!(after["group_matches"][0]["enabled"], false);
+
+    // 显式空数组清空规则。
+    playlist["group_matches"] = json!([]);
+    let response = put_settings(playlist).await.expect("清空规则");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cleared: serde_json::Value = response_json(get_playlist().await.expect("读取")).await;
+    assert_eq!(cleared["group_matches"], serde_json::json!([]));
+}

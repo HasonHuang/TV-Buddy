@@ -173,7 +173,8 @@ pub(crate) fn orphan_sync_plan(
             !result.gid.trim().is_empty()
                 && group.id == result.gid
                 && ((group.origin == "sync" && group.source_id == source.id)
-                    || source.references_group_id(&group.id))
+                    || source.references_group_id(&group.id)
+                    || identity::rule_targets_group(config, source, &group.id))
         })
         .or_else(|| {
             config.groups.iter().find(|group| {
@@ -182,7 +183,70 @@ pub(crate) fn orphan_sync_plan(
                     && group.name == target_group_name
             })
         });
-    let (original, target, merge_id, group_name) = if let Some(group) = existing_group {
+    let base_key = crate::naming::key_base(source_key);
+    let (key_group, key_name) = base_key
+        .strip_prefix("name:")
+        .and_then(|rest| rest.split_once('\u{1f}'))
+        .map(|(group, name)| (group.to_string(), name.to_string()))
+        .unwrap_or_default();
+    let stored_name = result.source_name.trim();
+    let stored_group = result.source_group.trim();
+    let stored_tvg = result.tvg_id.trim();
+    let result_name = result.name.trim();
+    let probe_name = if !stored_name.is_empty() {
+        stored_name.to_string()
+    } else if !key_name.is_empty() {
+        key_name
+    } else if !result_name.is_empty() {
+        result_name.to_string()
+    } else {
+        source_key.to_string()
+    };
+    let channel_name = if result_name.is_empty() {
+        probe_name.clone()
+    } else {
+        result_name.to_string()
+    };
+    // 恢复候选时复用全局规则判定，避免回到源级目标。
+    let preview = crate::subscription::preview_source(config, source);
+    let tvg_from_key = base_key.strip_prefix("id:").map(str::to_string);
+    let tvg_id = if !stored_tvg.is_empty() {
+        stored_tvg.to_string()
+    } else {
+        tvg_from_key.unwrap_or_default()
+    };
+    let probe_original = if !stored_group.is_empty() {
+        stored_group.to_string()
+    } else {
+        existing_group
+            .map(|group| group.source_group.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!key_group.is_empty()).then_some(key_group))
+            .unwrap_or_else(|| display_clean.clone())
+    };
+    let probe_entry = crate::m3u::Entry {
+        name: probe_name.clone(),
+        url: url.to_string(),
+        tvg_id: (!tvg_id.is_empty()).then_some(tvg_id.clone()),
+        group_title: Some(probe_original.clone()),
+        ..crate::m3u::Entry::default()
+    };
+    let probe_parts = crate::naming::RefParts::from_entry(&probe_entry, &probe_original);
+    let global_hit =
+        crate::subs::match_global_rule(&probe_entry, &probe_original, &probe_parts, &preview);
+    let match_rule = global_hit
+        .as_ref()
+        .map(|hit| hit.rule_id.clone())
+        .unwrap_or_default();
+    let (original, target, merge_id, group_name) = if let Some(hit) = global_hit {
+        (
+            probe_original,
+            format!("mgid:{}", hit.target_group),
+            hit.target_group,
+            hit.target_name,
+        )
+    } else if let Some(group) = existing_group {
         let original = if group.source_group.trim().is_empty() {
             display_clean.clone()
         } else {
@@ -221,22 +285,18 @@ pub(crate) fn orphan_sync_plan(
             (original, target, merge_id, target_group_name.clone())
         }
     };
-    let channel_name = if result.name.trim().is_empty() {
-        source_key.to_string()
-    } else {
-        result.name.trim().to_string()
-    };
     let planned_channel = PlannedChannel {
         key: source_key.to_string(),
         id_base: orphan_channel_id_base(result),
         name: channel_name.clone(),
-        source_name: channel_name.clone(),
+        source_name: probe_name.clone(),
         rule_key: source_key.to_string(),
         output_hidden: false,
+        match_rule,
         url: url.to_string(),
         source_group: original.clone(),
         target: target.clone(),
-        tvg_id: None,
+        tvg_id: (!tvg_id.is_empty()).then_some(tvg_id.clone()),
         tvg_name: None,
         tvg_logo: None,
         headers: Vec::new(),
@@ -261,15 +321,16 @@ pub(crate) fn orphan_sync_plan(
     let mut rules_channel = Channel {
         id: result.cid.clone(),
         name: channel_name.clone(),
-        source_name: channel_name.clone(),
+        source_name: probe_name.clone(),
         url: url.to_string(),
         source_id: source.id.clone(),
         source_key: source_key.to_string(),
         ..Channel::default()
     };
-    rules_channel
-        .extra
-        .insert("group_title".into(), serde_json::Value::String(original));
+    rules_channel.extra.insert(
+        "group_title".into(),
+        serde_json::Value::String(original.clone()),
+    );
     let headers = existing_group
         .map(|group| candidate_headers(group, &rules_channel))
         .unwrap_or_default();
@@ -283,6 +344,9 @@ pub(crate) fn orphan_sync_plan(
         cid: result.cid.clone(),
         name: channel_name.clone(),
         target_group: group_name,
+        source_name: probe_name.clone(),
+        source_group: original.clone(),
+        tvg_id: tvg_id.clone(),
         url: url.to_string(),
         existing_url: None,
         headers,
@@ -2049,6 +2113,7 @@ mod tests {
                 source_name: format!("频道{key}"),
                 rule_key: format!("id:{key}"),
                 output_hidden: false,
+                match_rule: String::new(),
                 url: url.into(),
                 source_group: source_group.into(),
                 target: format!("group:{source_group}"),
@@ -2549,6 +2614,97 @@ mod tests {
                 .any(|child| child.slot == SlotKey::Source("s1".into())),
             "孤儿结果按源槽派发"
         );
+    }
+
+    #[test]
+    fn orphan_sync_plan_uses_stored_upstream_fields_for_global_rule() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config.groups.push(Group {
+            id: "m1".into(),
+            name: "卫生频道".into(),
+            ..Group::default()
+        });
+        config
+            .playlist
+            .group_matches
+            .push(crate::config::model::GroupMatchRule {
+                id: "gm-1".into(),
+                enabled: true,
+                source_scope: "all".into(),
+                sources: Vec::new(),
+                target_group: "m1".into(),
+                include: vec!["id:cctv5".into(), "group:央视".into()],
+                exclude: Vec::new(),
+                ..crate::config::model::GroupMatchRule::default()
+            });
+        let source = config.playlist.sources[0].clone();
+        let result = QualityResult {
+            key: "sync:s1:id:cctv5#deadbeef".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "id:cctv5#deadbeef".into(),
+            gid: "m1".into(),
+            cid: "c1".into(),
+            name: "卫生频道".into(),
+            target_group: "卫生频道".into(),
+            source_name: "CCTV-5".into(),
+            source_group: "央视".into(),
+            tvg_id: "cctv5".into(),
+            url: "http://up/cctv5.m3u8".into(),
+            url_hash: url_hash_hex("http://up/cctv5.m3u8"),
+            ..QualityResult::default()
+        };
+        let (candidate, payload) =
+            orphan_sync_plan(&config, &source, &result).expect("重建孤儿候选");
+        assert_eq!(payload.channel.target, "mgid:m1");
+        assert_eq!(payload.group.merge_id, "m1");
+        assert_eq!(payload.channel.source_name, "CCTV-5");
+        assert_eq!(payload.channel.source_group, "央视");
+        assert_eq!(payload.channel.tvg_id.as_deref(), Some("cctv5"));
+        assert_eq!(candidate.tvg_id, "cctv5");
+        assert_eq!(candidate.source_name, "CCTV-5");
+        assert_eq!(candidate.source_group, "央视");
+    }
+
+    #[test]
+    fn orphan_sync_plan_strips_hash_suffix_for_legacy_tvg_id_key() {
+        let mut config = quality_config();
+        config.playlist.sources.push(sync_source("s1", true));
+        config
+            .playlist
+            .group_matches
+            .push(crate::config::model::GroupMatchRule {
+                id: "gm-1".into(),
+                enabled: true,
+                source_scope: "all".into(),
+                sources: Vec::new(),
+                target_group: "m1".into(),
+                include: vec!["id:cctv5".into()],
+                exclude: Vec::new(),
+                ..crate::config::model::GroupMatchRule::default()
+            });
+        config.groups.push(Group {
+            id: "m1".into(),
+            name: "卫生频道".into(),
+            ..Group::default()
+        });
+        let source = config.playlist.sources[0].clone();
+        let result = QualityResult {
+            key: "sync:s1:id:cctv5#deadbeef".into(),
+            scope: "sync".into(),
+            source_id: "s1".into(),
+            source_key: "id:cctv5#deadbeef".into(),
+            name: "CCTV-5".into(),
+            target_group: "体育".into(),
+            url: "http://up/cctv5.m3u8".into(),
+            url_hash: url_hash_hex("http://up/cctv5.m3u8"),
+            ..QualityResult::default()
+        };
+        let (candidate, payload) =
+            orphan_sync_plan(&config, &source, &result).expect("重建孤儿候选");
+        assert_eq!(candidate.tvg_id, "cctv5");
+        assert_eq!(payload.channel.target, "mgid:m1");
     }
 
     #[test]

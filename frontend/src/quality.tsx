@@ -15,6 +15,8 @@ const REASON_LABEL: Record<QualityReason, string> = {
   resolution_high: '分辨率高',
   delay_high: '延迟高',
   probe_error: '探测错误',
+  url_duplicate: '地址重复',
+  target_missing: '目标分组缺失',
   source_removed: '源已移除',
   source_disabled: '源已停用',
   source_changed: '源已变更',

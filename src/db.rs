@@ -166,7 +166,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
              cached INTEGER NOT NULL DEFAULT 0,
              source_generation INTEGER NOT NULL DEFAULT 0,
              attempts INTEGER NOT NULL DEFAULT 0,
-             guard_scope TEXT NOT NULL DEFAULT ''
+             guard_scope TEXT NOT NULL DEFAULT '',
+             source_name TEXT NOT NULL DEFAULT '',
+             source_group TEXT NOT NULL DEFAULT '',
+             tvg_id TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS quality_results_checked_idx
              ON quality_results (checked_at);
@@ -260,6 +263,24 @@ fn init_schema(conn: &Connection) -> Result<()> {
         conn,
         "quality_results",
         "guard_scope",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "source_name",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "source_group",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "quality_results",
+        "tvg_id",
         "TEXT NOT NULL DEFAULT ''",
     )?;
     backfill_quality_results(conn)?;

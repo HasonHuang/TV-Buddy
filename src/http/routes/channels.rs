@@ -275,6 +275,13 @@ fn group_summary_json(
         );
         object.insert("view_summary".into(), view_summary_json(group));
         object.insert("mode_summary".into(), mode_summary_json(group));
+        let refs = config
+            .playlist
+            .group_matches
+            .iter()
+            .filter(|rule| rule.target_group.trim() == group.id)
+            .count();
+        object.insert("match_rule_refs".into(), json!(refs));
     }
     value
 }

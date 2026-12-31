@@ -25,6 +25,12 @@ pub struct Candidate {
     pub cid: String,
     pub name: String,
     pub target_group: String,
+    /// 上游原始名称。用于持久化并支持孤儿恢复重新匹配。
+    pub source_name: String,
+    /// 上游原始分组名。
+    pub source_group: String,
+    /// 上游 tvg_id。
+    pub tvg_id: String,
     pub url: String,
     pub existing_url: Option<String>,
     pub headers: Vec<(String, String)>,

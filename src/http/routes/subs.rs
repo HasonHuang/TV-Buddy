@@ -202,6 +202,23 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                 .iter()
                 .map(|group| (group.id.clone(), group.name.clone()))
                 .collect(),
+            manual_groups: config
+                .groups
+                .iter()
+                .filter(|group| group.origin != "sync")
+                .map(|group| (group.id.clone(), group.name.clone()))
+                .collect(),
+            source_id: configured.id.clone(),
+            source_mode: configured.mode.clone(),
+            source_enabled: configured.enabled,
+            global_group_matches: config.playlist.group_matches.clone(),
+            fixed_keys: config
+                .groups
+                .iter()
+                .flat_map(|group| group.channels.iter())
+                .filter(|channel| channel.source_id == configured.id && !channel.sync_follow)
+                .map(crate::naming::channel_rule_key)
+                .collect(),
         })
         .unwrap_or_else(|| PreviewSource {
             group_mode: "keep".into(),
@@ -331,6 +348,23 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
         .collect();
     // 全局改名规则只认服务端配置；客户端字段被忽略。
     source.global_name_rules = config.playlist.name_rules.clone();
+    source.source_id = candidate.id.clone();
+    source.source_mode = candidate.mode.clone();
+    source.source_enabled = candidate.enabled;
+    source.manual_groups = config
+        .groups
+        .iter()
+        .filter(|group| group.origin != "sync")
+        .map(|group| (group.id.clone(), group.name.clone()))
+        .collect();
+    source.global_group_matches = config.playlist.group_matches.clone();
+    source.fixed_keys = config
+        .groups
+        .iter()
+        .flat_map(|group| group.channels.iter())
+        .filter(|channel| channel.source_id == candidate.id && !channel.sync_follow)
+        .map(crate::naming::channel_rule_key)
+        .collect();
     if let Err(error) = crate::naming::validate_source(&candidate) {
         return Err(ApiError::bad_request(format!("{error:#}")));
     }
@@ -467,6 +501,20 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                         })
                     })
                     .collect::<Vec<_>>(),
+                "global_matches": group.global_matches,
+                "global_match_groups": group
+                    .global_match_groups
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "rule_id": item.rule_id,
+                            "rule_index": item.rule_index,
+                            "target_group": item.target_group,
+                            "target_name": item.target_name,
+                            "count": item.count,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -595,6 +643,14 @@ async fn preview_body(state: Arc<AppState>, body: Value) -> Result<Json<Value>, 
                     })
                 }),
                 "override_key": row.override_key,
+                "global_match": row.global_match.as_ref().map(|hit| {
+                    json!({
+                        "rule_id": hit.rule_id,
+                        "rule_index": hit.rule_index,
+                        "target_group": hit.target_group,
+                        "target_name": hit.target_name,
+                    })
+                }),
             })
         })
         .collect();
@@ -960,7 +1016,7 @@ fn validate_url(url: &str) -> Result<(), ApiError> {
 ///
 /// 请求头与代理都生效。「读取分组」与「预检」共用，避免同一源两个按钮
 /// 拿到不同结果。
-async fn fetch_for(
+pub(crate) async fn fetch_for(
     state: &Arc<AppState>,
     source: &crate::config::model::PlaylistSource,
     playlist: &crate::config::model::PlaylistCfg,

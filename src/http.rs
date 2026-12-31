@@ -179,6 +179,10 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
             get(routes::playlist::get).put(routes::playlist::update),
         )
         .route("/playlist/settings", put(routes::playlist::update_settings))
+        .route(
+            "/playlist/group-matches/preview",
+            post(routes::playlist::preview_group_matches),
+        )
         .route("/playlist/sources", post(routes::playlist::create_source))
         .route(
             "/playlist/sources/:id",

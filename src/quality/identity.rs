@@ -156,6 +156,19 @@ struct SourceProjection<'a> {
 struct PlaylistProjection<'a> {
     global_exclude: &'a [String],
     name_rules: &'a [NameRule],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    group_matches: Vec<GroupMatchProjection<'a>>,
+}
+
+#[derive(Serialize)]
+struct GroupMatchProjection<'a> {
+    id: &'a str,
+    target_group: &'a str,
+    target_name: &'a str,
+    access: &'a str,
+    include: &'a [String],
+    exclude: &'a [String],
+    quality: Option<&'a crate::config::model::QualityOverride>,
 }
 
 #[derive(Serialize)]
@@ -177,14 +190,29 @@ struct ChannelProjection<'a> {
     url: &'a str,
 }
 
+/// 全局匹配规则是否把指定分组作为该源的目标。
+pub(crate) fn rule_targets_group(config: &Config, source: &PlaylistSource, group_id: &str) -> bool {
+    let id = group_id.trim();
+    !id.is_empty()
+        && config.playlist.group_matches.iter().any(|rule| {
+            rule.target_group.trim() == id
+                && rule.matches_source(source)
+                && config
+                    .groups
+                    .iter()
+                    .any(|group| group.id == id && group.origin != "sync")
+        })
+}
+
 /// 分组是否与源规划相关：归属该源、包含该源频道或被显式目标引用。
-pub(crate) fn related_group(group: &Group, source: &PlaylistSource) -> bool {
+pub(crate) fn related_group(config: &Config, group: &Group, source: &PlaylistSource) -> bool {
     group.source_id == source.id
         || group
             .channels
             .iter()
             .any(|channel| channel.source_id == source.id)
         || source.references_group_id(&group.id)
+        || rule_targets_group(config, source, &group.id)
 }
 
 /// 定位 pending 的目标分组。缺少同步标记时退回显式 id 或同来源同名分组。
@@ -195,6 +223,9 @@ pub(crate) fn pending_target_group<'a>(
 ) -> Option<&'a Group> {
     if let Some(index) = crate::subscription::find_target_group(&config.groups, source, planned) {
         return Some(&config.groups[index]);
+    }
+    if planned.target.starts_with("mgid:") {
+        return None;
     }
     if !planned.merge_id.is_empty() {
         return config.group(&planned.merge_id);
@@ -278,11 +309,37 @@ pub fn plan_hash(config: &Config, source: &PlaylistSource) -> String {
         playlist: PlaylistProjection {
             global_exclude: &config.playlist.global_exclude,
             name_rules: &config.playlist.name_rules,
+            group_matches: config
+                .playlist
+                .group_matches
+                .iter()
+                .filter(|rule| {
+                    rule.matches_source(source)
+                        && config.groups.iter().any(|group| {
+                            group.id == rule.target_group.trim() && group.origin != "sync"
+                        })
+                })
+                .map(|rule| {
+                    let target = config
+                        .groups
+                        .iter()
+                        .find(|group| group.id == rule.target_group.trim());
+                    GroupMatchProjection {
+                        id: &rule.id,
+                        target_group: rule.target_group.trim(),
+                        target_name: target.map(|group| group.name.as_str()).unwrap_or(""),
+                        access: target.map(|group| group.access.as_str()).unwrap_or(""),
+                        include: &rule.include,
+                        exclude: &rule.exclude,
+                        quality: target.and_then(|group| group.quality.as_ref()),
+                    }
+                })
+                .collect(),
         },
         groups: config
             .groups
             .iter()
-            .filter(|group| related_group(group, source))
+            .filter(|group| related_group(config, group, source))
             .map(|group| GroupProjection {
                 id: &group.id,
                 name: &group.name,
@@ -593,7 +650,7 @@ mod tests {
             origin: "manual".into(),
             ..Group::default()
         };
-        assert!(!related_group(&referenced, &source));
+        assert!(!related_group(&config, &referenced, &source));
         let mut source = source;
         source.channel_overrides.insert(
             "id:c1#0123abcd".into(),
@@ -606,8 +663,8 @@ mod tests {
                 ..ChannelOverride::default()
             },
         );
-        assert!(related_group(&referenced, &source));
         config.groups.push(referenced.clone());
+        assert!(related_group(&config, &referenced, &source));
         let before = plan_hash(&config, &source);
         referenced.name = "体育新名".into();
         config.groups[0] = referenced;

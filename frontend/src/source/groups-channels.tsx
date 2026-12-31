@@ -406,6 +406,7 @@ export function GroupsChannels({
             const whitelist = draft.group_include[group.original]?.length ?? 0;
             const quality = qualityOfGroup(group.original);
             const targeted = group.channel_targets ?? 0;
+            const globalMatched = group.global_matches ?? 0;
             const title = `${
               mapped
                 ? `${label} → ${targetLabel}`
@@ -414,7 +415,9 @@ export function GroupsChannels({
                   : label
             }${
               whitelist > 0 ? `（白名单 ${whitelist} 条）` : ''
-            }${targeted > 0 ? `（改派 ${targeted} 条）` : ''}`;
+            }${targeted > 0 ? `（改派 ${targeted} 条）` : ''}${
+              globalMatched > 0 ? `（全局规则命中 ${globalMatched} 条）` : ''
+            }`;
             return (
               <div
                 className={`group-row${selected === group.original ? ' active' : ''}`}
@@ -425,7 +428,9 @@ export function GroupsChannels({
                   aria-pressed={selected === group.original}
                   aria-label={`${label}，最终分组：${targetLabel}，${group.total} 条${
                     whitelist > 0 ? `，组内白名单 ${whitelist} 条` : ''
-                  }${targeted > 0 ? `，单独改派 ${targeted} 条` : ''}`}
+                  }${targeted > 0 ? `，单独改派 ${targeted} 条` : ''}${
+                    globalMatched > 0 ? `，全局规则命中 ${globalMatched} 条` : ''
+                  }`}
                   onClick={() => onSelect(group.original)}
                 >
                   <span className="group-name" title={title} dir="auto">
@@ -443,6 +448,14 @@ export function GroupsChannels({
                         className="group-target-badge"
                       >
                         <Badge tone="info">改派 {targeted}</Badge>
+                      </span>
+                    ) : null}
+                    {globalMatched > 0 ? (
+                      <span
+                        title={`本组 ${globalMatched} 条频道由全局频道匹配规则改派`}
+                        className="group-target-badge"
+                      >
+                        <Badge tone="info">规则 {globalMatched}</Badge>
                       </span>
                     ) : null}
                     {target === null ? <Badge tone="warn">丢弃</Badge> : null}

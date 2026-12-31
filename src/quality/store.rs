@@ -5,7 +5,7 @@ use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row, T
 
 use crate::db::SharedConn;
 
-const COLUMNS: &str = "key, scope, source_id, source_key, gid, cid, name, target_group, url_hash, action, reason, ok, delay_ms, speed_kib, width, height, http_status, checked_at, next_check_at, first_fail_at, rule_hash, run_id, updated_at_ms, url, measured_at, cached, source_generation, attempts, guard_scope";
+const COLUMNS: &str = "key, scope, source_id, source_key, gid, cid, name, target_group, url_hash, action, reason, ok, delay_ms, speed_kib, width, height, http_status, checked_at, next_check_at, first_fail_at, rule_hash, run_id, updated_at_ms, url, measured_at, cached, source_generation, attempts, guard_scope, source_name, source_group, tvg_id";
 
 /// 一条质量结果。前后端共享的稳定字段。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -45,6 +45,12 @@ pub struct QualityResult {
     pub attempts: u32,
     /// 产生 held 或 removal_paused 的 guard 范围。
     pub guard_scope: String,
+    /// 上游原始名称，供孤儿恢复重新匹配名称规则。
+    pub source_name: String,
+    /// 上游原始分组名，供孤儿恢复重新匹配规则。
+    pub source_group: String,
+    /// 上游 tvg_id，供孤儿恢复重建定位键。
+    pub tvg_id: String,
 }
 
 /// 结果查询条件。
@@ -101,6 +107,27 @@ impl QualityStore {
         for item in items {
             upsert_tx(tx, item)?;
         }
+        Ok(())
+    }
+
+    /// 同步移动频道后刷新结果中的位置字段。
+    pub fn update_sync_locations(
+        &self,
+        source_id: &str,
+        locations: &[(String, String, String, String)],
+    ) -> Result<()> {
+        if locations.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction()?;
+        for (source_key, gid, cid, group_name) in locations {
+            tx.execute(
+                "UPDATE quality_results SET gid = ?1, cid = ?2, target_group = ?3 WHERE source_id = ?4 AND source_key = ?5 AND scope = 'sync'",
+                params![gid, cid, group_name, source_id, source_key],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -356,6 +383,9 @@ fn upsert_conn(conn: &rusqlite::Connection, item: &QualityResult) -> Result<()> 
             i64::try_from(item.source_generation).unwrap_or(i64::MAX),
             i64::from(item.attempts),
             item.guard_scope,
+            item.source_name,
+            item.source_group,
+            item.tvg_id,
         ],
     )?;
     Ok(())
@@ -383,7 +413,7 @@ fn upsert_sql() -> String {
     let excluded_rank = action_rank_sql("excluded");
     let current_rank = action_rank_sql("quality_results");
     format!(
-        "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)
+        "INSERT INTO quality_results ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)
          ON CONFLICT(key) DO UPDATE SET
            scope=excluded.scope, source_id=excluded.source_id, source_key=excluded.source_key,
            gid=excluded.gid, cid=excluded.cid, name=excluded.name, target_group=excluded.target_group,
@@ -394,7 +424,8 @@ fn upsert_sql() -> String {
            rule_hash=excluded.rule_hash, run_id=excluded.run_id, updated_at_ms=excluded.updated_at_ms,
            url=excluded.url, measured_at=excluded.measured_at, cached=excluded.cached,
            source_generation=excluded.source_generation, attempts=excluded.attempts,
-           guard_scope=excluded.guard_scope
+           guard_scope=excluded.guard_scope, source_name=excluded.source_name,
+           source_group=excluded.source_group, tvg_id=excluded.tvg_id
          WHERE excluded.source_generation > quality_results.source_generation
             OR (excluded.source_generation = quality_results.source_generation
                 AND (excluded.measured_at > quality_results.measured_at
@@ -455,6 +486,9 @@ fn row_to_result(row: &Row<'_>) -> rusqlite::Result<QualityResult> {
         source_generation: row.get::<_, i64>(26)? as u64,
         attempts: row.get::<_, i64>(27)? as u32,
         guard_scope: row.get(28)?,
+        source_name: row.get(29)?,
+        source_group: row.get(30)?,
+        tvg_id: row.get(31)?,
     })
 }
 

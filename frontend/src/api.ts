@@ -33,12 +33,24 @@ export class ApiError extends Error {
   readonly code: string;
   /** 服务端给的失败原因，如 `unsupported_scheme`、`limit`。 */
   readonly reason: string;
+  readonly ruleIndex?: number;
+  readonly field?: string;
+  readonly patternIndex?: number;
 
-  constructor(status: number, message: string, code = '', reason = '') {
+  constructor(
+    status: number,
+    message: string,
+    code = '',
+    reason = '',
+    extra?: { ruleIndex?: number; field?: string; patternIndex?: number },
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.reason = reason;
+    this.ruleIndex = extra?.ruleIndex;
+    this.field = extra?.field;
+    this.patternIndex = extra?.patternIndex;
   }
 }
 
@@ -46,7 +58,12 @@ export class ApiError extends Error {
 export const UNAUTHORIZED_EVENT = 'tv-buddy:unauthorized';
 
 /** 调用 `/api/panel/*`；自动带 Bearer token。401 时清除 token 并广播。 */
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  init?: { signal?: AbortSignal },
+): Promise<T> {
   const headers: Record<string, string> = {};
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -56,6 +73,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: init?.signal,
   });
 
   if (response.status === 401) {
@@ -68,12 +86,24 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     let code = '';
     let reason = '';
     try {
-      const data = (await response.json()) as { error?: string; code?: string; reason?: string };
+      const data = (await response.json()) as {
+        error?: string;
+        code?: string;
+        reason?: string;
+        rule_index?: number;
+        field?: string;
+        pattern_index?: number;
+      };
       if (data.error) message = data.error;
       if (data.code) code = data.code;
       if (data.reason) reason = data.reason;
-    } catch {
-      // 保留默认文案
+      throw new ApiError(response.status, message, code, reason, {
+        ruleIndex: data.rule_index,
+        field: data.field,
+        patternIndex: data.pattern_index,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
     }
     throw new ApiError(response.status, message, code, reason);
   }
@@ -138,6 +168,8 @@ export type QualityReason =
   | 'resolution_high'
   | 'delay_high'
   | 'probe_error'
+  | 'url_duplicate'
+  | 'target_missing'
   | 'source_removed'
   | 'source_disabled'
   | 'source_changed'
@@ -626,6 +658,25 @@ export type PreviewChannel = {
   channel_target?: { mode: string; value: string } | null;
   /** 命中的覆盖键。回退匹配时与行键不同。 */
   override_key?: string | null;
+  /** 命中的全局频道匹配规则。 */
+  global_match?: {
+    rule_id: string;
+    rule_index: number;
+    target_group: string;
+    target_name: string;
+  } | null;
+};
+
+/** 全局频道匹配规则。 */
+export type GroupMatchRule = {
+  id: string;
+  enabled: boolean;
+  /** `all` 或 `selected`。 */
+  source_scope: string;
+  sources: string[];
+  target_group: string;
+  include: string[];
+  exclude: string[];
 };
 
 export type PreviewNameSample = {
@@ -688,6 +739,14 @@ export type PreviewGroup = {
     name: string;
     mode: string;
     inherit?: boolean;
+    count: number;
+  }[];
+  global_matches?: number;
+  global_match_groups?: {
+    rule_id: string;
+    rule_index: number;
+    target_group: string;
+    target_name: string;
     count: number;
   }[];
 };

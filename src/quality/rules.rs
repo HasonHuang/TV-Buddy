@@ -14,6 +14,8 @@ pub enum Reason {
     ResolutionHigh,
     DelayHigh,
     ProbeError,
+    UrlDuplicate,
+    TargetMissing,
     #[default]
     Unknown,
 }
@@ -28,6 +30,8 @@ impl Reason {
             Self::ResolutionHigh => "resolution_high",
             Self::DelayHigh => "delay_high",
             Self::ProbeError => "probe_error",
+            Self::UrlDuplicate => "url_duplicate",
+            Self::TargetMissing => "target_missing",
             Self::Unknown => "unknown",
         }
     }
@@ -42,6 +46,8 @@ impl Reason {
             "resolution_high" => Self::ResolutionHigh,
             "delay_high" => Self::DelayHigh,
             "probe_error" => Self::ProbeError,
+            "url_duplicate" => Self::UrlDuplicate,
+            "target_missing" => Self::TargetMissing,
             _ => Self::Unknown,
         }
     }
