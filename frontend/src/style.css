@@ -8106,6 +8106,132 @@ textarea.multiline {
   }
 }
 
+/* 订阅源列表：窄屏把表格行改为卡片，字段换行排列，避免横向滚动。 */
+@media (max-width: 720px) {
+  .subs-filter-bar > input.search {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* 两个筛选下拉平分一行；去掉固定宽度。 */
+  .subs-filter-bar > .select {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+  }
+
+  .table.source-table {
+    display: block;
+    overflow: visible;
+    white-space: normal;
+  }
+
+  .source-table thead {
+    display: none;
+  }
+
+  .source-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .source-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'main enable'
+      'counts last'
+      'status status'
+      'actions actions';
+    gap: 10px 12px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+  }
+
+  .source-table tbody tr:hover {
+    background: var(--panel);
+  }
+
+  .source-table tbody td {
+    display: block;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: left;
+  }
+
+  .source-table .source-main {
+    grid-area: main;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .source-table .source-enable {
+    grid-area: enable;
+    align-self: start;
+    width: auto;
+  }
+
+  .source-table .source-counts {
+    grid-area: counts;
+    text-align: left;
+  }
+
+  .source-table .source-last {
+    grid-area: last;
+    text-align: right;
+  }
+
+  .source-table td[data-label='状态'] {
+    grid-area: status;
+  }
+
+  .source-table .source-status {
+    max-width: none;
+  }
+
+  .source-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    color: var(--text3);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .source-table .source-actions {
+    grid-area: actions;
+    text-align: left;
+  }
+
+  .source-table .source-action-group {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
+    white-space: normal;
+  }
+
+  .source-table .source-action-group > button {
+    flex: 1 1 auto;
+    min-height: var(--control-h);
+  }
+}
+
+/* 单列全局设置：下拉与数字框占满列宽，便于触控。 */
+@media (max-width: 460px) {
+  .subs-global .form-grid .select.compact,
+  .subs-global .form-grid label > .num-box,
+  .subs-global .form-grid .field > .num-box {
+    width: 100%;
+    max-width: none;
+  }
+}
+
 /* 质量三态：分段控件。原生 radio 仅供键盘与读屏使用。 */
 .quality-choice-wrap {
   min-width: 0;

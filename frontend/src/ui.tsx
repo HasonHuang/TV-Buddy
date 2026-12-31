@@ -499,6 +499,60 @@ const MENU_MIN_DESCRIBED_WIDTH = 232;
 const MENU_GAP = 6;
 const MENU_MARGIN = 8;
 
+/** 按按钮位置计算菜单的 fixed 定位。 */
+function menuPosFor(
+  rect: DOMRect,
+  described: boolean,
+  align: 'left' | 'right',
+): CSSProperties {
+  const viewportW = window.innerWidth;
+  const viewportH = window.innerHeight;
+  const spaceRight = viewportW - rect.left - MENU_MARGIN;
+  const spaceLeft = rect.right - MENU_MARGIN;
+  const spaceBelow = viewportH - rect.bottom - MENU_GAP;
+  const spaceAbove = rect.top - MENU_GAP;
+  const wantWidth = Math.max(rect.width, described ? MENU_MIN_DESCRIBED_WIDTH : 0);
+  const maxPossibleWidth = Math.max(MENU_MARGIN * 2, viewportW - MENU_MARGIN * 2);
+  // 宽控件（例如长文件名下拉）的菜单至少与控制同宽，最多不超过视口。
+  const widthCap = Math.min(Math.max(MENU_MAX_WIDTH, rect.width), maxPossibleWidth);
+  const minWidth = Math.min(wantWidth, widthCap);
+  // 右侧放不下最小宽度时，改为与按钮右缘对齐，避免整体推到按钮左侧。
+  const rightAligned =
+    align === 'right' || (spaceRight < minWidth && spaceLeft > spaceRight);
+  const availableWidth = rightAligned ? spaceLeft : spaceRight;
+  const maxWidth = Math.max(minWidth, Math.min(widthCap, availableWidth));
+  // 上下都放不下时选空间较大的一侧，并限制高度，保证末尾选项可达。
+  const up = spaceBelow < MENU_MAX_HEIGHT && spaceAbove > spaceBelow;
+  const maxHeight = Math.max(
+    80,
+    Math.min(MENU_MAX_HEIGHT, up ? spaceAbove : spaceBelow),
+  );
+  return {
+    position: 'fixed',
+    top: up ? 'auto' : rect.bottom + MENU_GAP,
+    bottom: up ? viewportH - rect.top + MENU_GAP : 'auto',
+    left: rightAligned ? 'auto' : Math.max(MENU_MARGIN, rect.left),
+    right: rightAligned ? Math.max(MENU_MARGIN, viewportW - rect.right) : 'auto',
+    minWidth,
+    maxWidth,
+    maxHeight,
+  };
+}
+
+/** 两套菜单定位是否一致。一致时跳过状态更新，避免滚动时反复重绘。 */
+function sameMenuPos(left: CSSProperties | null, right: CSSProperties): boolean {
+  if (!left) return false;
+  return (
+    left.top === right.top &&
+    left.bottom === right.bottom &&
+    left.left === right.left &&
+    left.right === right.right &&
+    left.minWidth === right.minWidth &&
+    left.maxWidth === right.maxWidth &&
+    left.maxHeight === right.maxHeight
+  );
+}
+
 /** 自绘下拉框。
  *
  * 原生 `<select>` 的样式受系统限制，各平台外观不一。这里用按钮 + 列表实现，
@@ -593,42 +647,23 @@ export function Select({
     }
   };
 
+  const placeMenu = useCallback(() => {
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    // 按钮完全滚出视口时关闭，避免菜单悬空。
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      setOpen(false);
+      return;
+    }
+    const next = menuPosFor(rect, described, align);
+    setMenuPos((prev) => (sameMenuPos(prev, next) ? prev : next));
+  }, [align, described]);
+
   const openMenu = () => {
     if (disabled) return;
     const rect = btnRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const viewportW = window.innerWidth;
-    const viewportH = window.innerHeight;
-    const spaceRight = viewportW - rect.left - MENU_MARGIN;
-    const spaceLeft = rect.right - MENU_MARGIN;
-    const spaceBelow = viewportH - rect.bottom - MENU_GAP;
-    const spaceAbove = rect.top - MENU_GAP;
-    const wantWidth = Math.max(rect.width, described ? MENU_MIN_DESCRIBED_WIDTH : 0);
-    const maxPossibleWidth = Math.max(MENU_MARGIN * 2, viewportW - MENU_MARGIN * 2);
-    // 宽控件（例如长文件名下拉）的菜单至少与控制同宽，最多不超过视口。
-    const widthCap = Math.min(Math.max(MENU_MAX_WIDTH, rect.width), maxPossibleWidth);
-    const minWidth = Math.min(wantWidth, widthCap);
-    // 右侧放不下最小宽度时，改为与按钮右缘对齐，避免整体推到按钮左侧。
-    const rightAligned =
-      align === 'right' || (spaceRight < minWidth && spaceLeft > spaceRight);
-    const availableWidth = rightAligned ? spaceLeft : spaceRight;
-    const maxWidth = Math.max(minWidth, Math.min(widthCap, availableWidth));
-    // 上下都放不下时选空间较大的一侧，并限制高度，保证末尾选项可达。
-    const up = spaceBelow < MENU_MAX_HEIGHT && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(
-      80,
-      Math.min(MENU_MAX_HEIGHT, up ? spaceAbove : spaceBelow),
-    );
-    setMenuPos({
-      position: 'fixed',
-      top: up ? 'auto' : rect.bottom + MENU_GAP,
-      bottom: up ? viewportH - rect.top + MENU_GAP : 'auto',
-      left: rightAligned ? 'auto' : Math.max(MENU_MARGIN, rect.left),
-      right: rightAligned ? Math.max(MENU_MARGIN, viewportW - rect.right) : 'auto',
-      minWidth,
-      maxWidth,
-      maxHeight,
-    });
+    setMenuPos(menuPosFor(rect, described, align));
     setActive(selected >= 0 ? selected : 0);
     setQuery('');
     setOpen(true);
@@ -656,8 +691,10 @@ export function Select({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [open]);
 
-  // 页面滚动或窗口改尺寸时关闭，菜单不跟着按钮偏移。
+  // 页面滚动、窗口改尺寸或软键盘弹出时重新定位菜单。
   // 菜单自身滚动不算：长列表要能滚到底。
+  // 窄屏聚焦搜索框会弹出软键盘，视口随之变色或滚动；此时关闭菜单会让
+  // 下拉框一点开就消失。这里跟随按钮重新定位，只有按钮移出视口才关闭。
   useEffect(() => {
     if (!open) return;
     const onMove = (event?: Event) => {
@@ -666,23 +703,28 @@ export function Select({
         rootRef.current?.contains(target ?? null) ||
         menuRef.current?.contains(target ?? null);
       if (event && inside) return;
-      setOpen(false);
+      placeMenu();
     };
-    const onResize = () => setOpen(false);
+    const onResize = () => placeMenu();
+    const viewport = window.visualViewport;
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onMove, true);
+    viewport?.addEventListener('resize', onResize);
+    viewport?.addEventListener('scroll', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onMove, true);
+      viewport?.removeEventListener('resize', onResize);
+      viewport?.removeEventListener('scroll', onResize);
     };
-  }, [open]);
+  }, [open, placeMenu]);
 
-  // 按钮被上方异步内容顶走时关闭菜单，避免 fixed 菜单停在旧位置。
+  // 按钮被上方异步内容顶走时跟随移动，避免 fixed 菜单停在旧位置。
   useEffect(() => {
     if (!open) return;
     const anchor = btnRef.current;
     if (!anchor) return;
-    const start = anchor.getBoundingClientRect();
+    let start = anchor.getBoundingClientRect();
     let frame = 0;
     const tick = () => {
       const current = anchor.getBoundingClientRect();
@@ -691,14 +733,14 @@ export function Select({
         Math.abs(current.left - start.left) > 1 ||
         current.width !== start.width
       ) {
-        setOpen(false);
-        return;
+        start = current;
+        placeMenu();
       }
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [open]);
+  }, [open, placeMenu]);
 
   const move = (next: number) => {
     const count = filtered.length;

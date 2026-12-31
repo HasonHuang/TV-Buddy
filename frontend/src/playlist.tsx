@@ -1235,6 +1235,7 @@ export function PlaylistPage({
                               </td>
                               <td
                                 className="right source-counts"
+                                data-label="频道 / 分组"
                                 title={
                                   source.mode === 'sync'
                                     ? `托管频道 ${status?.channels ?? 0} 个 · 分组 ${status?.groups ?? 0} 个`
@@ -1250,14 +1251,14 @@ export function PlaylistPage({
                                   <span className="muted">—</span>
                                 )}
                               </td>
-                              <td className="source-last">
+                              <td className="source-last" data-label="最近同步">
                                 {lastSuccess > 0 ? (
                                   <span title={when(lastSuccess)}>{ago(lastSuccess)}</span>
                                 ) : (
                                   <span className="muted">—</span>
                                 )}
                               </td>
-                              <td>
+                              <td data-label="状态">
                                 {view ? (
                                   <div className="source-status">
                                     <HoverTip text={view.hint}>
