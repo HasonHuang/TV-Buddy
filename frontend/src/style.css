@@ -733,6 +733,24 @@ a {
   flex: 1;
 }
 
+/* 数值 + 单位组合：输入框占满剩余宽度，单位下拉固定宽度。 */
+.interval-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.interval-field > input {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.interval-field > .select {
+  flex: 0 0 auto;
+}
+
 /* 表单网格：相关字段按列对齐，控件宽度统一。
  *
  * 短控件（下拉、数字、时间）共用 `--control-w`；网格只负责列与间距。

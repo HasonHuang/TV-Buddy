@@ -31,6 +31,7 @@ import {
   Loading,
   Modal,
   NumberBox,
+  NumberInput,
   PageHead,
   Select,
   Switch,
@@ -229,6 +230,34 @@ type Pending = {
   channels: number;
 };
 
+/** 全局同步间隔的单位。存储仍以秒为单位。 */
+const INTERVAL_UNITS = [
+  { value: 'minute', label: '分钟', secs: 60 },
+  { value: 'hour', label: '小时', secs: 3600 },
+  { value: 'day', label: '天', secs: 86_400 },
+] as const;
+
+type IntervalUnit = (typeof INTERVAL_UNITS)[number]['value'];
+
+const INTERVAL_MIN_SECS = 300;
+const INTERVAL_MAX_SECS = 2_592_000;
+
+/** 选择能整除当前秒数的最大单位，便于阅读。 */
+function intervalUnitOf(secs: number): IntervalUnit {
+  if (secs > 0 && secs % 86_400 === 0) return 'day';
+  if (secs > 0 && secs % 3600 === 0) return 'hour';
+  return 'minute';
+}
+
+function intervalFactorOf(unit: IntervalUnit): number {
+  return INTERVAL_UNITS.find((item) => item.value === unit)?.secs ?? 3600;
+}
+
+/** 秒数换算为当前单位下的显示值，最多保留四位小数。 */
+function intervalValueOf(secs: number, unit: IntervalUnit): number {
+  return Math.round((secs / intervalFactorOf(unit)) * 10_000) / 10_000;
+}
+
 const GLOBAL_DEFAULT: GlobalCfg = {
   merge_ttl_secs: 300,
   merge_position: 'bottom',
@@ -417,6 +446,9 @@ export function PlaylistPage({
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [global, setGlobal] = useState<GlobalCfg>(GLOBAL_DEFAULT);
+  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(() =>
+    intervalUnitOf(GLOBAL_DEFAULT.sync_interval_secs),
+  );
   const [sources, setSources] = useState<Source[]>([]);
   /** 首次读取订阅源；之后操作后的刷新保留页面。 */
   const [loading, setLoading] = useState(true);
@@ -529,6 +561,9 @@ export function PlaylistPage({
         globalBaseRef.current = JSON.stringify(nextGlobal);
         globalDirtyRef.current = false;
         setGlobalDirty(false);
+        if (nextGlobal.sync_interval_secs !== globalRef.current.sync_interval_secs) {
+          setIntervalUnit(intervalUnitOf(nextGlobal.sync_interval_secs));
+        }
         setGlobal(nextGlobal);
         reportDirty();
       }
@@ -692,6 +727,7 @@ export function PlaylistPage({
       const parsed = JSON.parse(base) as GlobalCfg;
       globalDirtyRef.current = false;
       setGlobalDirty(false);
+      setIntervalUnit(intervalUnitOf(parsed.sync_interval_secs));
       setGlobal(parsed);
       setGlobalSaveIssue(null);
       setGlobalSaveError('');
@@ -1115,6 +1151,8 @@ export function PlaylistPage({
     );
   }
 
+  const intervalFactor = intervalFactorOf(intervalUnit);
+
   return (
     <>
       <PageHead
@@ -1449,20 +1487,42 @@ export function PlaylistPage({
                     />
                   </Field>
                 ) : (
-                  <label>
-                    默认间隔（秒）
-                    <Tip text="两次同步之间等待的秒数。最短 300 秒。" />
-                    <NumberBox
-                      min={300}
-                      value={global.sync_interval_secs}
-                      onChange={(next) =>
-                        setGlobal({
-                          ...global,
-                          sync_interval_secs: Number(next) || 21600,
-                        })
-                      }
-                    />
-                  </label>
+                  <Field
+                    label="默认间隔"
+                    tip="两次同步之间等待的时间。最短 5 分钟，最长 30 天。"
+                  >
+                    <div className="interval-field">
+                      <NumberInput
+                        ariaLabel="默认间隔数值"
+                        min={INTERVAL_MIN_SECS / intervalFactor}
+                        max={INTERVAL_MAX_SECS / intervalFactor}
+                        value={intervalValueOf(global.sync_interval_secs, intervalUnit)}
+                        onChange={(next) =>
+                          setGlobal({
+                            ...global,
+                            sync_interval_secs: Math.min(
+                              INTERVAL_MAX_SECS,
+                              Math.max(
+                                INTERVAL_MIN_SECS,
+                                Math.round(next * intervalFactor),
+                              ),
+                            ),
+                          })
+                        }
+                      />
+                      <Select
+                        ariaLabel="默认间隔单位"
+                        title="间隔单位"
+                        value={intervalUnit}
+                        options={INTERVAL_UNITS.map((item) => ({
+                          value: item.value,
+                          label: item.label,
+                        }))}
+                        onChange={(next) => setIntervalUnit(next as IntervalUnit)}
+                        width={88}
+                      />
+                    </div>
+                  </Field>
                 )}
               </div>
               <div className="form-grid four">
