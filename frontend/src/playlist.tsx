@@ -1,11 +1,12 @@
 /** 订阅源：聚合与托管共同形成一个总清单。 */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, ApiError } from './api';
 import type { ChannelOverride, GroupMatchRule, NameRule, QualityOverrideLike } from './api';
 import { modeText } from './modes';
 import { DailyTimesInput } from './daily-times';
+import { Icon } from './icons';
 import { NameRuleEditor } from './name-rules';
 import { PatternListEditor } from './pattern-list';
 import { GroupMatchesEditor, groupMatchError } from './group-matches';
@@ -22,6 +23,7 @@ import { firstNameRuleError } from './source/nameRulesCore.js';
 import { clearSnapshots, dropSnapshot } from './source/snapshot';
 import {
   Badge,
+  Card,
   Confirm,
   Empty,
   Field,
@@ -31,6 +33,7 @@ import {
   NumberBox,
   PageHead,
   Select,
+  Switch,
   Tip,
   useToast,
 } from './ui';
@@ -348,7 +351,7 @@ function statusView(status?: Status, warnRatio = 0.2): StatusView | null {
       hint: sync
         ? `最近一次同步成功：${when(last)}。${deltaText(status)}。`
         : `最近一次抓取成功：${when(last)}。`,
-      note: sync ? `${ago(last)} · ${deltaText(status)}` : ago(last),
+      note: sync ? deltaText(status) : undefined,
     };
   }
   return {
@@ -356,6 +359,17 @@ function statusView(status?: Status, warnRatio = 0.2): StatusView | null {
     label: sync ? '未同步' : '—',
     hint: sync ? '还没有同步过。点「立即同步」开始。' : '还没有抓取记录。',
   };
+}
+
+type StatusCategory = 'ok' | 'running' | 'attention' | 'idle';
+
+/** 列表筛选用的粗分类。状态文案规则只在 statusView 维护一份。 */
+function statusCategory(view: StatusView | null): StatusCategory {
+  if (!view) return 'idle';
+  if (view.tone === 'ok') return 'ok';
+  if (view.tone === 'info') return 'running';
+  if (view.tone === 'warn' || view.tone === 'danger') return 'attention';
+  return 'idle';
 }
 
 export function PlaylistPage({
@@ -385,8 +399,17 @@ export function PlaylistPage({
   const globalDirtyRef = useRef(false);
   const globalBaseRef = useRef('');
   const [globalSaving, setGlobalSaving] = useState(false);
+  const [globalDirty, setGlobalDirty] = useState(false);
   const [globalNotice, setGlobalNotice] = useState('');
+  const [globalSaveError, setGlobalSaveError] = useState('');
   const [globalSaveIssue, setGlobalSaveIssue] = useState<GroupMatchSaveIssue | null>(null);
+  const [confirmDiscardGlobal, setConfirmDiscardGlobal] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [query, setQuery] = useState('');
+  const [modeFilter, setModeFilter] = useState<'all' | 'sync' | 'aggregate'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | StatusCategory
+  >('all');
   const globalRef = useRef(global);
   globalRef.current = global;
   const savedIdRef = useRef('');
@@ -416,11 +439,15 @@ export function PlaylistPage({
     if (!globalBaseRef.current) return;
     setGlobalSaveIssue(null);
     const dirty = JSON.stringify(global) !== globalBaseRef.current;
+    setGlobalDirty(dirty);
     if (dirty !== globalDirtyRef.current) {
       globalDirtyRef.current = dirty;
       reportDirty();
     }
-    if (dirty && globalNotice) setGlobalNotice('');
+    if (dirty) {
+      setGlobalNotice((current) => (current ? '' : current));
+      setGlobalSaveError((current) => (current ? '' : current));
+    }
   }, [global, reportDirty]);
 
   useEffect(() => {
@@ -461,6 +488,7 @@ export function PlaylistPage({
         };
         globalBaseRef.current = JSON.stringify(nextGlobal);
         globalDirtyRef.current = false;
+        setGlobalDirty(false);
         setGlobal(nextGlobal);
         reportDirty();
       }
@@ -547,21 +575,26 @@ export function PlaylistPage({
   const saveGlobal = async () => {
     if (globalSaving) return;
     if (global.sync_schedule === 'daily' && cleanDailyTimes(global.sync_daily_times).length === 0) {
-      err('每天定时至少需要一个时间点');
+      const message = '每天定时至少需要一个时间点';
+      setGlobalSaveError(message);
+      err(message);
       return;
     }
     const ruleError = firstNameRuleError(global.name_rules, '全局名称规则');
     if (ruleError) {
+      setGlobalSaveError(ruleError);
       err(ruleError);
       return;
     }
     const matchError = groupMatchError(global.group_matches);
     if (matchError) {
+      setGlobalSaveError(matchError);
       err(matchError);
       return;
     }
     const nameRules: NameRule[] = wireRulesFromEditable(global.name_rules);
     const submittedJson = JSON.stringify(global);
+    setGlobalSaveError('');
     setGlobalSaving(true);
     try {
       await api('PUT', '/playlist/settings', {
@@ -573,6 +606,7 @@ export function PlaylistPage({
       if (unchanged) {
         globalBaseRef.current = submittedJson;
         globalDirtyRef.current = false;
+        setGlobalDirty(false);
         reportDirty();
         ok('全局设置已保存');
       } else {
@@ -589,7 +623,8 @@ export function PlaylistPage({
       await loadGroups();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setGlobalNotice(`保存失败：${message}`);
+      setGlobalNotice('');
+      setGlobalSaveError(message);
       if (error instanceof ApiError && error.code === 'group_match_invalid') {
         setGlobalSaveIssue({
           ruleIndex: error.ruleIndex,
@@ -605,6 +640,62 @@ export function PlaylistPage({
       setGlobalSaving(false);
     }
   };
+
+  /** 放弃未保存的全局设置，回到上次保存或加载时的草稿。 */
+  const discardGlobal = () => {
+    const base = globalBaseRef.current;
+    if (!base) {
+      void load();
+      return;
+    }
+    try {
+      const parsed = JSON.parse(base) as GlobalCfg;
+      globalDirtyRef.current = false;
+      setGlobalDirty(false);
+      setGlobal(parsed);
+      setGlobalSaveIssue(null);
+      setGlobalSaveError('');
+      setGlobalNotice('');
+      reportDirty();
+    } catch {
+      void load();
+    }
+  };
+
+  const refresh = async () => {
+    if (loading || refreshing) return;
+    setRefreshing(true);
+    try {
+      await load();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  // Ctrl/Cmd+S：列表页保存全局设置；工作台由 SourceWorkspace 自己处理。
+  const saveGlobalRef = useRef<() => boolean>(() => false);
+  saveGlobalRef.current = () => {
+    if (routeRef.current.kind !== 'list' || !globalDirtyRef.current || globalSaving) {
+      return false;
+    }
+    void saveGlobal();
+    return true;
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.shiftKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== 's'
+      ) {
+        return;
+      }
+      if (saveGlobalRef.current()) event.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const goHash = (hash: string, replace = false) => {
     if (replace) window.history.replaceState(null, '', hash);
@@ -750,8 +841,12 @@ export function PlaylistPage({
   const toggleEnabled = async (source: Source) => {
     if (toggling) return;
     setToggling(source.id);
+    const next = { ...source, enabled: !source.enabled };
+    // 开关先动，失败时再恢复，避免等待两次请求。
+    setSources((current) =>
+      current.map((item) => (item.id === source.id ? { ...item, enabled: next.enabled } : item)),
+    );
     try {
-      const next = { ...source, enabled: !source.enabled };
       await api(
         'PUT',
         `/playlist/sources/${encodeURIComponent(source.id)}`,
@@ -760,6 +855,11 @@ export function PlaylistPage({
       ok(next.enabled ? '源已启用' : '源已禁用');
       await load();
     } catch (error) {
+      setSources((current) =>
+        current.map((item) =>
+          item.id === source.id ? { ...item, enabled: source.enabled } : item,
+        ),
+      );
       err(error instanceof Error ? error.message : String(error));
     } finally {
       setToggling('');
@@ -792,6 +892,7 @@ export function PlaylistPage({
         // 基线损坏时保留原值，等下次加载恢复。
       }
       const dirty = JSON.stringify(globalRef.current) !== globalBaseRef.current;
+      setGlobalDirty(dirty);
       if (dirty !== globalDirtyRef.current) {
         globalDirtyRef.current = dirty;
         reportDirty();
@@ -851,6 +952,44 @@ export function PlaylistPage({
       source.mode === 'sync' ? sum + (statuses[source.id]?.channels ?? 0) : sum,
     0,
   );
+
+  const sourceRows = useMemo(
+    () =>
+      sources.map((source) => {
+        const status = statuses[source.id];
+        const view = statusView(status, global.sync_warn_removal_ratio);
+        return { source, status, view, category: statusCategory(view) };
+      }),
+    [sources, statuses, global.sync_warn_removal_ratio],
+  );
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<StatusCategory, number> = {
+      ok: 0,
+      running: 0,
+      attention: 0,
+      idle: 0,
+    };
+    for (const row of sourceRows) counts[row.category] += 1;
+    return counts;
+  }, [sourceRows]);
+
+  const filtering = query.trim() !== '' || modeFilter !== 'all' || statusFilter !== 'all';
+  const filteredRows = useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    return sourceRows.filter(({ source, category }) => {
+      if (modeFilter !== 'all' && source.mode !== modeFilter) return false;
+      if (statusFilter !== 'all' && category !== statusFilter) return false;
+      if (!keyword) return true;
+      return `${source.name} ${source.url} ${source.id}`.toLowerCase().includes(keyword);
+    });
+  }, [sourceRows, modeFilter, statusFilter, query]);
+
+  const clearFilters = () => {
+    setQuery('');
+    setModeFilter('all');
+    setStatusFilter('all');
+  };
 
   if (route.kind !== 'list') {
     const initial =
@@ -918,6 +1057,8 @@ export function PlaylistPage({
               workspaceDirtyRef.current = false;
               globalDirtyRef.current = false;
               globalBaseRef.current = '';
+              setGlobalDirty(false);
+              setGlobalSaveError('');
               markDirty(false);
               setPendingLeave(null);
               window.history.pushState(null, '', target);
@@ -939,350 +1080,511 @@ export function PlaylistPage({
       <PageHead
         icon="subs"
         title="订阅源"
-        sub="聚合源在播放时读取源。托管源把频道保存到本地。"
+        sub="聚合源在播放时读取上游；托管源把频道同步到本地，可分组、授权与设置节目单。"
+        help="聚合：每次播放时读取源，不保存频道。托管：频道保存在本地，可以分组、授权、设置节目单。"
       >
-        <button onClick={() => openSource()} disabled={loading}>
+        <button
+          className="ghost"
+          title="重新读取订阅源列表与同步状态"
+          disabled={loading || refreshing}
+          onClick={() => void refresh()}
+        >
+          <Icon name="refresh" size={14} />
+          {refreshing ? '刷新中…' : '刷新'}
+        </button>
+        <button title="添加一个订阅源" disabled={loading} onClick={() => openSource()}>
+          <Icon name="plus" size={14} />
           添加源
         </button>
-        <Tip text="聚合：每次播放时读取源。托管：频道保存在本地，可以分组、授权、设置节目单。" />
       </PageHead>
 
       {loading ? (
         <Loading text="读取订阅源…" />
       ) : (
         <>
-      {unauthorizedSync > 0 ? (
-        <div className="msg warn">
-          有 {unauthorizedSync} 个托管分组还没有授权给普通用户。请到「用户与设备」页勾选。
-        </div>
-      ) : null}
-      {global.sync_total_warn > 0 && totalSyncChannels > global.sync_total_warn ? (
-        <div className="msg warn">
-          托管频道共 {totalSyncChannels} 条，超过建议上限 {global.sync_total_warn} 条。清单太大时，保存配置会变慢。
-        </div>
-      ) : null}
+          {unauthorizedSync > 0 ? (
+            <div className="msg warn">
+              有 {unauthorizedSync} 个托管分组还没有授权给普通用户。请到「用户与设备」页勾选。
+            </div>
+          ) : null}
+          {global.sync_total_warn > 0 && totalSyncChannels > global.sync_total_warn ? (
+            <div className="msg warn">
+              托管频道共 {totalSyncChannels} 条，超过建议上限 {global.sync_total_warn} 条。清单太大时，保存配置会变慢。
+            </div>
+          ) : null}
 
-      <div className="card">
-        <div className="row between">
-          <h2>订阅源</h2>
-          <span className="muted">{sources.length} 个源</span>
-        </div>
-        <div className="table-wrap">
-          <table className="table source-table">
-            <thead>
-              <tr>
-                <th>启用</th>
-                <th>名称</th>
-                <th>地址</th>
-                <th>模式</th>
-                <th className="right">频道 / 分组</th>
-                <th>最近同步</th>
-                <th>状态</th>
-                <th className="right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sources.map((source) => {
-                const status = statuses[source.id];
-                const view = statusView(status, global.sync_warn_removal_ratio);
-                const lastSuccess = status
-                  ? status.last_sync || status.last_ok
-                  : 0;
-                return (
-                  <tr key={source.id}>
-                    <td>
-                      <button
-                        className={`chip source-toggle ${source.enabled ? 'on' : 'off'}`}
-                        aria-pressed={source.enabled}
-                        title={source.enabled ? '当前已启用，点击禁用' : '当前已禁用，点击启用'}
-                        disabled={toggling === source.id}
-                        onClick={() => void toggleEnabled(source)}
-                      >
-                        {toggling === source.id
-                          ? '保存中…'
-                          : source.enabled
-                            ? '已启用'
-                            : '已禁用'}
-                      </button>
-                    </td>
-                    <td className="source-name">
-                      <strong>{source.name || source.id}</strong>
-                    </td>
-                    <td className="mono" style={{ maxWidth: 320, overflowWrap: 'anywhere' }}>
-                      {source.url}
-                    </td>
-                    <td>{sourceModeBadge(source)}</td>
-                    <td className="right">
-                      {source.mode === 'sync'
-                        ? `${status?.channels ?? 0} / ${status?.groups ?? 0}`
-                        : '—'}
-                    </td>
-                    <td>{when(lastSuccess)}</td>
-                    <td>
-                      {view ? (
-                        <div className="source-status">
-                          <HoverTip text={view.hint}>
-                            <Badge tone={view.tone}>{view.label}</Badge>
-                          </HoverTip>
-                          {view.note ? (
-                            <span
-                              className={`source-status-note ${
-                                view.tone === 'danger' ? 'danger-text' : 'muted'
-                              }`}
-                              title={view.note}
-                            >
-                              {view.note}
-                            </span>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </td>
-                    <td className="right source-actions">
-                      {source.mode === 'sync' && (
-                        <button
-                          className="ghost"
-                          title="马上同步这个源。已有任务在运行时排队等待"
-                          disabled={status?.syncing || status?.queued}
-                          onClick={() => void triggerSync(source.id)}
-                        >
-                          {status?.syncing
-                            ? '同步中…'
-                            : status?.queued
-                              ? '排队中…'
-                              : '立即同步'}
-                        </button>
-                      )}
-                      <button className="ghost" onClick={() => openSource(source)}>
-                        编辑
-                      </button>
-                      <button className="chip danger-text" onClick={() => void askDelete(source)}>
-                        删除
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-              {sources.length === 0 && (
-                <tr>
-                  <td colSpan={8} className="muted">
-                    暂无订阅源。点右上角「添加源」开始。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="row between">
-          <h2>全局设置</h2>
-          <button
-            title="系统保存所有全局设置。规则变化后，系统自动同步受影响的托管源。"
-            disabled={globalSaving}
-            onClick={() => void saveGlobal()}
+          <Card
+            title="源列表"
+            note={sources.length > 0 ? '状态每 5 秒刷新；启用开关即时保存。' : undefined}
           >
-            {globalSaving ? '保存中…' : '保存全局设置'}
-          </button>
-        </div>
-        {globalNotice ? (
-          <p className="hint" role="status">
-            {globalNotice}
-          </p>
-        ) : null}
-        <div className="form-grid four">
-          <label>
-            聚合缓存（秒）
-            <Tip text="这段时间内重复读取源时，直接使用上次结果。" />
-            <NumberBox
-              value={global.merge_ttl_secs}
-              onChange={(next) =>
-                setGlobal({ ...global, merge_ttl_secs: Number(next) || 300 })
-              }
-            />
-          </label>
-          <Field label="合并位置" tip="聚合内容放在每个用户订阅的哪一端。">
-            <Select
-              ariaLabel="合并位置"
-              value={global.merge_position}
-              options={[
-                { value: 'bottom', label: '底部', desc: '放在订阅末尾。' },
-                { value: 'top', label: '顶部', desc: '放在订阅开头。' },
-              ]}
-              onChange={(next) => setGlobal({ ...global, merge_position: next })}
-              compact
-            />
-          </Field>
-          <label className="check form-check">
-            <input
-              type="checkbox"
-              checked={global.sync_enabled}
-              onChange={(event) =>
-                setGlobal({ ...global, sync_enabled: event.target.checked })
-              }
-            />
-            <span>
-              自动同步
-              <Tip text="关闭后，托管源不会按计划自动同步。你仍可在列表里手动同步。" />
-            </span>
-          </label>
-        </div>
-        <div className="form-grid four">
-          <Field label="默认调度" tip="新建托管源默认使用的同步时间。">
-            <Select
-              ariaLabel="默认调度"
-              value={global.sync_schedule}
-              options={[
-                { value: 'interval', label: '按间隔', desc: '每隔一段时间同步一次。' },
-                { value: 'daily', label: '每天定时', desc: '每天在固定时间同步一次。' },
-              ]}
-              onChange={(next) => setGlobal({ ...global, sync_schedule: next })}
-              compact
-            />
-          </Field>
-          {global.sync_schedule === 'daily' ? (
-            <Field className="span-all" label="默认每天时间" tip="每天执行同步的时间；可添加多个。">
-              <DailyTimesInput
-                value={global.sync_daily_times}
-                onChange={(next) => setGlobal({ ...global, sync_daily_times: next })}
-                ariaLabel="默认每天时间"
-                emptyHint="至少添加一个时间点。"
-              />
-            </Field>
-          ) : (
-            <label>
-              默认间隔（秒）
-              <Tip text="两次同步之间等待的秒数。最短 300 秒。" />
-              <NumberBox
-                min={300}
-                value={global.sync_interval_secs}
-                onChange={(next) =>
-                  setGlobal({
-                    ...global,
-                    sync_interval_secs: Number(next) || 21600,
-                  })
+            {sources.length === 0 ? (
+              <Empty
+                icon="subs"
+                text="还没有订阅源。添加后可以聚合读取，或托管到本地管理。"
+                action={
+                  <button onClick={() => openSource()}>
+                    <Icon name="plus" size={14} />
+                    添加第一个源
+                  </button>
                 }
               />
-            </label>
-          )}
-        </div>
-        <div className="form-grid four">
-          <label>
-            单源频道上限
-            <Tip text="一个托管源最多导入多少条频道。填 0 表示不限。" />
-            <NumberBox
-              min={0}
-              value={global.sync_max_channels}
-              onChange={(next) =>
-                setGlobal({ ...global, sync_max_channels: Number(next) || 0 })
-              }
-            />
-          </label>
-          <label>
-            总频道提醒上限
-            <Tip text="托管频道总数超过这个值时给出提醒。填 0 表示不提醒。" />
-            <NumberBox
-              min={0}
-              value={global.sync_total_warn}
-              onChange={(next) =>
-                setGlobal({ ...global, sync_total_warn: Number(next) || 0 })
-              }
-            />
-          </label>
-          <label>
-            同步并发数
-            <Tip text="同时抓取多少个托管源。范围 1–16；并发越高，抓取越快，也越占用上游带宽。" />
-            <NumberBox
-              min={1}
-              max={16}
-              value={global.sync_concurrency}
-              onChange={(next) =>
-                setGlobal({ ...global, sync_concurrency: Number(next) || 1 })
-              }
-            />
-          </label>
-          <label>
-            同步抓取超时
-            <Tip text="单个托管源一次抓取的最长等待时间（秒）。范围 1–600。" />
-            <NumberBox
-              min={1}
-              max={600}
-              value={global.sync_fetch_timeout_secs}
-              onChange={(next) =>
-                setGlobal({
-                  ...global,
-                  sync_fetch_timeout_secs: Number(next) || 25,
-                })
-              }
-            />
-          </label>
-          <label>
-            缩水提醒比例
-            <Tip text="一次同步删除的频道超过这个比例时标黄。例如 0.2 表示 20%。" />
-            <NumberBox
-              min={0}
-              max={1}
-              step={0.05}
-              value={global.sync_warn_removal_ratio}
-              onChange={(next) =>
-                setGlobal({
-                  ...global,
-                  sync_warn_removal_ratio: Number(next) || 0,
-                })
-              }
-            />
-          </label>
-          <label className="check form-check">
-            <input
-              type="checkbox"
-              checked={global.sync_allow_empty}
-              onChange={(event) =>
-                setGlobal({ ...global, sync_allow_empty: event.target.checked })
-              }
-            />
-            <span>
-              允许空清单清空
-              <Tip text="开启后，源返回 0 条时会清空本地频道。关闭时保留原频道，只标记待确认。" />
-            </span>
-          </label>
-        </div>
-        <details className="name-rules-card global-name-rules">
-          <summary>
-            全局改名规则 · {global.name_rules.length} 条
-            <Tip text="源级规则未命中时按顺序应用。频道级改名优先；只改显示名，不删除频道。" />
-          </summary>
-          <NameRuleEditor
-            scope="global"
-            rules={global.name_rules}
-            onChange={(rules) => setGlobal({ ...global, name_rules: rules })}
-          />
-        </details>
-        <GroupMatchesEditor
-          rules={global.group_matches}
-          saveIssue={globalSaveIssue}
-          onChange={(group_matches) => setGlobal({ ...global, group_matches })}
-          groups={allGroups}
-          sources={sources.map((source) => ({
-            id: source.id,
-            name: source.name || source.id,
-            enabled: source.enabled,
-            mode: source.mode,
-          }))}
-          onGroupsRefresh={loadGroups}
-        />
-        <div className="span-all">
-          <PatternListEditor
-            label="全局排除"
-            hint="这些名字不会出现在聚合和同步结果里；支持 * 和 ?。"
-            value={global.global_exclude ?? []}
-            onChange={(global_exclude) => setGlobal({ ...global, global_exclude })}
-          />
-        </div>
-      </div>
+            ) : (
+              <>
+                <div className="filter-bar subs-filter-bar">
+                  <input
+                    type="search"
+                    className="search"
+                    aria-label="搜索订阅源"
+                    title="按名称、地址或 ID 搜索"
+                    placeholder="搜索名称、地址或 ID"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                  />
+                  <Select
+                    ariaLabel="按处理方式筛选"
+                    value={modeFilter}
+                    options={[
+                      { value: 'all', label: '全部方式' },
+                      { value: 'sync', label: '托管' },
+                      { value: 'aggregate', label: '聚合' },
+                    ]}
+                    onChange={(next) =>
+                      setModeFilter(next as 'all' | 'sync' | 'aggregate')
+                    }
+                    width={132}
+                  />
+                  <Select
+                    ariaLabel="按状态筛选"
+                    value={statusFilter}
+                    options={[
+                      { value: 'all', label: `全部状态（${sources.length}）` },
+                      { value: 'attention', label: `需关注（${categoryCounts.attention}）` },
+                      { value: 'running', label: `同步中 / 排队（${categoryCounts.running}）` },
+                      { value: 'ok', label: `正常（${categoryCounts.ok}）` },
+                      { value: 'idle', label: `未同步（${categoryCounts.idle}）` },
+                    ]}
+                    onChange={(next) =>
+                      setStatusFilter(next as 'all' | StatusCategory)
+                    }
+                    width={190}
+                  />
+                  {filtering ? (
+                    <button
+                      className="ghost"
+                      title="清除搜索与筛选条件"
+                      onClick={clearFilters}
+                    >
+                      <Icon name="close" size={14} />
+                      清除筛选
+                    </button>
+                  ) : null}
+                  <span className="muted filter-count" aria-live="polite">
+                    {filtering
+                      ? `显示 ${filteredRows.length} / ${sources.length} 个源`
+                      : `共 ${sources.length} 个源`}
+                  </span>
+                </div>
+
+                {filteredRows.length === 0 ? (
+                  <Empty
+                    icon="search"
+                    text="没有符合当前筛选条件的订阅源。"
+                    action={
+                      <button className="ghost" onClick={clearFilters}>
+                        清除筛选
+                      </button>
+                    }
+                  />
+                ) : (
+                  <div className="table-wrap">
+                    <table className="table source-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">启用</th>
+                          <th scope="col">订阅源</th>
+                          <th scope="col" className="right">频道 / 分组</th>
+                          <th scope="col">最近同步</th>
+                          <th scope="col">状态</th>
+                          <th scope="col" className="right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredRows.map(({ source, status, view }) => {
+                          const name = source.name || source.id;
+                          const lastSuccess = status
+                            ? status.last_sync || status.last_ok
+                            : 0;
+                          return (
+                            <tr key={source.id}>
+                              <td className="source-enable">
+                                <Switch
+                                  checked={source.enabled}
+                                  disabled={toggling === source.id}
+                                  label={`${source.enabled ? '停用' : '启用'}订阅源 ${name}`}
+                                  onChange={() => void toggleEnabled(source)}
+                                />
+                              </td>
+                              <td className="source-main">
+                                <div className="source-title">
+                                  <strong title={name}>{name}</strong>
+                                  {sourceModeBadge(source)}
+                                </div>
+                                <div className="source-url mono" title={source.url}>
+                                  {source.url}
+                                </div>
+                              </td>
+                              <td
+                                className="right source-counts"
+                                title={
+                                  source.mode === 'sync'
+                                    ? `托管频道 ${status?.channels ?? 0} 个 · 分组 ${status?.groups ?? 0} 个`
+                                    : undefined
+                                }
+                              >
+                                {source.mode === 'sync' ? (
+                                  <span className="source-count-pair">
+                                    <strong>{status?.channels ?? 0}</strong>
+                                    <span className="muted"> / {status?.groups ?? 0}</span>
+                                  </span>
+                                ) : (
+                                  <span className="muted">—</span>
+                                )}
+                              </td>
+                              <td className="source-last">
+                                {lastSuccess > 0 ? (
+                                  <span title={when(lastSuccess)}>{ago(lastSuccess)}</span>
+                                ) : (
+                                  <span className="muted">—</span>
+                                )}
+                              </td>
+                              <td>
+                                {view ? (
+                                  <div className="source-status">
+                                    <HoverTip text={view.hint}>
+                                      <Badge tone={view.tone}>{view.label}</Badge>
+                                    </HoverTip>
+                                    {view.note ? (
+                                      <span
+                                        className={`source-status-note ${
+                                          view.tone === 'danger' ? 'danger-text' : 'muted'
+                                        }`}
+                                        title={view.note}
+                                      >
+                                        {view.note}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <span className="muted">—</span>
+                                )}
+                              </td>
+                              <td className="right source-actions">
+                                <div className="source-action-group">
+                                  {source.mode === 'sync' ? (
+                                    <button
+                                      className="ghost"
+                                      title="马上同步这个源；已有任务在运行时排队等待"
+                                      aria-label={`立即同步 ${name}`}
+                                      disabled={status?.syncing || status?.queued}
+                                      onClick={() => void triggerSync(source.id)}
+                                    >
+                                      {status?.syncing
+                                        ? '同步中…'
+                                        : status?.queued
+                                          ? '排队中…'
+                                          : '立即同步'}
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    className="ghost"
+                                    title="编辑订阅源"
+                                    aria-label={`编辑 ${name}`}
+                                    onClick={() => openSource(source)}
+                                  >
+                                    编辑
+                                  </button>
+                                  <button
+                                    className="ghost danger-text"
+                                    title="删除订阅源"
+                                    aria-label={`删除 ${name}`}
+                                    onClick={() => void askDelete(source)}
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+          </Card>
+
+          <div className="subs-global">
+            <div className="subs-global-head">
+              <div>
+                <h2>全局设置</h2>
+                <span className="muted">聚合与托管共用的抓取参数和全局规则。</span>
+              </div>
+              {globalDirty ? <Badge tone="warn">未保存</Badge> : null}
+            </div>
+            {globalNotice ? (
+              <p className="hint" role="status">
+                {globalNotice}
+              </p>
+            ) : null}
+            {globalSaveError ? (
+              <p className="msg danger" role="alert">
+                {globalSaveError}
+              </p>
+            ) : null}
+
+            <Card title="同步与抓取" note="新建托管源默认继承这些参数。">
+              <div className="form-grid four">
+                <label>
+                  聚合缓存（秒）
+                  <Tip text="这段时间内重复读取源时，直接使用上次结果。" />
+                  <NumberBox
+                    value={global.merge_ttl_secs}
+                    onChange={(next) =>
+                      setGlobal({ ...global, merge_ttl_secs: Number(next) || 300 })
+                    }
+                  />
+                </label>
+                <Field label="合并位置" tip="聚合内容放在每个用户订阅的哪一端。">
+                  <Select
+                    ariaLabel="合并位置"
+                    value={global.merge_position}
+                    options={[
+                      { value: 'bottom', label: '底部', desc: '放在订阅末尾。' },
+                      { value: 'top', label: '顶部', desc: '放在订阅开头。' },
+                    ]}
+                    onChange={(next) => setGlobal({ ...global, merge_position: next })}
+                    compact
+                  />
+                </Field>
+                <label className="check form-check">
+                  <input
+                    type="checkbox"
+                    checked={global.sync_enabled}
+                    onChange={(event) =>
+                      setGlobal({ ...global, sync_enabled: event.target.checked })
+                    }
+                  />
+                  <span>
+                    自动同步
+                    <Tip text="关闭后，托管源不会按计划自动同步。你仍可在列表里手动同步。" />
+                  </span>
+                </label>
+              </div>
+              <div className="form-grid four">
+                <Field label="默认调度" tip="新建托管源默认使用的同步时间。">
+                  <Select
+                    ariaLabel="默认调度"
+                    value={global.sync_schedule}
+                    options={[
+                      { value: 'interval', label: '按间隔', desc: '每隔一段时间同步一次。' },
+                      { value: 'daily', label: '每天定时', desc: '每天在固定时间同步一次。' },
+                    ]}
+                    onChange={(next) => setGlobal({ ...global, sync_schedule: next })}
+                    compact
+                  />
+                </Field>
+                {global.sync_schedule === 'daily' ? (
+                  <Field
+                    className="span-all"
+                    label="默认每天时间"
+                    tip="每天执行同步的时间；可添加多个。"
+                  >
+                    <DailyTimesInput
+                      value={global.sync_daily_times}
+                      onChange={(next) => setGlobal({ ...global, sync_daily_times: next })}
+                      ariaLabel="默认每天时间"
+                      emptyHint="至少添加一个时间点。"
+                    />
+                  </Field>
+                ) : (
+                  <label>
+                    默认间隔（秒）
+                    <Tip text="两次同步之间等待的秒数。最短 300 秒。" />
+                    <NumberBox
+                      min={300}
+                      value={global.sync_interval_secs}
+                      onChange={(next) =>
+                        setGlobal({
+                          ...global,
+                          sync_interval_secs: Number(next) || 21600,
+                        })
+                      }
+                    />
+                  </label>
+                )}
+              </div>
+              <div className="form-grid four">
+                <label>
+                  单源频道上限
+                  <Tip text="一个托管源最多导入多少条频道。填 0 表示不限。" />
+                  <NumberBox
+                    min={0}
+                    value={global.sync_max_channels}
+                    onChange={(next) =>
+                      setGlobal({ ...global, sync_max_channels: Number(next) || 0 })
+                    }
+                  />
+                </label>
+                <label>
+                  总频道提醒上限
+                  <Tip text="托管频道总数超过这个值时给出提醒。填 0 表示不提醒。" />
+                  <NumberBox
+                    min={0}
+                    value={global.sync_total_warn}
+                    onChange={(next) =>
+                      setGlobal({ ...global, sync_total_warn: Number(next) || 0 })
+                    }
+                  />
+                </label>
+                <label>
+                  同步并发数
+                  <Tip text="同时抓取多少个托管源。范围 1–16；并发越高，抓取越快，也越占用上游带宽。" />
+                  <NumberBox
+                    min={1}
+                    max={16}
+                    value={global.sync_concurrency}
+                    onChange={(next) =>
+                      setGlobal({ ...global, sync_concurrency: Number(next) || 1 })
+                    }
+                  />
+                </label>
+                <label>
+                  同步抓取超时
+                  <Tip text="单个托管源一次抓取的最长等待时间（秒）。范围 1–600。" />
+                  <NumberBox
+                    min={1}
+                    max={600}
+                    value={global.sync_fetch_timeout_secs}
+                    onChange={(next) =>
+                      setGlobal({
+                        ...global,
+                        sync_fetch_timeout_secs: Number(next) || 25,
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  缩水提醒比例
+                  <Tip text="一次同步删除的频道超过这个比例时标黄。例如 0.2 表示 20%。" />
+                  <NumberBox
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={global.sync_warn_removal_ratio}
+                    onChange={(next) =>
+                      setGlobal({
+                        ...global,
+                        sync_warn_removal_ratio: Number(next) || 0,
+                      })
+                    }
+                  />
+                </label>
+                <label className="check form-check">
+                  <input
+                    type="checkbox"
+                    checked={global.sync_allow_empty}
+                    onChange={(event) =>
+                      setGlobal({ ...global, sync_allow_empty: event.target.checked })
+                    }
+                  />
+                  <span>
+                    允许空清单清空
+                    <Tip text="开启后，源返回 0 条时会清空本地频道。关闭时保留原频道，只标记待确认。" />
+                  </span>
+                </label>
+              </div>
+            </Card>
+
+            <Card
+              title="全局规则"
+              note="按顺序在所有源上生效；保存后自动同步受影响的托管源。"
+            >
+              <details className="name-rules-card global-name-rules">
+                <summary>
+                  全局改名规则 · {global.name_rules.length} 条
+                  <Tip text="源级规则未命中时按顺序应用。频道级改名优先；只改显示名，不删除频道。" />
+                </summary>
+                <NameRuleEditor
+                  scope="global"
+                  rules={global.name_rules}
+                  onChange={(rules) => setGlobal({ ...global, name_rules: rules })}
+                />
+              </details>
+              <GroupMatchesEditor
+                rules={global.group_matches}
+                saveIssue={globalSaveIssue}
+                onChange={(group_matches) => setGlobal({ ...global, group_matches })}
+                groups={allGroups}
+                sources={sources.map((source) => ({
+                  id: source.id,
+                  name: source.name || source.id,
+                  enabled: source.enabled,
+                  mode: source.mode,
+                }))}
+                onGroupsRefresh={loadGroups}
+              />
+              <div className="global-exclude">
+                <PatternListEditor
+                  label="全局排除"
+                  hint="这些名字不会出现在聚合和同步结果里；支持 * 和 ?。"
+                  value={global.global_exclude ?? []}
+                  onChange={(global_exclude) => setGlobal({ ...global, global_exclude })}
+                />
+              </div>
+            </Card>
+
+            {globalDirty ? (
+              <div className="save-bar" role="region" aria-label="未保存的全局设置">
+                <div className="save-bar-text">
+                  <Badge tone="warn">未保存</Badge>
+                  <span>全局设置已修改，保存后对受影响的托管源生效。</span>
+                </div>
+                <div className="row">
+                  <button
+                    className="ghost"
+                    disabled={globalSaving}
+                    onClick={() => setConfirmDiscardGlobal(true)}
+                  >
+                    放弃修改
+                  </button>
+                  <button
+                    disabled={globalSaving}
+                    title="保存全部全局设置（Ctrl/Cmd+S）"
+                    onClick={() => void saveGlobal()}
+                  >
+                    {globalSaving ? '保存中…' : '保存全局设置'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </>
       )}
 
 
+      {confirmDiscardGlobal ? (
+        <Confirm
+          title="放弃未保存的全局设置修改？"
+          text="将恢复到上次保存的设置。"
+          confirmText="放弃修改"
+          onCancel={() => setConfirmDiscardGlobal(false)}
+          onConfirm={() => {
+            setConfirmDiscardGlobal(false);
+            discardGlobal();
+          }}
+        />
+      ) : null}
       {pendingLeave ? (
         <Confirm
           title="离开全局设置？"
@@ -1294,6 +1596,8 @@ export function PlaylistPage({
             workspaceDirtyRef.current = false;
             globalDirtyRef.current = false;
             globalBaseRef.current = '';
+            setGlobalDirty(false);
+            setGlobalSaveError('');
             markDirty(false);
             setPendingLeave(null);
             window.history.pushState(null, '', target);
