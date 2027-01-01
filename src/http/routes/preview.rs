@@ -93,7 +93,12 @@ fn preview_master_error(error: PreviewMasterError) -> Response {
 
 /// 判定正文是否已足够确定为非清单内容。
 fn clearly_direct(body: &[u8]) -> bool {
-    let body = body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body);
+    // UTF-8 BOM 可能被网络分块拆开，等下一块再判断。
+    let bom = [0xef, 0xbb, 0xbf];
+    if body.len() < bom.len() && bom.starts_with(body) {
+        return false;
+    }
+    let body = body.strip_prefix(&bom).unwrap_or(body);
     let mut rest = body;
     while let Some((first, tail)) = rest.split_first() {
         if first.is_ascii_whitespace() {
@@ -447,5 +452,24 @@ pub async fn play_rest(
                 None => preview_error(StatusCode::NOT_FOUND, "not_found", "路径不存在"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clearly_direct;
+
+    #[test]
+    fn waits_for_split_magic_prefixes() {
+        assert!(!clearly_direct(&[]));
+        assert!(!clearly_direct(&[0xef]));
+        assert!(!clearly_direct(&[0xef, 0xbb]));
+        assert!(!clearly_direct(b"F"));
+        assert!(!clearly_direct(b"FL"));
+        assert!(clearly_direct(b"FLV\x01"));
+        assert!(clearly_direct(&[0xef, 0xbb, 0xbf, b'x']));
+        assert!(!clearly_direct(b"\xef\xbb\xbf#EXTM3U\n"));
+        assert!(!clearly_direct(b"#"));
+        assert!(clearly_direct(b"# not a playlist"));
     }
 }

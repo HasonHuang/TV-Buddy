@@ -25,6 +25,8 @@ const WINDOW_SEGS: usize = 6;
 const IDLE: Duration = Duration::from_secs(90);
 /// 单个 FLV tag 大小上限。防止异常数据占用内存。
 const MAX_TAG_BYTES: usize = 16 * 1024 * 1024;
+/// FLV 头偏移上限。上游给的偏移异常时丢弃连接，避免缓冲区无限增长。
+const MAX_HEADER_OFFSET: usize = 64 * 1024;
 /// 上游重连退避。
 const BACKOFF_MS: &[u64] = &[200, 1000, 2000];
 
@@ -278,10 +280,10 @@ fn spawn_reader(session: Arc<Session>, target: ResolvedTarget) {
                     continue;
                 }
             };
-            attempt = 0;
             let mut parser = FlvParser::new();
             let mut stream = response.bytes_stream();
             let mut stopped = false;
+            let mut got_chunk = false;
             while let Some(chunk) = stream.next().await {
                 if session.stop.load(Ordering::SeqCst) || session.idle_for() > IDLE {
                     stopped = true;
@@ -289,6 +291,10 @@ fn spawn_reader(session: Arc<Session>, target: ResolvedTarget) {
                 }
                 match chunk {
                     Ok(bytes) => {
+                        if !got_chunk && !bytes.is_empty() {
+                            got_chunk = true;
+                            attempt = 0;
+                        }
                         parser.push(&bytes, &mut |event| remuxer.handle(event, &session));
                     }
                     Err(error) => {
@@ -374,6 +380,10 @@ impl FlvParser {
                 self.buffer[7],
                 self.buffer[8],
             ]) as usize;
+            if data_offset > MAX_HEADER_OFFSET {
+                self.buffer.clear();
+                return;
+            }
             let start = data_offset.max(9) + 4;
             if self.buffer.len() < start {
                 return;
@@ -1005,6 +1015,16 @@ mod tests {
             .filter(|event| matches!(event, FlvEvent::Audio { .. }))
             .count();
         assert_eq!(audio, 1);
+    }
+
+    #[test]
+    fn rejects_oversized_header_offset() {
+        let mut parser = FlvParser::new();
+        let mut header = flv_header();
+        header[5..9].copy_from_slice(&(MAX_HEADER_OFFSET as u32 + 1).to_be_bytes());
+        parser.push(&header, &mut |_| panic!("不应产生事件"));
+        assert!(parser.buffer.is_empty());
+        assert!(!parser.header_done);
     }
 
     #[test]
