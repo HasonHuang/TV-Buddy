@@ -274,7 +274,7 @@
 
 | 规则 | 条件 | 结果 |
 | --- | --- | --- |
-| 抓取失败 | 网络错误、非 2xx、超时、读取失败 | 不改配置，记 `error` |
+| 抓取失败 | 网络错误、非 2xx、超时、读取失败、上游返回 HTML、XML 或文本错误页 | 不改配置，记 `error` |
 | 正文超限 | 超过 16 MiB | 不改配置，记 `error` |
 | 条数超限 | 计划条数超过 `max_channels` | 不改配置，记 `error` |
 | 空清单 | 计划 0 条、现有 > 0、`sync_allow_empty=false`、未 `force` | 不改配置，`needs_review=true`、`zero_blocked=true` |

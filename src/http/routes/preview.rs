@@ -180,7 +180,18 @@ async fn preflight(
             }
         }
     }
-    Ok(hls::classify_manifest_bytes(&body, content_type.as_deref()))
+    let kind = hls::classify_manifest_bytes(&body, content_type.as_deref());
+    if matches!(kind, ManifestKind::Direct | ManifestKind::Flv) {
+        let content_type = content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        let text = String::from_utf8_lossy(&body);
+        if crate::proxy::modes::looks_like_error_page(&content_type, &body)
+            || crate::proxy::modes::looks_like_html(&text)
+        {
+            tracing::warn!("预览预检上游不是媒体流");
+            return Err(upstream_error());
+        }
+    }
+    Ok(kind)
 }
 
 /// `POST /api/panel/play/session`：创建临时预览会话。

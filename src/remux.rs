@@ -301,6 +301,13 @@ fn cut(session: &Session, data: Vec<u8>, duration: f64) {
 }
 
 /// 起上游读取任务。
+fn next_backoff(session: &Session, attempt: &mut usize) -> Duration {
+    let index = (*attempt).min(session.backoff_ms.len().saturating_sub(1));
+    let delay = session.backoff_ms.get(index).copied().unwrap_or(1_000);
+    *attempt = attempt.saturating_add(1);
+    Duration::from_millis(delay)
+}
+
 fn spawn_reader(session: Arc<Session>, state: Arc<AppState>, url: String) {
     tokio::spawn(async move {
         let mut parser = Parser::new();
@@ -317,40 +324,98 @@ fn spawn_reader(session: Arc<Session>, state: Arc<AppState>, url: String) {
                 Ok(response) if response.status().is_success() => response,
                 Ok(response) => {
                     warn!(url = %url, status = %response.status(), "remux 上游状态异常");
-                    let delay = session
-                        .backoff_ms
-                        .get(attempt.min(session.backoff_ms.len() - 1))
-                        .copied()
-                        .unwrap_or(1_000);
-                    attempt = attempt.saturating_add(1);
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    tokio::time::sleep(next_backoff(&session, &mut attempt)).await;
                     continue;
                 }
                 Err(error) => {
                     warn!(url = %url, %error, "remux 上游连接失败");
-                    let delay = session
-                        .backoff_ms
-                        .get(attempt.min(session.backoff_ms.len() - 1))
-                        .copied()
-                        .unwrap_or(1_000);
-                    attempt = attempt.saturating_add(1);
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    tokio::time::sleep(next_backoff(&session, &mut attempt)).await;
                     continue;
                 }
             };
-            attempt = 0;
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if crate::proxy::modes::is_html_content_type(&content_type)
+                || content_type.contains("json")
+                || content_type.contains("javascript")
+                || content_type.contains("xml")
+            {
+                warn!(url = %url, content_type = %content_type, "remux 上游是文本页面");
+                tokio::time::sleep(next_backoff(&session, &mut attempt)).await;
+                continue;
+            }
+            let mut sniff = Vec::new();
+            let mut pending = Vec::new();
+            let mut decided = false;
+            let mut rejected = false;
             loop {
                 if session.stop.load(Ordering::SeqCst) {
                     return;
                 }
                 match response.chunk().await {
-                    Ok(Some(chunk)) => parser.push(&chunk, &session),
-                    Ok(None) => break,
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if !decided {
+                            let room = crate::proxy::modes::SNIFF_BYTES.saturating_sub(sniff.len());
+                            let take = chunk.len().min(room);
+                            sniff.extend_from_slice(&chunk[..take]);
+                            pending.push(chunk);
+                            if sniff.len() >= crate::proxy::modes::SNIFF_BYTES {
+                                decided = true;
+                                if crate::proxy::modes::looks_like_text(&sniff) {
+                                    warn!(url = %url, "remux 上游返回文本错误页");
+                                    rejected = true;
+                                    break;
+                                }
+                                attempt = 0;
+                                for part in pending.drain(..) {
+                                    parser.push(part.as_ref(), &session);
+                                }
+                            }
+                        } else {
+                            parser.push(&chunk, &session);
+                        }
+                    }
+                    Ok(None) => {
+                        if !decided {
+                            if !sniff.is_empty() && crate::proxy::modes::looks_like_text(&sniff) {
+                                warn!(url = %url, "remux 上游返回文本错误页");
+                                rejected = true;
+                            } else {
+                                attempt = 0;
+                                for part in pending.drain(..) {
+                                    parser.push(part.as_ref(), &session);
+                                }
+                            }
+                        }
+                        break;
+                    }
                     Err(error) => {
+                        if !decided {
+                            if !sniff.is_empty() && crate::proxy::modes::looks_like_text(&sniff) {
+                                warn!(url = %url, "remux 上游返回文本错误页");
+                                rejected = true;
+                            } else {
+                                attempt = 0;
+                                for part in pending.drain(..) {
+                                    parser.push(part.as_ref(), &session);
+                                }
+                            }
+                        }
                         warn!(url = %url, %error, "remux 上游读取失败");
                         break;
                     }
                 }
+            }
+            if rejected {
+                tokio::time::sleep(next_backoff(&session, &mut attempt)).await;
+                continue;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

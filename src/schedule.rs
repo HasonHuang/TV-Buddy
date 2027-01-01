@@ -386,6 +386,11 @@ async fn record(state: Arc<AppState>, task: Task, end: i64, stop: Arc<AtomicBool
                 continue;
             }
         };
+        if !crate::proxy::modes::looks_like_hls(&text) {
+            note = "上游不是有效 HLS 清单".to_string();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         if crate::proxy::media::is_master(&text) {
             if let Some((_, variant)) = crate::proxy::media::best_variant(&text, &final_url) {
                 url = variant;

@@ -34,6 +34,13 @@ import { Icon } from './icons';
 import { sha256Hex } from './sha256';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import {
+  appliedLimitValues,
+  formatSampleSize,
+  QUALITY_LIMIT_MAX_SECS,
+  QUALITY_SAMPLE_BUFFER_SECS,
+  qualityLimitAdvice,
+} from './quality-limits.js';
+import {
   Badge,
   Card,
   Confirm,
@@ -136,43 +143,43 @@ const QUALITY_PRESETS: QualityPreset[] = [
   {
     id: 'speed',
     label: '测速筛查',
-    desc: '下载样本并测速。按速率筛选频道时使用。',
+    desc: '下载样本并测速。顺序采样 2 个切片，每段最多 2.5 秒。按速率筛选频道时使用。',
     values: presetValues({
       'quality.probe_mode': 'speed',
       'quality.timeout_secs': 10,
-      'quality.speed_timeout_secs': 10,
+      'quality.speed_timeout_secs': 8,
       'quality.concurrency': 4,
-      'quality.sample_bytes_kb': 2048,
-      'quality.sample_secs': 2,
+      'quality.sample_bytes_kb': 8192,
+      'quality.sample_secs': 2.5,
       'quality.sample_segments': 2,
     }),
   },
   {
     id: 'accurate-speed',
     label: '精准测速',
-    desc: '延长采样时间并平均 4 个切片。适合高带宽线路下需要准确速率的场景，耗时和流量最高。',
+    desc: '顺序采样 2 个切片，每段最多 4 秒。单段读取更长，减少首包与突发影响。适合需要准确速率的场景。',
     values: presetValues({
       'quality.probe_mode': 'speed',
       'quality.timeout_secs': 15,
-      'quality.speed_timeout_secs': 15,
+      'quality.speed_timeout_secs': 9,
       'quality.concurrency': 3,
-      'quality.sample_bytes_kb': 8192,
-      'quality.sample_secs': 10,
-      'quality.sample_segments': 4,
+      'quality.sample_bytes_kb': 16384,
+      'quality.sample_secs': 4,
+      'quality.sample_segments': 2,
     }),
   },
   {
     id: 'full',
     label: '完整画质',
-    desc: '先测速，再用 ffprobe 识别分辨率。使用均衡采样参数，需要画质筛选时使用。',
+    desc: '先测速，再用 ffprobe 识别分辨率。顺序采样 2 个切片，每段最多 2.5 秒。',
     values: presetValues({
       'quality.probe_mode': 'full',
       'quality.timeout_secs': 15,
-      'quality.speed_timeout_secs': 15,
+      'quality.speed_timeout_secs': 8,
       'quality.concurrency': 3,
       'quality.sample_bytes_kb': 8192,
-      'quality.sample_secs': 10,
-      'quality.sample_segments': 3,
+      'quality.sample_secs': 2.5,
+      'quality.sample_segments': 2,
       'quality.ffprobe': true,
       'quality.probe_concurrency': 1,
       'quality.max_ffprobe_per_run': 0,
@@ -185,7 +192,7 @@ const QUALITY_PRESETS: QualityPreset[] = [
     values: presetValues({
       'quality.probe_mode': 'speed',
       'quality.timeout_secs': 10,
-      'quality.speed_timeout_secs': 10,
+      'quality.speed_timeout_secs': 7,
       'quality.concurrency': 6,
       'quality.sample_bytes_kb': 1024,
       'quality.sample_secs': 1.5,
@@ -206,7 +213,7 @@ function presetSummary(values: Record<string, string | number | boolean>): strin
   const channelLimit = number('quality.max_channels_per_run');
   return [
     `档位 ${mode}`,
-    `超时 ${number('quality.timeout_secs')} 秒`,
+    `单频道最长 ${number('quality.timeout_secs')} 秒`,
     `全局并发 ${number('quality.concurrency')}`,
     `采样 ${number('quality.sample_bytes_kb')} KiB / ${number('quality.sample_secs')} 秒 / ${number('quality.sample_segments')} 段`,
     budget > 0 ? `流量预算 ${budget} MB` : '流量不限',
@@ -1528,6 +1535,7 @@ function RulesTab({
 }) {
   const { node, ok, err } = useToast();
   const summaryId = useId();
+  const limitAdviceId = useId();
   const cacheCardRef = useRef<HTMLDivElement | null>(null);
   const cacheTitleRef = useRef<HTMLHeadingElement | null>(null);
   const [draft, setDraft] = useState<Cfg | null>(null);
@@ -1804,6 +1812,52 @@ function RulesTab({
   const cacheMaxEntries = asNumber(draft, 'quality.probe_cache_max_entries');
   const qualityEnabled = asBool(draft, 'quality.enabled');
   const queueEnabled = asBool(draft, 'quality.queue_enabled');
+  const timeoutSecs = asNumber(draft, 'quality.timeout_secs');
+  const speedTimeoutSecs = asNumber(draft, 'quality.speed_timeout_secs');
+  const sampleSecs = asNumber(draft, 'quality.sample_secs');
+  const sampleBytesKb = asNumber(draft, 'quality.sample_bytes_kb');
+  const sampleSegments = asNumber(draft, 'quality.sample_segments');
+  const limitAdvice = qualityLimitAdvice({
+    probeMode: actualProbe,
+    timeoutSecs,
+    speedTimeoutSecs,
+    sampleSecs,
+    sampleSegments,
+    sampleBytesKb,
+    ffprobe: ffprobeEnabled,
+    ffprobeTimeoutSecs: asNumber(draft, 'quality.ffprobe_timeout_secs'),
+  });
+  const applyLimitSuggestions = () => {
+    if (!limitAdvice.canApply) return;
+    setSelectedPreset('');
+    const nextValues = appliedLimitValues(
+      { timeoutSecs, speedTimeoutSecs },
+      limitAdvice,
+    );
+    setDraft((prev) => {
+      if (!prev) return prev;
+      let next = prev;
+      if (nextValues.timeoutSecs !== timeoutSecs) {
+        next = setPath(next, 'quality.timeout_secs', nextValues.timeoutSecs);
+      }
+      if (nextValues.speedTimeoutSecs !== speedTimeoutSecs) {
+        next = setPath(
+          next,
+          'quality.speed_timeout_secs',
+          nextValues.speedTimeoutSecs,
+        );
+      }
+      return next;
+    });
+  };
+  const channelTimeoutHint = limitAdvice.sampling
+    ? limitAdvice.suggestedChannelWithinMax
+      ? `秒，1–120；建议至少 ${limitAdvice.suggestedChannelTimeoutSecs} 秒`
+      : `秒，1–120；按当前采样需 ${limitAdvice.suggestedChannelTimeoutSecs} 秒，超过上限`
+    : '秒，1–120';
+  const speedTimeoutHint = limitAdvice.sampling
+    ? `秒，1–120；建议至少 ${limitAdvice.suggestedSpeedTimeoutSecs} 秒`
+    : '秒，1–120';
   const probeHint =
     configuredProbe === 'full' && !ffprobeEnabled
       ? '实际档位：测速（ffprobe 未启用）'
@@ -1968,26 +2022,154 @@ function RulesTab({
               onChange={(next) => update('quality.probe_mode', next)}
             />
           </Field>
-          <Field label="校验超时" tip="建立连接或读取清单的单次请求超时。超过后按失败处理；线路较慢时可调大。" hint="秒，1–120">
+          <Field
+            label="单频道检测时长"
+            tip="每个频道从开始检测到结束的最长时间。它包含读取清单、测速采样和识别分辨率。达到上限后停止该频道。已测得的数据仍参与判定。"
+            hint={channelTimeoutHint}
+          >
             <NumberInput
+              ariaLabel="单频道检测时长"
+              describedBy={limitAdviceId}
               min={1}
               max={120}
-              value={asNumber(draft, 'quality.timeout_secs')}
+              value={timeoutSecs}
               onChange={(value) => update('quality.timeout_secs', value)}
             />
           </Field>
           <Field
-            label="测速超时"
-            tip="单个切片或连续流的测速请求总超时。它包含连接时间与采样时间，必须大于测速采样时长，建议至少多 5 秒。"
-            hint="秒，1–120"
+            label="单次测速请求超时"
+            tip="HLS 变体请求、HLS 切片请求与 ffprobe 等待的最长等待时间。等待时间包含连接、首包等待和采样。实际等待时间不会超过单频道检测时长的剩余时间。连续流采样不使用该值，只受采样时长和单频道检测时长限制。"
+            hint={speedTimeoutHint}
           >
             <NumberInput
+              ariaLabel="单次测速请求超时"
+              describedBy={limitAdviceId}
               min={1}
               max={120}
-              value={asNumber(draft, 'quality.speed_timeout_secs')}
+              value={speedTimeoutSecs}
               onChange={(value) => update('quality.speed_timeout_secs', value)}
             />
           </Field>
+          <Field
+            label="测速采样时长"
+            tip="每个 HLS 切片或每条连续流最多读取的时长。HLS 按采样分段顺序执行。读取上限从收到响应头后开始计时；速率计算包含连接与首包等待。采样时长过短时，首包延迟和瞬时速率波动对结果的影响更大。"
+            hint="秒，0.5–30；仅测速档与完整档生效"
+          >
+            <NumberInput
+              ariaLabel="测速采样时长"
+              describedBy={limitAdviceId}
+              min={0.5}
+              max={30}
+              step={0.5}
+              value={sampleSecs}
+              onChange={(value) => update('quality.sample_secs', value)}
+            />
+          </Field>
+          <Field
+            label="测速采样字节"
+            tip="每个 HLS 切片或每条连续流最多下载的字节数。该值不是总流量上限。HLS 的总采样上限约为该值乘以采样分段数。该值过小时，高速流会被提前截断，首包延迟的影响也会变大。"
+            hint="KiB，64–65536"
+          >
+            <NumberInput
+              ariaLabel="测速采样字节"
+              describedBy={limitAdviceId}
+              min={64}
+              max={65536}
+              value={sampleBytesKb}
+              onChange={(value) => update('quality.sample_bytes_kb', value)}
+            />
+          </Field>
+          <Field
+            label="测速采样分段"
+            tip="HLS 每次测速顺序采样的切片数。清单最后一个切片不采样。段数越多，越能平均切片之间的波动。每段都会增加一次首包等待，总耗时也随之增加。连续流不使用该值。"
+            hint="1–8；仅测速档与完整档生效"
+          >
+            <NumberInput
+              ariaLabel="测速采样分段"
+              describedBy={limitAdviceId}
+              min={1}
+              max={8}
+              value={sampleSegments}
+              onChange={(value) => update('quality.sample_segments', value)}
+            />
+          </Field>
+          <div className="field quality-field-wide">
+            <div
+              className={`msg ${limitAdvice.hasWarning ? 'warn' : 'info'} quality-limit-panel`}
+              id={limitAdviceId}
+              aria-live="polite"
+            >
+              {limitAdvice.sampling ? (
+                <>
+                  <div className="quality-limit-title">参数联动建议</div>
+                  <div>
+                    {`HLS 请求与 ffprobe 等待建议 ${limitAdvice.suggestedSpeedTimeoutSecs} 秒：采样 ${limitAdvice.sampleSecs} 秒 + 余量 ${QUALITY_SAMPLE_BUFFER_SECS} 秒。连续流采样不使用该值。`}
+                  </div>
+                  <div>
+                    {`单频道检测时长建议 ${limitAdvice.suggestedChannelTimeoutSecs} 秒：HLS 顺序采样 ${limitAdvice.sampleSecs} 秒 × ${limitAdvice.sampleSegments} 段 + 余量 ${QUALITY_SAMPLE_BUFFER_SECS} 秒${limitAdvice.ffprobeReserveSecs > 0 ? ` + ffprobe ${limitAdvice.ffprobeReserveSecs} 秒` : ''}。连续流至少需要 ${limitAdvice.continuousTimeoutSecs} 秒。建议值按整秒向上取整。余量用于连接、首包与清单读取。HLS 每段请求都包含一次首包等待；首包延迟高或清单读取慢时，实际耗时可能超过建议值。`}
+                  </div>
+                  <div>
+                    {`最大采样量：连续流 ${formatSampleSize(limitAdvice.maxContinuousBytesKb)}；HLS ${formatSampleSize(limitAdvice.maxHlsBytesKb)}（${sampleBytesKb} KiB × ${limitAdvice.sampleSegments} 段）。字节上限按每个切片或每条连续流计算。`}
+                  </div>
+                  {limitAdvice.hasWarning ? (
+                    <div className="quality-limit-warnings">
+                      {limitAdvice.timeoutShort ? (
+                        <div>
+                          {`当前单频道检测时长 ${timeoutSecs} 秒，小于建议 ${limitAdvice.suggestedChannelTimeoutSecs} 秒。达到总时长后，后续采样会停止；已读字节仍会计算速率。${
+                            limitAdvice.suggestedSampleSecs !== null
+                              ? `可把采样时长缩短到 ${limitAdvice.suggestedSampleSecs} 秒以内。`
+                              : '请增大单频道检测时长。'
+                          }`}
+                        </div>
+                      ) : null}
+                      {limitAdvice.speedTimeoutShort ? (
+                        <div>
+                          {`当前单次测速请求超时 ${speedTimeoutSecs} 秒，小于建议 ${limitAdvice.suggestedSpeedTimeoutSecs} 秒。HLS 切片请求或 ffprobe 等待可能在完成前超时。`}
+                        </div>
+                      ) : null}
+                      {limitAdvice.speedTimeoutExceedsChannel ? (
+                        <div>
+                          {`单次测速请求超时 ${speedTimeoutSecs} 秒，大于单频道检测时长 ${timeoutSecs} 秒。实际等待时间不超过剩余时间。`}
+                        </div>
+                      ) : null}
+                      {!limitAdvice.suggestedChannelWithinMax ? (
+                        <div>
+                          {`建议单频道检测时长 ${limitAdvice.suggestedChannelTimeoutSecs} 秒，超过上限 ${QUALITY_LIMIT_MAX_SECS} 秒。请缩短采样时长或减少采样分段。`}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div>当前参数满足建议值。</div>
+                  )}
+                  {limitAdvice.canApply ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={applyLimitSuggestions}
+                    >
+                      填入建议值
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <div className="quality-limit-title">
+                    {actualProbe === 'playlist' ? '清单档参数说明' : '连通档参数说明'}
+                  </div>
+                  <div>
+                    {actualProbe === 'playlist'
+                      ? '当前为清单档。检测只读取清单与首个切片的响应头。采样时长、采样字节和采样分段不生效。首个切片请求受单次测速请求超时限制。'
+                      : '当前为连通档。检测只建立连接，不读取切片。采样时长、采样字节和采样分段不生效。'}
+                  </div>
+                  {limitAdvice.speedTimeoutExceedsChannel ? (
+                    <div>
+                      {`单次测速请求超时 ${speedTimeoutSecs} 秒，大于单频道检测时长 ${timeoutSecs} 秒。实际等待时间不超过剩余时间。`}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </div>
           <Field
             label="校验并发"
             tip="所有检测任务合计的同时探测频道数。调大可缩短一轮耗时，但会占用更多本机带宽；带宽不足时反而测不准。"
@@ -2045,43 +2227,6 @@ function RulesTab({
               max={86400}
               value={asNumber(draft, 'quality.gate_time_budget_secs')}
               onChange={(value) => update('quality.gate_time_budget_secs', value)}
-            />
-          </Field>
-          <Field
-            label="测速采样时长"
-            tip="每个切片或连续流最多采样多久。连续流至少 10 秒才稳定；时间越长越准，但耗时与流量更大。"
-            hint="秒，0.5–30"
-          >
-            <NumberInput
-              min={0.5}
-              max={30}
-              step={0.5}
-              value={asNumber(draft, 'quality.sample_secs')}
-              onChange={(value) => update('quality.sample_secs', value)}
-            />
-          </Field>
-          <Field
-            label="测速采样字节"
-            tip="每个切片或连续流最多下载多少字节。应大于单个切片大小（常见约 4–5 MB），否则会提前截断采样。"
-            hint="KiB，64–65536"
-          >
-            <NumberInput
-              min={64}
-              max={65536}
-              value={asNumber(draft, 'quality.sample_bytes_kb')}
-              onChange={(value) => update('quality.sample_bytes_kb', value)}
-            />
-          </Field>
-          <Field
-            label="测速采样分段"
-            tip="HLS 每次测速取末尾连续多少个切片求平均。段数越多越稳定，流量与耗时也越高；建议 3–4 段。"
-            hint="1–8"
-          >
-            <NumberInput
-              min={1}
-              max={8}
-              value={asNumber(draft, 'quality.sample_segments')}
-              onChange={(value) => update('quality.sample_segments', value)}
             />
           </Field>
         </div>

@@ -30,10 +30,36 @@ pub fn parse_auto(text: &str) -> Vec<Entry> {
     }
 }
 
-fn looks_like_m3u(text: &str) -> bool {
+pub fn looks_like_m3u(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.lines().any(|line| {
         let line = line.trim_start();
         line.starts_with("#EXTM3U") || line.starts_with("#EXTINF:") || line.starts_with("#EXT-X-")
+    })
+}
+
+/// 正文是否包含 TVLIST 结构行。
+///
+/// 跳过 BOM、空行与注释，接受分组行或至少一个带 URL 的频道行。
+pub fn looks_like_tvlist(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.lines().any(|raw| {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let Some((left, right)) = line.split_once(',') else {
+            return false;
+        };
+        let name = left.trim();
+        let right = right.trim();
+        if right.eq_ignore_ascii_case("#genre#") {
+            return true;
+        }
+        !name.is_empty()
+            && split_tvlist_addresses(right)
+                .into_iter()
+                .any(looks_like_url)
     })
 }
 
@@ -402,5 +428,23 @@ CCTV-2,http://up/2.m3u8#http://up/3.m3u8\n\
     fn parse_auto_keeps_unknown_text_empty() {
         assert!(parse_auto("不是列表\n没有逗号\n").is_empty());
         assert!(parse_auto("标题,不是地址\n").is_empty());
+    }
+
+    #[test]
+    fn looks_like_tvlist_skips_blank_comment_and_accepts_direct_channel() {
+        assert!(looks_like_tvlist("\n# comment\n分组,#genre#\n"));
+        assert!(looks_like_tvlist("# comment\nCCTV-1,http://up/1.m3u8\n"));
+        assert!(looks_like_tvlist(&format!("\u{feff}{TVLIST_SAMPLE}")));
+        assert!(!looks_like_tvlist("sign error"));
+        assert!(!looks_like_tvlist("标题,不是地址"));
+        assert!(!looks_like_tvlist("<!DOCTYPE html><html></html>"));
+    }
+
+    #[test]
+    fn looks_like_m3u_accepts_bom_and_rejects_error_text() {
+        assert!(looks_like_m3u(&format!("\u{feff}{SAMPLE}")));
+        assert!(looks_like_m3u("#EXTINF:-1,频道\nhttp://up/1.m3u8\n"));
+        assert!(!looks_like_m3u("sign error"));
+        assert!(!looks_like_m3u("<!DOCTYPE html><html></html>"));
     }
 }

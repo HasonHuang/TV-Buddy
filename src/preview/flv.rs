@@ -280,10 +280,30 @@ fn spawn_reader(session: Arc<Session>, target: ResolvedTarget) {
                     continue;
                 }
             };
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if crate::proxy::modes::is_html_content_type(&content_type)
+                || content_type.contains("json")
+                || content_type.contains("javascript")
+                || content_type.contains("xml")
+            {
+                warn!(content_type = %content_type, "FLV 预览上游是文本页面");
+                let delay = backoff(attempt);
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
+            }
             let mut parser = FlvParser::new();
             let mut stream = response.bytes_stream();
             let mut stopped = false;
-            let mut got_chunk = false;
+            let mut sniff = Vec::new();
+            let mut pending = Vec::new();
+            let mut decided = false;
+            let mut rejected = false;
             while let Some(chunk) = stream.next().await {
                 if session.stop.load(Ordering::SeqCst) || session.idle_for() > IDLE {
                     stopped = true;
@@ -291,15 +311,59 @@ fn spawn_reader(session: Arc<Session>, target: ResolvedTarget) {
                 }
                 match chunk {
                     Ok(bytes) => {
-                        if !got_chunk && !bytes.is_empty() {
-                            got_chunk = true;
-                            attempt = 0;
+                        if bytes.is_empty() {
+                            continue;
                         }
-                        parser.push(&bytes, &mut |event| remuxer.handle(event, &session));
+                        if !decided {
+                            let room = crate::proxy::modes::SNIFF_BYTES.saturating_sub(sniff.len());
+                            let take = bytes.len().min(room);
+                            sniff.extend_from_slice(&bytes[..take]);
+                            pending.push(bytes);
+                            if sniff.len() >= crate::proxy::modes::SNIFF_BYTES {
+                                decided = true;
+                                if crate::proxy::modes::looks_like_text(&sniff) {
+                                    warn!("FLV 预览上游返回文本错误页");
+                                    rejected = true;
+                                    break;
+                                }
+                                attempt = 0;
+                                for part in pending.drain(..) {
+                                    parser.push(part.as_ref(), &mut |event| {
+                                        remuxer.handle(event, &session)
+                                    });
+                                }
+                            }
+                        } else {
+                            parser.push(&bytes, &mut |event| remuxer.handle(event, &session));
+                        }
                     }
                     Err(error) => {
+                        if !decided {
+                            decided = true;
+                            if !sniff.is_empty() && crate::proxy::modes::looks_like_text(&sniff) {
+                                warn!("FLV 预览上游返回文本错误页");
+                                rejected = true;
+                            } else {
+                                attempt = 0;
+                                for part in pending.drain(..) {
+                                    parser.push(part.as_ref(), &mut |event| {
+                                        remuxer.handle(event, &session)
+                                    });
+                                }
+                            }
+                        }
                         warn!(error = %error.without_url(), "FLV 预览读取中断");
                         break;
+                    }
+                }
+            }
+            if !stopped && !decided && !rejected {
+                if !sniff.is_empty() && crate::proxy::modes::looks_like_text(&sniff) {
+                    warn!("FLV 预览上游返回文本错误页");
+                } else {
+                    attempt = 0;
+                    for part in pending.drain(..) {
+                        parser.push(part.as_ref(), &mut |event| remuxer.handle(event, &session));
                     }
                 }
             }

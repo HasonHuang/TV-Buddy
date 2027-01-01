@@ -290,6 +290,11 @@ async fn redirect_entry(
     let resolved = if proxy::modes::wants_best_quality(&group.redirect_mode) {
         match fetch_playlist_with_url(state, channel_url, &group.id, cid).await {
             Ok((text, final_url)) => {
+                if !proxy::modes::looks_like_hls(&text) && !proxy::modes::looks_like_mpd(&text) {
+                    tracing::warn!(url = %channel_url, "上游不是有效清单");
+                    state.stats.record_upstream_failure();
+                    return redirect_asset(config, &config.server.error_url);
+                }
                 proxy::modes::best_variant(&text, &final_url).unwrap_or(final_url)
             }
             // 失败不缓存（S-MODE-08）。
@@ -325,6 +330,11 @@ async fn rewrite_entry(
                 return redirect_asset(config, &config.server.error_url);
             }
         };
+    if !proxy::modes::looks_like_hls(&upstream) && !proxy::modes::looks_like_mpd(&upstream) {
+        tracing::warn!(url = %channel_url, "上游不是有效清单");
+        state.stats.record_upstream_failure();
+        return redirect_asset(config, &config.server.error_url);
+    }
     let rendered = proxy::rewrite_media(&upstream, &final_url, &group.id, cid, &[], false, "", "");
     state.playlists.put(&key, rendered.body.clone());
     rewrite_response(rendered.body)
@@ -699,6 +709,11 @@ async fn proxy_entry(
             .unwrap_or(0);
         return proxy_mpd(&upstream, gid, cid, &channel_url, self_base, keep, slice);
     }
+    if !proxy::modes::looks_like_hls(&upstream) {
+        tracing::warn!(%gid, %cid, "上游不是有效 HLS 清单");
+        state.stats.record_upstream_failure();
+        return redirect_asset(config, &config.server.error_url);
+    }
     if proxy::media::is_master(&upstream) {
         return master_entry(&upstream, &channel_url, gid, cid, self_base, ext, slice);
     }
@@ -929,6 +944,11 @@ async fn variant_playlist(
     };
     if proxy::modes::looks_like_mpd(&text) {
         return dash_body(text);
+    }
+    if !proxy::modes::looks_like_hls(&text) {
+        tracing::warn!(url = %variant_url, "变体不是有效 HLS 清单");
+        state.stats.record_upstream_failure();
+        return redirect_asset(&config, &config.server.error_url);
     }
     let slice = crate::sign::prefix(&config, gid, cid);
     media_entry(
@@ -1579,7 +1599,7 @@ async fn stream_segment(
     }
     let cache_control = segment_cache_control(&state, first);
     let config = state.snapshot();
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
             // v0.8.2 实测：上游切片 404 也先回 200，正文为空；日志记片段拉取失败。
@@ -1593,9 +1613,65 @@ async fn stream_segment(
             return empty_segment_response(&config, &ext, &cache_control);
         }
     };
+    let upstream_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if crate::proxy::modes::is_html_content_type(&upstream_type)
+        || upstream_type.contains("json")
+        || upstream_type.contains("javascript")
+        || upstream_type.contains("xml")
+    {
+        tracing::warn!(url = %url, content_type = %upstream_type, "片段上游是文本错误页");
+        state.stats.record_upstream_failure();
+        return empty_segment_response(&config, &ext, &cache_control);
+    }
+    let declared = response.content_length();
+    let mut prefix = Vec::new();
+    let mut prefix_eof = false;
+    while prefix.len() < crate::proxy::modes::SNIFF_BYTES {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                if bytes.is_empty() {
+                    continue;
+                }
+                prefix.extend_from_slice(&bytes);
+            }
+            Ok(None) => {
+                prefix_eof = true;
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(url = %url, error = %error, "片段下载中断");
+                let sniff_len = prefix.len().min(crate::proxy::modes::SNIFF_BYTES);
+                if sniff_len > 0
+                    && (crate::proxy::modes::looks_like_text(&prefix[..sniff_len])
+                        || crate::proxy::modes::looks_like_html(&String::from_utf8_lossy(
+                            &prefix[..sniff_len],
+                        )))
+                {
+                    state.stats.record_upstream_failure();
+                    return empty_segment_response(&config, &ext, &cache_control);
+                }
+                return segment_response(prefix, &ext, &cache_control);
+            }
+        }
+    }
+    let sniff_len = prefix.len().min(crate::proxy::modes::SNIFF_BYTES);
+    if sniff_len > 0 {
+        let head = &prefix[..sniff_len];
+        if crate::proxy::modes::looks_like_text(head)
+            || crate::proxy::modes::looks_like_html(&String::from_utf8_lossy(head))
+        {
+            tracing::warn!(url = %url, "片段上游返回文本错误页");
+            state.stats.record_upstream_failure();
+            return empty_segment_response(&config, &ext, &cache_control);
+        }
+    }
     let mime = proxy::segment_content_type(&ext);
     // 被动实测：上游声明长度时立刻采样（早于流结束）；缺失时在流结束时按实收字节补报。
-    let declared = response.content_length();
     if let Some(len) = declared {
         state.estimate.observe_segment(&gid, len);
     }
@@ -1607,9 +1683,21 @@ async fn stream_segment(
         let mut response = response;
         let mut cached = Vec::new();
         let mut complete = true;
+        if !prefix.is_empty() {
+            cached.extend_from_slice(&prefix);
+            if tx.send(Ok(axum::body::Bytes::from(prefix))).await.is_err() {
+                return;
+            }
+        }
         loop {
+            if prefix_eof {
+                break;
+            }
             match response.chunk().await {
                 Ok(Some(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     cached.extend_from_slice(&bytes);
                     if tx.send(Ok(bytes)).await.is_err() {
                         // 客户端已断开；不再继续读上游，也不缓存半包。

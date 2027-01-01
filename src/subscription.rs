@@ -2018,6 +2018,12 @@ pub async fn fetch_bounded(
     if !status.is_success() {
         bail!("上游返回 {status}");
     }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if let Some(length) = response.content_length() {
         if length > max_bytes as u64 {
             bail!("正文超过 {} MiB", max_bytes / 1024 / 1024);
@@ -2031,7 +2037,21 @@ pub async fn fetch_bounded(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let looks_like_playlist =
+        crate::m3u::looks_like_m3u(&text) || crate::m3u::looks_like_tvlist(&text);
+    let bad_content_type = content_type.contains("json")
+        || content_type.contains("javascript")
+        || content_type.contains("xml");
+    let has_body = !text.trim().is_empty();
+    if bad_content_type
+        || crate::proxy::modes::looks_like_html(&text)
+        || (!looks_like_playlist && has_body)
+        || (crate::proxy::modes::is_html_content_type(&content_type) && !looks_like_playlist)
+    {
+        bail!("上游返回 HTML 或文本错误页");
+    }
+    Ok(text)
 }
 
 /// 记录源频道，供同步后判断哪些频道被上游移除。
