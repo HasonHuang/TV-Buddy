@@ -497,9 +497,7 @@ fn parse_video_tag(payload: &[u8], ts_ms: u32, handle: &mut impl FnMut(FlvEvent)
         return;
     }
     let packet_type = payload[1];
-    let raw_cts = ((payload[2] as i32) << 16)
-        | ((payload[3] as i32) << 8)
-        | payload[4] as i32;
+    let raw_cts = ((payload[2] as i32) << 16) | ((payload[3] as i32) << 8) | payload[4] as i32;
     let cts_ms = if raw_cts & 0x80_0000 != 0 {
         raw_cts - 0x100_0000
     } else {
@@ -769,13 +767,7 @@ fn build_pes(stream_id: u8, pts: u64, dts: Option<u64>, payload: &[u8]) -> Vec<u
     out
 }
 
-fn write_ts_payload(
-    out: &mut Vec<u8>,
-    pid: u16,
-    cc: &mut u8,
-    payload: &[u8],
-    pcr: Option<u64>,
-) {
+fn write_ts_payload(out: &mut Vec<u8>, pid: u16, cc: &mut u8, payload: &[u8], pcr: Option<u64>) {
     let mut offset = 0usize;
     let mut first = true;
     while offset < payload.len() {
@@ -883,7 +875,11 @@ impl Remuxer {
                 effective += delta;
             }
         }
-        if self.last_max_ms.map(|last| effective > last).unwrap_or(true) {
+        if self
+            .last_max_ms
+            .map(|last| effective > last)
+            .unwrap_or(true)
+        {
             self.last_max_ms = Some(effective);
         }
         effective
@@ -1002,7 +998,9 @@ mod tests {
     fn avc_config_tag(ts_ms: u32) -> Vec<u8> {
         let sps = [0x67, 0x42, 0x00, 0x1e];
         let pps = [0x68, 0xce, 0x3c, 0x80];
-        let mut data = vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1];
+        let mut data = vec![
+            0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1,
+        ];
         data.extend_from_slice(&(sps.len() as u16).to_be_bytes());
         data.extend_from_slice(&sps);
         data.push(1);
@@ -1057,10 +1055,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 FlvEvent::Video {
-                    ts_ms,
-                    key,
-                    cts_ms,
-                    ..
+                    ts_ms, key, cts_ms, ..
                 } => Some((*ts_ms, *key, *cts_ms)),
                 _ => None,
             })
@@ -1103,8 +1098,8 @@ mod tests {
         assert_eq!(
             key,
             vec![
-                0, 0, 0, 1, 0x67, 0xaa, 0, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0x01, 0, 0,
-                0, 1, 0x41
+                0, 0, 0, 1, 0x67, 0xaa, 0, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0x01, 0, 0, 0, 1,
+                0x41
             ]
         );
         let plain = annexb_from_avcc(&payload, &config, false);
@@ -1138,9 +1133,7 @@ mod tests {
         });
         let mut parser = FlvParser::new();
         let mut remuxer = Remuxer::new();
-        parser.push(&sample_flv(), &mut |event| {
-            remuxer.handle(event, &session)
-        });
+        parser.push(&sample_flv(), &mut |event| remuxer.handle(event, &session));
         remuxer.finish_stream(&session);
         let playlist = session.playlist("http://self").expect("清单");
         assert!(playlist.contains("#EXTM3U"), "{playlist}");

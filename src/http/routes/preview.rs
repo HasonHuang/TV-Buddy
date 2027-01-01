@@ -290,11 +290,7 @@ fn session_not_found() -> Response {
 }
 
 fn starting_response() -> Response {
-    let mut response = preview_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "starting",
-        "预览流准备中",
-    );
+    let mut response = preview_error(StatusCode::SERVICE_UNAVAILABLE, "starting", "预览流准备中");
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
