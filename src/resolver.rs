@@ -17,6 +17,8 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
+use sha2::{Digest, Sha256};
+
 use crate::{config::model::Channel, state::AppState};
 
 /// 执行超时。
@@ -28,6 +30,8 @@ struct Entry {
     url: String,
     at: Instant,
     ttl: u64,
+    /// 生成该结果的上游输入指纹。配置改变后旧条目自动失效。
+    source: String,
 }
 
 /// 频道级脚本设置。
@@ -64,6 +68,16 @@ impl Setting {
     }
 }
 
+/// 两个频道的解析来源是否不同。
+///
+/// 只比较脚本与参数。TTL 只影响缓存寿命，不改变解析得到的地址。
+pub fn address_changed(old: &Channel, new: &Channel) -> bool {
+    fn target(channel: &Channel) -> Option<(String, String)> {
+        Setting::from_channel(channel).map(|setting| (setting.script, setting.arg))
+    }
+    target(old) != target(new)
+}
+
 /// 缓存。
 #[derive(Debug, Default)]
 pub struct Cache {
@@ -71,15 +85,16 @@ pub struct Cache {
 }
 
 impl Cache {
-    fn get(&self, key: &str) -> Option<Entry> {
+    fn get(&self, key: &str, source: &str) -> Option<Entry> {
         self.entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(key)
+            .filter(|entry| entry.source == source)
             .cloned()
     }
 
-    fn put(&self, key: &str, url: &str, ttl: u64) {
+    fn put(&self, key: &str, source: &str, url: &str, ttl: u64) {
         self.entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -89,9 +104,24 @@ impl Cache {
                     url: url.to_string(),
                     at: Instant::now(),
                     ttl,
+                    source: source.to_string(),
                 },
             );
     }
+}
+
+/// 解析缓存的上游输入指纹。
+///
+/// 包含清理后的频道地址、脚本与参数。描述后缀与 TTL 不改变解析来源。
+fn source_fingerprint(channel: &Channel, setting: &Setting) -> String {
+    let url = channel.url.split('$').next().unwrap_or(&channel.url).trim();
+    let mut hasher = Sha256::new();
+    hasher.update(b"resolver-source:v1\0");
+    for part in [url, setting.script.as_str(), setting.arg.as_str()] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 impl Entry {
@@ -112,8 +142,9 @@ pub async fn resolve(
     let Some(setting) = Setting::from_channel(channel) else {
         return Ok(None);
     };
-    let key = format!("{gid}/{cid}");
-    if let Some(entry) = state.resolver.get(&key) {
+    let key = key_for(gid, cid);
+    let source = source_fingerprint(channel, &setting);
+    if let Some(entry) = state.resolver.get(&key, &source) {
         if entry.fresh() || entry.url.is_empty() {
             return Ok(Some(entry.url));
         }
@@ -121,16 +152,18 @@ pub async fn resolve(
         let state = state.clone();
         let gid = gid.to_string();
         let cid = cid.to_string();
+        let key = key.clone();
+        let source = source.clone();
         let setting = setting.clone();
         tokio::spawn(async move {
             if let Ok(url) = run(&state, &gid, &cid, &setting).await {
-                state.resolver.put(&key_for(&gid, &cid), &url, setting.ttl);
+                state.resolver.put(&key, &source, &url, setting.ttl);
             }
         });
         return Ok(Some(entry.url));
     }
     let url = run(state, gid, cid, &setting).await?;
-    state.resolver.put(&key, &url, setting.ttl);
+    state.resolver.put(&key, &source, &url, setting.ttl);
     Ok(Some(url))
 }
 
@@ -247,9 +280,62 @@ mod tests {
     #[test]
     fn cache_freshness() {
         let cache = Cache::default();
-        cache.put("g/c", "http://a", 60);
-        assert!(cache.get("g/c").expect("命中").fresh());
-        cache.put("g/c", "http://a", 0);
-        assert!(!cache.get("g/c").expect("命中").fresh());
+        cache.put("g/c", "src-a", "http://a", 60);
+        assert!(cache.get("g/c", "src-a").expect("命中").fresh());
+        assert!(
+            cache.get("g/c", "src-b").is_none(),
+            "来源变化不得命中旧结果"
+        );
+        cache.put("g/c", "src-a", "http://a", 0);
+        assert!(!cache.get("g/c", "src-a").expect("命中").fresh());
+    }
+
+    #[test]
+    fn source_fingerprint_tracks_script_arg_and_cleaned_url() {
+        let mut extra = crate::config::model::Extra::new();
+        extra.insert(
+            "resolver_script".into(),
+            serde_json::Value::String("old.py".into()),
+        );
+        extra.insert("resolver_arg".into(), serde_json::Value::String("a".into()));
+        extra.insert("resolver_ttl".into(), serde_json::Value::Number(30.into()));
+        let mut base = channel(extra);
+        base.url = "http://up/a.m3u8".into();
+        let setting = Setting::from_channel(&base).expect("设置");
+        let original = source_fingerprint(&base, &setting);
+
+        let mut described = base.clone();
+        described.url = "http://up/a.m3u8$高清".into();
+        assert_eq!(original, source_fingerprint(&described, &setting));
+
+        let mut ttl = base.clone();
+        ttl.extra
+            .insert("resolver_ttl".into(), serde_json::Value::Number(60.into()));
+        assert_eq!(
+            original,
+            source_fingerprint(&ttl, &Setting::from_channel(&ttl).expect("设置"))
+        );
+
+        let mut url = base.clone();
+        url.url = "http://up/b.m3u8".into();
+        assert_ne!(original, source_fingerprint(&url, &setting));
+
+        let mut script = base.clone();
+        script.extra.insert(
+            "resolver_script".into(),
+            serde_json::Value::String("new.py".into()),
+        );
+        assert_ne!(
+            original,
+            source_fingerprint(&script, &Setting::from_channel(&script).expect("设置"))
+        );
+
+        let mut arg = base.clone();
+        arg.extra
+            .insert("resolver_arg".into(), serde_json::Value::String("b".into()));
+        assert_ne!(
+            original,
+            source_fingerprint(&arg, &Setting::from_channel(&arg).expect("设置"))
+        );
     }
 }

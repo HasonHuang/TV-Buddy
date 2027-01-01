@@ -161,14 +161,18 @@ pub fn due_targets(
             } else {
                 format!("sync:{}:{}", channel.source_id, channel.source_key)
             };
-            let previous = results.get(&key)?;
-            if let Some(previous) = previous.as_ref() {
-                // 地址变化被门控暂停时，新地址还没写入配置。
-                // 此时按旧地址重测会把刚通过的新地址判死，破坏暂停语义。
-                if matches!(previous.action.as_str(), "held" | "removal_paused")
-                    && previous.url_hash != url_hash_hex(&channel.url)
-                {
-                    continue;
+            let current_url_hash = url_hash_hex(&channel.url);
+            let mut previous = results.get(&key)?;
+            if let Some(prev) = previous.as_ref() {
+                if prev.url_hash != current_url_hash {
+                    // 地址变化被门控暂停时，新地址还没写入配置。
+                    // 此时按旧地址重测会把刚通过的新地址判死，破坏暂停语义。
+                    if matches!(prev.action.as_str(), "held" | "removal_paused") {
+                        continue;
+                    }
+                    if manual {
+                        previous = None;
+                    }
                 }
             }
             let next_check_at = previous.as_ref().map_or(0, |result| result.next_check_at);
@@ -224,7 +228,7 @@ pub fn due_targets(
                         .or_else(|| source.and_then(|source| source.proxy.as_ref()))
                         .cloned(),
                     rules,
-                    url_hash: url_hash_hex(&channel.url),
+                    url_hash: current_url_hash,
                     is_url_change: false,
                     sync_follow: channel.sync_follow,
                     offline_on_fail: config.offline_on_fail_for(&group.id, &channel.id),
@@ -1892,6 +1896,54 @@ mod tests {
         .expect("到期目标")
         .items;
         assert!(due.is_empty(), "暂停的新地址尚不应按旧地址重测");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_due_targets_ignores_result_for_old_url() {
+        let dir = std::env::temp_dir().join(format!("tvb-engine-{}", uuid::Uuid::new_v4()));
+        let (store, tasks) = test_stores(&dir);
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups.push(Group {
+            id: "g".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c".into(),
+                url: "http://up/a.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        store
+            .upsert(&QualityResult {
+                key: "channel:g/c".into(),
+                scope: "manual".into(),
+                gid: "g".into(),
+                cid: "c".into(),
+                url_hash: url_hash_hex("http://up/old.m3u8"),
+                action: "kept".into(),
+                next_check_at: 9_999_999_999,
+                first_fail_at: Some(5),
+                ..QualityResult::default()
+            })
+            .expect("写结果");
+        let due = due_targets(
+            &config,
+            &store,
+            &tasks,
+            &RunScope::All,
+            100,
+            0,
+            false,
+            true,
+            &ProbeSignature::from_config(&config, false),
+        )
+        .expect("到期目标")
+        .items;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].cid, "c");
+        assert_eq!(due[0].previous_first_fail_at, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

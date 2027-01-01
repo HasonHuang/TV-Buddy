@@ -13,6 +13,7 @@ import { Icon } from '../icons';
 import { Badge, Confirm, Select } from '../ui';
 import { PreviewButton, type PreviewRequest } from '../player/PreviewButton';
 import { previewRequestIssue } from '../player/preview-target.js';
+import type { GlobalQuality } from '../quality-override';
 import {
   bulkAction,
   bulkChannelTarget,
@@ -224,6 +225,7 @@ export function ChannelTable({
   qualityChannels,
   onQualityChannels,
   qualityReadOnly,
+  globalQuality,
   onError,
   onPreview,
 }: {
@@ -248,6 +250,8 @@ export function ChannelTable({
   onQualityChannels: (next: Record<string, boolean>) => void;
   /** 聚合源只读。 */
   qualityReadOnly?: boolean;
+  /** 全局质量开关；关闭时本页设置仅保存不生效。 */
+  globalQuality?: GlobalQuality;
   /** 质量批量失败走错误条，不用成功 toast。 */
   onError: (message: string) => void;
   /** 打开频道预览弹窗；使用行内原始地址，未保存草稿也可用。 */
@@ -709,6 +713,10 @@ export function ChannelTable({
         </label>
         <span className="muted">已选 {selected.size}</span>
       </div>
+
+      {globalQuality === 'off' ? (
+        <p className="hint">全局质量检测已关闭；下方质量设置保存后在开启时生效。</p>
+      ) : null}
 
       {rows.length === 0 ? (
         <div className="ch-empty">当前分组没有已加载频道。</div>

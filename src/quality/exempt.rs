@@ -1,7 +1,6 @@
 //! 质量检测免检判定。
 //!
 //! 就近覆盖：频道 > 源频道 > 分组 > 源分组 > 源。
-//! 手工频道关闭失败下线时直接免检，不进入分层解析。
 
 use serde_json::Value;
 
@@ -18,7 +17,6 @@ pub enum Layer {
     Group,
     SourceGroup,
     Source,
-    ManualOffline,
 }
 
 impl Layer {
@@ -29,7 +27,6 @@ impl Layer {
             Self::Group => "group",
             Self::SourceGroup => "source_group",
             Self::Source => "source",
-            Self::ManualOffline => "manual_offline",
         }
     }
 }
@@ -69,13 +66,6 @@ pub fn channel_with_source(
     group: &Group,
     channel: &Channel,
 ) -> Option<Layer> {
-    if channel.source_id.is_empty() {
-        let offline = channel.offline_on_fail.unwrap_or(group.offline_on_fail);
-        if !offline {
-            return Some(Layer::ManualOffline);
-        }
-    }
-
     match decision(channel.quality.as_ref().and_then(|quality| quality.enabled)) {
         Decision::Exempt => return Some(Layer::Channel),
         Decision::Participate => return None,
@@ -449,7 +439,18 @@ mod tests {
     }
 
     #[test]
-    fn manual_channel_offline_false_is_hard_exempt() {
+    fn manual_channel_inherits_participation() {
+        let group = Group::default();
+        let channel = Channel {
+            id: "m".into(),
+            offline_on_fail: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(channel_with_source(None, &group, &channel), None);
+    }
+
+    #[test]
+    fn manual_channel_can_be_explicitly_exempt() {
         let group = Group {
             quality: Some(QualityOverride {
                 enabled: Some(true),
@@ -459,12 +460,15 @@ mod tests {
         };
         let channel = Channel {
             id: "m".into(),
-            offline_on_fail: Some(false),
+            quality: Some(QualityOverride {
+                enabled: Some(false),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert_eq!(
             channel_with_source(None, &group, &channel),
-            Some(Layer::ManualOffline)
+            Some(Layer::Channel)
         );
     }
 
@@ -583,6 +587,5 @@ mod tests {
     #[test]
     fn layer_names_are_stable() {
         assert_eq!(Layer::SourceChannel.as_str(), "source_channel");
-        assert_eq!(Layer::ManualOffline.as_str(), "manual_offline");
     }
 }

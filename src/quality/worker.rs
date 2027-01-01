@@ -1834,6 +1834,8 @@ fn ledger_reuse_sample(
         gid: item.candidate.gid.clone(),
         cid: item.candidate.cid.clone(),
         source_key: item.candidate.source_key.clone(),
+        url_hash: item.candidate.url_hash.clone(),
+        upstream_fingerprint: String::new(),
         identity_key: item.identity_key.clone(),
         guard_scope: ctx.guard_scope,
         outcome,
@@ -2681,6 +2683,11 @@ pub async fn probe_task(
                         result.class
                     };
                     let sample_index = samples.len();
+                    let upstream_fingerprint = if item.class == WorkItemClass::ManualChannel {
+                        crate::quality::manual::sample_fingerprint(&config, &item.candidate)
+                    } else {
+                        String::new()
+                    };
                     samples.push(SampleSummary {
                         slot: ctx.slot.clone(),
                         source_id: item.candidate.source_id.clone(),
@@ -2691,6 +2698,8 @@ pub async fn probe_task(
                         gid: item.candidate.gid.clone(),
                         cid: item.candidate.cid.clone(),
                         source_key: item.candidate.source_key.clone(),
+                        url_hash: item.candidate.url_hash.clone(),
+                        upstream_fingerprint,
                         identity_key: item.identity_key.clone(),
                         guard_scope: ctx.guard_scope,
                         outcome: outcome_label,
@@ -4908,6 +4917,13 @@ http://up/new.m3u8\n";
             gid: "g1".into(),
             cid: "c1".into(),
             source_key: String::new(),
+            url_hash: crate::quality::admission::url_hash_hex("http://up/c1.m3u8"),
+            upstream_fingerprint: crate::quality::manual::upstream_fingerprint_for(
+                fixture.state.snapshot().as_ref(),
+                "g1",
+                "c1",
+            )
+            .unwrap_or_default(),
             identity_key: String::new(),
             guard_scope: GuardScope::Source,
             outcome: SampleOutcome::Pass,
@@ -5039,6 +5055,8 @@ http://up/new.m3u8\n";
             gid: String::new(),
             cid: String::new(),
             source_key: "k1".into(),
+            url_hash: String::new(),
+            upstream_fingerprint: String::new(),
             identity_key: "k1".into(),
             guard_scope: GuardScope::Source,
             outcome: SampleOutcome::Pass,
@@ -6006,8 +6024,8 @@ http://up/new.m3u8\n";
         assert_eq!(manual.action, "kept");
         assert_eq!(manual.scope, "manual");
         assert!(
-            fixture.state.quality.get("gm", "m1").is_some(),
-            "手动频道更新内存状态"
+            fixture.state.quality.get("gm", "m1").is_none(),
+            "仅测量不写手动频道内存状态"
         );
         let after = serde_json::to_value(fixture.state.snapshot().as_ref()).expect("配置快照");
         assert_eq!(before, after, "measure_only 不得改配置");

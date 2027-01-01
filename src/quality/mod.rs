@@ -10,6 +10,7 @@ pub mod exempt;
 pub mod gate;
 pub mod hooks;
 pub mod identity;
+pub mod manual;
 pub mod probe;
 pub mod queue;
 pub mod rules;

@@ -1245,7 +1245,7 @@ export type QualityChoiceMode = '' | 'on' | 'off';
 const QUALITY_DESCRIPTIONS: Record<QualityChoiceMode, string> = {
   '': '跟随上层设置。上层免检时，本层也免检。',
   on: '本层必须检测，可覆盖上层的免检。',
-  off: '本层不探测、不移出、不下线。更具体的频道仍可设为必检。',
+  off: '本层免检，不参与质量检测。更具体的频道仍可设为必检。',
 };
 
 export function QualityChoice({

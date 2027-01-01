@@ -1290,7 +1290,7 @@ function OverviewTab({
           <div className="stat">
             <div className="k">免检频道</div>
             <div className="v">{status.counts.exempt}</div>
-            <div className="hint">不探测、不移出；含手工频道保留</div>
+            <div className="hint">显式免检频道不参与质量检测</div>
           </div>
         ) : null}
         <div className="stat">
@@ -3223,13 +3223,17 @@ function ResultsTab({
         <Confirm
           title="重新校验这个频道？"
           text={`将校验「${rerun.name || rerun.cid}」。${
-            enabled
-              ? rerun.scope !== 'manual' && rerun.action === 'admitted'
-                ? '失败会立即从分组移出。'
-                : ['removed', 'rejected', 'source_removed'].includes(rerun.action)
-                  ? '将重新测量并按当前规则处理，合格会恢复进分组。'
-                  : '将重新测量并按当前规则更新结果。'
-              : '质量已关闭，本次只测量。'
+            !enabled
+              ? '质量已关闭，本次只测量，不改分组与订阅。'
+              : rerun.scope === 'manual'
+                ? '失败后按失败处理保留或从订阅隐藏，不会移出分组。'
+                : rerun.sync_follow === false
+                  ? '固定来源频道失败后保留在分组，不移出。'
+                  : rerun.action === 'admitted'
+                    ? '失败会由质量准入移出分组。'
+                    : ['removed', 'rejected', 'source_removed'].includes(rerun.action)
+                      ? '将重新测量并按当前规则处理，合格会恢复进分组。'
+                      : '将重新测量并按当前规则更新结果。'
           }`}
           confirmText="开始校验"
           onCancel={() => setRerun(null)}
@@ -3988,7 +3992,7 @@ export function QualityPage({
       <PageHead
         icon="activity"
         title="质量校验"
-        sub="同步源按质量准入；手工频道按失败策略下线。"
+        sub="同步源按质量准入；手工频道按失败处理保留或隐藏。"
         help="所有质量接口仅管理员可用。结果只记录哈希与指标，不保存完整地址。"
       >
         <button
@@ -4109,7 +4113,7 @@ export function QualityPage({
           title="立即校验全部频道？"
           text={
             status?.enabled
-              ? '启用状态下，校验失败的频道会立即移出分组。已移出的频道需要重新同步源才能恢复。'
+              ? '启用状态下，校验失败的同步频道会由质量准入移出分组；手工频道不会移出，只会按失败处理保留或从订阅隐藏。已移出的同步频道需要重新同步源才能恢复。'
               : '质量校验已停用。本次只测量，不改变分组与订阅。免检频道不会被测量。'
           }
           confirmText="开始校验"

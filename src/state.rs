@@ -295,12 +295,18 @@ impl AppState {
 
     /// 从结果表恢复手工频道的下线状态。重启后订阅渲染不丢失。
     ///
-    /// 频道已不存在或地址哈希不匹配时跳过。
+    /// 先按当前配置对账：删除失效结果，归一化不允许隐藏的 hidden。
+    /// 只有地址匹配且仍允许隐藏的 hidden 才恢复内存条目。
     pub fn hydrate_manual_quality(&self) -> anyhow::Result<()> {
         let config = self.snapshot();
-        for result in self.quality_store.manual_entries()? {
-            // 只有 hidden 需要恢复下线状态。kept 失败可能是宽限内保留，
-            // 重启后恢复失败 Entry 会绕过宽限。
+        let now = crate::schedule::now_epoch();
+        let mut conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        let tx = conn.transaction()?;
+        crate::quality::manual::reconcile_tx(&tx, &config, &config, now)?;
+        let rows = crate::quality::store::QualityStore::manual_entries_tx(&tx)?;
+        tx.commit()?;
+        drop(conn);
+        for result in rows {
             if result.action != "hidden" {
                 continue;
             }
@@ -314,20 +320,16 @@ impl AppState {
             else {
                 continue;
             };
-            if result.url_hash != crate::quality::admission::url_hash_hex(&channel.url) {
-                continue;
-            }
-            // 免检或关闭失败下线的频道不应恢复隐藏状态。
-            let offline = channel.offline_on_fail.unwrap_or(group.offline_on_fail);
-            if !offline || !crate::quality::rules::effective_rules(&config, group, channel).enabled
+            if channel.source_id.is_empty()
+                && result.url_hash == crate::quality::admission::url_hash_hex(&channel.url)
+                && crate::quality::rules::manual_hide_allowed(&config, group, channel)
             {
-                continue;
+                let entry = crate::quality::state::Entry::from_result(
+                    &result,
+                    crate::quality::state::url_hash(&channel.url),
+                );
+                self.quality.put(&result.gid, &result.cid, entry);
             }
-            let entry = crate::quality::state::Entry::from_result(
-                &result,
-                crate::quality::state::url_hash(&channel.url),
-            );
-            self.quality.put(&result.gid, &result.cid, entry);
         }
         Ok(())
     }
@@ -437,6 +439,8 @@ impl AppState {
         drop(conn);
         drop(_write);
         let saved = saved.unwrap_or(next);
+        // 先清理不再有效的手工内存状态，再替换快照，避免订阅短暂读取旧隐藏。
+        crate::quality::hooks::apply_manual_quality_forget(self, &effects, &out.delete_keys);
         // 先替换快照，再执行提交后守卫回调。
         self.replace(saved.clone());
         crate::quality::hooks::apply_post_commit(self, &effects, &saved);
@@ -775,6 +779,10 @@ impl AppState {
         // 先释放连接锁与写锁，只保留调用方持有的 admission_lock。
         drop(conn);
         drop(write_guard);
+        // 先清理不再有效的手工内存状态，再替换快照，避免订阅短暂读取旧隐藏。
+        if let Some(effects) = &effects {
+            crate::quality::hooks::apply_manual_quality_forget(self, effects, &out.delete_keys);
+        }
         // 先替换快照，再执行提交后守卫回调。
         self.replace(saved.clone());
         // 事务已提交、连接锁与写锁已释放、快照已替换且仍持有 admission_lock。
@@ -1391,6 +1399,98 @@ mod tests {
             state.quality.get("g1", "c1").is_none(),
             "宽限内保留不得恢复为失败状态"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hydrate_normalizes_hidden_when_offline_on_fail_is_off() {
+        let dir = std::env::temp_dir().join(format!("tvb-hydrate-{}", uuid::Uuid::new_v4()));
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups.push(Group {
+            id: "g1".into(),
+            offline_on_fail: false,
+            channels: vec![Channel {
+                id: "c1".into(),
+                url: "http://up/live.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "channel:g1/c1".into(),
+                scope: "manual".into(),
+                action: "hidden".into(),
+                reason: "unreachable".into(),
+                ok: false,
+                gid: "g1".into(),
+                cid: "c1".into(),
+                url_hash: crate::quality::admission::url_hash_hex("http://up/live.m3u8"),
+                checked_at: 1,
+                ..QualityResult::default()
+            })
+            .unwrap();
+        state.hydrate_manual_quality().unwrap();
+        assert!(
+            state.quality.get("g1", "c1").is_none(),
+            "关闭失败隐藏后不得恢复隐藏状态"
+        );
+        let row = state.quality_store.get("channel:g1/c1").unwrap().unwrap();
+        assert_eq!(row.action, "kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hydrate_deletes_result_for_changed_url() {
+        let dir = std::env::temp_dir().join(format!("tvb-hydrate-{}", uuid::Uuid::new_v4()));
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups.push(Group {
+            id: "g1".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                url: "http://up/new.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.join("tvb.db"),
+                config,
+                std::sync::Arc::new(crate::logging::RingBuffer::default()),
+            )
+            .expect("state"),
+        );
+        state
+            .quality_store
+            .upsert(&QualityResult {
+                key: "channel:g1/c1".into(),
+                scope: "manual".into(),
+                action: "hidden".into(),
+                reason: "unreachable".into(),
+                ok: false,
+                gid: "g1".into(),
+                cid: "c1".into(),
+                url_hash: crate::quality::admission::url_hash_hex("http://up/old.m3u8"),
+                checked_at: 1,
+                ..QualityResult::default()
+            })
+            .unwrap();
+        state.hydrate_manual_quality().unwrap();
+        assert!(state.quality_store.get("channel:g1/c1").unwrap().is_none());
+        assert!(state.quality.get("g1", "c1").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

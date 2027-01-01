@@ -9,7 +9,7 @@
 
 - 后端：配置、结果存储、事务提交、同步门控、周期/手动引擎、安全阀、源停用/删除、质量接口。
 - 前端：独立「质量校验」页；规则、结果、来源三个标签；分组页徽章跳转。
-- 手工频道：默认失败保留；`offline_on_fail=true` 时超过宽限后从订阅隐藏。
+- 手工频道：默认参与检测；失败时按 `offline_on_fail` 保留或超过宽限后从订阅隐藏。
 - 重启：启动时从结果表水合手工频道状态。
 - 容器验收：正常、慢速、404 三频道；门控准入、周期移出、安全阀、源停用/删除、分辨率速率表均通过。
 - 低配内存：容器实测低于 128 MB。
@@ -683,7 +683,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 新模块 `src/quality/exempt.rs` 是运行期唯一判定入口。
 
-- `Layer` 枚举：`Channel`、`SourceChannel`、`Group`、`SourceGroup`、`Source`、`ManualOffline`。
+- `Layer` 枚举：`Channel`、`SourceChannel`、`Group`、`SourceGroup`、`Source`。
 - `channel(config, group, channel) -> Option<Layer>`：物化频道。
 - `channel_with_source(source, group, channel)`：已定位源。用于 `effective_rules`。
 - `candidate(source, target, source_group, rule_key)`：同步门控的新候选。
@@ -697,13 +697,14 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 
 `channel` 与 `candidate` 使用同一顺序。
 
-1. 手工频道且 `!offline_on_fail` → `ManualOffline`。
-2. 频道 `quality.enabled`。
-3. 源 `quality_channels[地址键]`，再查旧规则键。
-4. 分组 `quality.enabled`。
-5. 源 `quality_groups[上游分组]`。
-6. 源 `quality.enabled`。
-7. 全继承 → `None`。
+1. 频道 `quality.enabled`。
+2. 源 `quality_channels[地址键]`，再查旧规则键。
+3. 分组 `quality.enabled`。
+4. 源 `quality_groups[上游分组]`。
+5. 源 `quality.enabled`。
+6. 全继承 → `None`。
+
+手工频道没有订阅源，跳过源级与源分组层。`offline_on_fail` 不参与本顺序。
 
 每个显式值非 `Inherit` 即返回。必须停止继续向上看。
 `candidate` 只用于新候选。已有频道与 URL 变化一律用 `effective_rules`。
@@ -735,7 +736,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 | `quality/engine.rs::guard_base_channels` | 基数不含免检频道。 |
 | `quality/gate.rs::filter_plan` | 只保留全局开关早退。 |
 | `quality/gate.rs::select_targets` | 新候选调用 `exempt::candidate`。免检候选进 `kept`。 |
-| `playlist.rs::manual_hidden` | 继续用 `effective_rules.enabled`。 |
+| `playlist.rs::manual_hidden` | 用 `manual_hide_allowed` 判断隐藏资格。 |
 | `quality/schedule.rs::scope_has_active` | 范围全部免检时不运行。 |
 
 ### 13.5 HTTP
@@ -749,12 +750,12 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 `GET /api/panel/quality/exemptions`：
 
 - 只返回免检频道。`items[] = { gid, cid, layer }`。
-- 跳过归档分组。包含 `manual_offline`。
+- 跳过归档分组。只计显式免检频道。
 - 全局关闭时仍返回。
 
 `GET /api/panel/quality/status`：
 
-- `counts.exempt` 是免检频道数。人群与 exemptions 一致。
+- `counts.exempt` 是免检频道数。口径与 exemptions 一致。
 
 `POST /api/panel/quality/run`：
 
@@ -771,7 +772,9 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 | 全量 PUT `/config` | 保存后全量比较。统一清理。 |
 | 分组 PUT | 按新配置比较。清理受影响频道。 |
 | 频道 PUT | 同上。 |
-| `hydrate_manual_quality` | 只有 `enabled && offline_on_fail` 时恢复 `hidden`。 |
+| `quality/manual.rs` 对账 | 配置事务内对账手工结果：上游输入（地址、解析脚本与参数、请求头、代理）未变且旧新都允许隐藏才保留 `hidden`；关闭隐藏时归一为 `kept` 并清空 `first_fail_at`；上游输入、频道或免检状态变化时删除旧行并清理内存，上游输入变化时取消在途任务。解析 TTL 不参与判定。 |
+| `hydrate_manual_quality` | 启动事务内对账后，只恢复地址匹配且 `manual_hide_allowed` 的 `hidden`。 |
+| 提交前复核 | 手工样本携带采样时的上游输入指纹；提交时与当前配置不一致则丢弃样本。 |
 
 更具体层为参与时不清理。键命中不等于结论变化。
 
@@ -781,6 +784,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 - 只有映射非空时才计算频道键或读取 `group_title`。
 - 手工频道不计算规则键。
 - 不建立额外索引。
+- 手工隐藏谓词 `manual_hide_allowed` 统一用于订阅、水合与对账。
 
 ### 13.8 已知边界
 

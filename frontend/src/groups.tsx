@@ -17,6 +17,7 @@ import {
   copyText,
   runQuality,
 } from './api';
+import { channelQualityDisplay, exemptLayerLabel } from './quality-display-core.js';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
@@ -61,7 +62,7 @@ export type Channel = {
   source_name?: string;
   /** 本地回看（`常驻` 徽章的来源）。 */
   livestream?: boolean;
-  /** 手工频道失败隐藏；缺省继承分组。关闭即免检。 */
+  /** 手工频道失败隐藏；缺省继承分组。只控制订阅隐藏，不影响检测。 */
   offline_on_fail?: boolean;
   /** 质量检测覆盖。`enabled` 为 `false` 时免检。 */
   quality?: QualityOverrideLike | null;
@@ -91,7 +92,7 @@ export type Group = {
   origin?: string;
   source_id?: string;
   source_group?: string;
-  /** 分组级「手工频道失败隐藏」。频道可单独覆盖。关闭即免检。 */
+  /** 分组级「手工频道失败隐藏」。频道可单独覆盖。只控制订阅隐藏。 */
   offline_on_fail?: boolean;
   /** 质量检测覆盖。`enabled` 为 `false` 时免检。 */
   quality?: QualityOverrideLike | null;
@@ -409,6 +410,8 @@ type ChannelForm = {
   offlineOnFail: '' | 'on' | 'off';
   /** 质量三态；`''` = 继承。 */
   qualityMode: QualityMode;
+  /** 打开弹窗时的质量三态。用来显示未保存草稿。 */
+  originalQualityMode: QualityMode;
   /** 保留阈值与未知键；保存时只改 `enabled`。 */
   quality: QualityOverrideLike | null;
   headers: string;
@@ -440,30 +443,26 @@ const PREFETCH_OPTIONS: { value: PrefetchForm['state']; label: string; desc: str
   { value: 'off', label: '关闭预取', desc: '为这个分组关闭预取。' },
 ];
 
-const OFFLINE_OPTIONS: { value: ChannelForm['offlineOnFail']; label: string; desc: string }[] = [
-  { value: '', label: '跟随分组', desc: '使用分组里的手工频道失败处理。' },
-  { value: 'off', label: '保留（不检测）', desc: '本频道不参与质量检测，也不会因质量失败隐藏。' },
-  { value: 'on', label: '隐藏', desc: '质量失败时只从订阅隐藏，不删除频道。' },
-];
-
-/** 免检来源层的展示名。未知值原样显示。 */
-function exemptLayerLabel(layer: string): string {
-  switch (layer) {
-    case 'channel':
-      return '频道';
-    case 'source_channel':
-      return '源频道';
-    case 'group':
-      return '分组';
-    case 'source_group':
-      return '源分组';
-    case 'source':
-      return '源';
-    case 'manual_offline':
-      return '手工频道失败隐藏已关闭';
-    default:
-      return layer;
-  }
+function offlineOptions(
+  qualityEnabled: boolean | null,
+  detect: boolean | null,
+): { value: ChannelForm['offlineOnFail']; label: string; desc: string }[] {
+  const suffix = detect === true ? '（仍检测）' : '';
+  const detection =
+    detect === false
+      ? '保存后本频道不参与质量检测。'
+      : qualityEnabled === false
+        ? '全局质量检测关闭时暂不探测。'
+        : qualityEnabled === null
+          ? '全局状态未知，是否探测以实际生效为准。'
+          : detect === true
+            ? '仍参与质量检测。'
+            : '是否探测以实际生效状态为准。';
+  return [
+    { value: '', label: '跟随分组', desc: '使用分组里的手工频道失败处理。' },
+    { value: 'off', label: `保留${suffix}`, desc: `质量失败时只记录，不从订阅隐藏。${detection}` },
+    { value: 'on', label: `隐藏${suffix}`, desc: `质量失败时只从订阅隐藏，不删除频道。${detection}` },
+  ];
 }
 
 type ProbeStatus = {
@@ -472,30 +471,31 @@ type ProbeStatus = {
   tip: string;
 };
 
-/** 频道行只显示一个圆点，颜色表示一条生效的检测状态。 */
+/// 频道行只显示一个圆点，颜色与说明来自服务端 probe 状态。
 function channelProbeStatus(
-  exemptLayer: string | undefined,
+  probe: ChannelProbe,
   qualityEnabled: boolean | null,
-  result: QualityResult | undefined,
   healthEnabled: boolean,
-  health: HealthEntry | undefined,
-  offline: boolean,
 ): ProbeStatus {
-  if (exemptLayer) {
+  const exemptLayer = probe.exempt_layer ?? '';
+  if (probe.source === 'exempt' || probe.state === 'exempt') {
     return {
       tone: 'muted',
       dot: '',
-      tip: `免检频道不探测、不移出、不下线（来源：${exemptLayerLabel(exemptLayer)}）。`,
+      tip: `免检频道不参与质量检测（来源：${exemptLayerLabel(exemptLayer)}）。`,
     };
   }
-  const fromQuality = (item: QualityResult): ProbeStatus => {
-    const hidden = item.hidden === true || item.action === 'hidden';
-    const text = hidden ? '已隐藏' : item.ok ? '正常' : '异常';
-    const tone = hidden || !item.ok ? 'err' : 'ok';
+  const fromQuality = (item: QualityResult | undefined): ProbeStatus => {
+    const hidden = item?.hidden === true || item?.action === 'hidden';
+    const text = hidden ? '已隐藏' : item?.ok ? '正常' : '异常';
+    const tone = hidden || !item?.ok ? 'err' : 'ok';
     return { tone, dot: tone, tip: `质量检测：${text}。` };
   };
-  const fromHealth = (item: HealthEntry): ProbeStatus => {
-    if (offline) {
+  const fromHealth = (item: HealthEntry | undefined): ProbeStatus => {
+    if (!item) {
+      return { tone: 'muted', dot: '', tip: '健康探测还没有结果。' };
+    }
+    if (probe.offline) {
       return {
         tone: 'err',
         dot: 'err',
@@ -509,91 +509,27 @@ function channelProbeStatus(
     const error = item.error ? `：${item.error}` : '';
     return { tone: 'err', dot: 'err', tip: `健康探测失败${error}。` };
   };
-  if (qualityEnabled === true) {
-    return result
-      ? fromQuality(result)
-      : { tone: 'muted', dot: '', tip: '质量检测已开启；还没有本频道结果。' };
+  if (probe.source === 'quality') {
+    if (probe.state === 'none') {
+      return { tone: 'muted', dot: '', tip: '质量检测已开启；还没有本频道结果。' };
+    }
+    return fromQuality(probe.quality ?? undefined);
+  }
+  if (probe.source === 'health') {
+    return fromHealth(probe.health ?? undefined);
   }
   if (qualityEnabled === false) {
-    if (!healthEnabled) {
-      return { tone: 'muted', dot: '', tip: '健康探测已关闭。' };
-    }
-    return health
-      ? fromHealth(health)
-      : { tone: 'muted', dot: '', tip: '健康探测还没有结果。' };
+    return {
+      tone: 'muted',
+      dot: '',
+      tip: healthEnabled ? '全局质量检测已关闭。' : '全局质量检测与健康探测均已关闭。',
+    };
   }
-  if (result) return fromQuality(result);
-  if (healthEnabled && health) return fromHealth(health);
-  return { tone: 'muted', dot: '', tip: '还没有检测结果。' };
-}
-
-/** 阈值来源层。 */
-function sourceLayerLabel(layer: string): string {
-  switch (layer) {
-    case 'channel':
-      return '频道';
-    case 'group':
-      return '分组';
-    case 'source':
-      return '源';
-    case 'global':
-      return '全局';
-    default:
-      return layer;
-  }
-}
-
-type EffectiveState = {
-  key: string;
-  loading: boolean;
-  error: boolean;
-  data: QualityEffective | null;
-};
-
-/** 频道弹窗的当前生效文案。 */
-function channelQualitySummary(
-  isNew: boolean,
-  mode: QualityMode,
-  effective: EffectiveState | null,
-  manualOffline: '' | 'on' | 'off',
-): string {
-  if (isNew) {
-    if (manualOffline === 'off') return '新建频道：保存后免检，不参与质量检测。';
-    if (mode === 'off') return '新建频道：保存后设为免检。';
-    if (mode === 'on') return '新建频道：保存后必检。';
-    return '新建频道：保存后按继承计算。';
-  }
-  if (manualOffline === 'off') {
-    return '失败隐藏已关闭：本频道按硬免检处理，不探测，也不因质量失败隐藏。';
-  }
-  if (mode === 'off') return '当前：免检（来源：频道）。';
-  if (mode === 'on') return '当前：必检（来源：频道）。';
-  if (effective?.loading) return '正在读取生效设置…';
-  if (effective?.error) return '生效设置读取失败，显示本层设置。';
-  const data = effective?.data;
-  if (data) {
-    if (data.exempt) {
-      return `当前：免检（来源：${exemptLayerLabel(data.exempt_layer ?? '')}）。`;
-    }
-    return `当前：必检（来源：${sourceLayerLabel(data.source_layer)}）。`;
-  }
-  return '当前：继承上层设置。';
-}
-
-/** 频道弹窗标题旁的生效徽章。读不到生效值时返回 `null`。 */
-function channelEffectiveMode(
-  isNew: boolean,
-  mode: QualityMode,
-  effective: EffectiveState | null,
-  manualOffline: '' | 'on' | 'off',
-): QualityMode | null {
-  if (isNew) return mode === '' ? null : mode;
-  if (manualOffline === 'off') return 'off';
-  if (mode !== '') return mode;
-  if (!effective || effective.loading || effective.error) return null;
-  const data = effective.data;
-  if (!data) return null;
-  return data.exempt ? 'off' : 'on';
+  return {
+    tone: 'muted',
+    dot: '',
+    tip: healthEnabled ? '健康探测还没有结果。' : '健康探测已关闭。',
+  };
 }
 
 function emptyProxy(): ProxyForm {
@@ -845,6 +781,10 @@ export function GroupsPage({
     gid: string;
     cid: string;
     label: string;
+    /** 手工频道不会移出分组。 */
+    manual: boolean;
+    /** 固定来源的同步频道失败后保留在分组。 */
+    fixed: boolean;
     /** 打开确认框时的全局质量开关；`null` = 未知。 */
     measureOnly: boolean | null;
   } | null>(null);
@@ -1313,9 +1253,19 @@ export function GroupsPage({
 
   /** 分组弹窗的生效提示。来自分组汇总，不依赖加载全部频道。 */
   const groupEffectiveHint = (() => {
-    if (!groupForm || groupForm.isNew) return '';
+    if (!groupForm) return '';
+    if (groupForm.isNew) {
+      if (qualityEnabled === false) return '保存后：全局质量检测已关闭，组内频道不探测。';
+      if (qualityEnabled === null) return '全局质量检测状态未知；保存后按实际状态计算。';
+      return '';
+    }
     const group = groups.find((item) => item.id === groupForm.form.id);
-    if (!group || group.access === 'archived') return '';
+    if (group?.access === 'archived') return '';
+    if (qualityEnabled === false) return '当前：全局质量检测已关闭，组内频道不探测。';
+    if (qualityEnabled === null) {
+      return '全局质量检测状态未知；下方仅显示本分组设置。';
+    }
+    if (!group) return '';
     const total = group.channel_total;
     if (total === 0) return '';
     const summary = group.quality_summary;
@@ -1330,17 +1280,31 @@ export function GroupsPage({
   })();
 
   /** 频道弹窗标题旁的生效状态。与列表徽章一致。 */
-  const channelMode = channelForm
-    ? channelEffectiveMode(
+  const channelDisplay = channelForm
+    ? channelQualityDisplay(
         channelForm.isNew,
         channelForm.form.qualityMode,
         effective?.key === `${channelForm.gid}/${channelForm.form.id}` ? effective : null,
-        channelForm.form.sourceId ? '' : channelForm.form.offlineOnFail,
+        qualityEnabled,
+        channelForm.form.originalQualityMode,
       )
     : null;
+  /** 频道弹窗草稿的探测状态；`null` = 无法确定。 */
+  const channelDetect =
+    channelDisplay?.badge === '必检'
+      ? true
+      : channelDisplay?.badge === '免检' || channelDisplay?.badge === '已关闭'
+        ? false
+        : null;
 
   /** 打开确认框前重读分组页摘要，避免用加载时的旧开关描述后果。 */
-  const openQualityConfirm = async (gid: string, cid: string, label: string) => {
+  const openQualityConfirm = async (
+    gid: string,
+    cid: string,
+    label: string,
+    manual: boolean,
+    fixed: boolean,
+  ) => {
     const seq = ++qualityConfirmSeqRef.current;
     setPreparingQuality(`${gid}/${cid}`);
     try {
@@ -1352,6 +1316,8 @@ export function GroupsPage({
         gid,
         cid,
         label,
+        manual,
+        fixed,
         measureOnly: currentMeta ? !currentMeta.quality_enabled : null,
       });
     } finally {
@@ -1884,6 +1850,7 @@ export function GroupsPage({
           timeshiftMaxGb: '0',
           offlineOnFail: '',
           qualityMode: '',
+          originalQualityMode: '',
           quality: null,
           headers: '',
           proxy: emptyProxy(),
@@ -1934,6 +1901,7 @@ export function GroupsPage({
                 ? 'off'
                 : '',
           qualityMode: qualityModeOf(channel.quality),
+          originalQualityMode: qualityModeOf(channel.quality),
           quality: channel.quality ?? null,
           headers: headersToText(channel.headers),
           proxy: proxyForm(channel.proxy),
@@ -2437,6 +2405,15 @@ export function GroupsPage({
         const qualitySummary = group.quality_summary;
         const counts = { tested: qualitySummary.tested, valid: qualitySummary.valid };
         const exemptInGroup = qualitySummary.exempt;
+        const hasQualityCandidates =
+          group.channel_total > 0 && exemptInGroup < group.channel_total;
+        const failureHidePossible =
+          group.offline_on_fail === true &&
+          (qualityEnabled === false
+            ? healthEnabled
+            : qualityEnabled === true
+              ? hasQualityCandidates
+              : healthEnabled || hasQualityCandidates);
         return (
           <div
             className={`card flush group-card${isExpandedGroup ? '' : ' collapsed'}${
@@ -2534,36 +2511,60 @@ export function GroupsPage({
                 ) : (
                   <Badge tone="muted">本地</Badge>
                 )}
-                {group.offline_on_fail === true && group.quality?.enabled !== false && (
-                  <HoverTip text="组内手工频道质量失败后从订阅隐藏。免检频道不检测；同步频道由质量准入移出。">
+                {failureHidePossible && (
+                  <HoverTip
+                    text={
+                      qualityEnabled === false
+                        ? '全局质量检测已关闭；手工频道健康探测失败后按此开关从订阅隐藏。'
+                        : qualityEnabled === true
+                          ? '组内参与质量检测的手工频道失败后从订阅隐藏。显式免检不探测；同步频道由质量准入移出。'
+                          : '全局质量检测状态未知；健康探测开启时手工频道失败后按此开关从订阅隐藏。'
+                    }
+                  >
                     <Badge tone="warn">失败隐藏</Badge>
                   </HoverTip>
                 )}
                 <HoverTip text={modeTip(group.mode)}>
                   <span className={`badge mode ${group.mode}`}>{modeCode(group.mode)}</span>
                 </HoverTip>
-                {counts.tested > 0 && (
+                {qualityEnabled !== true ? (
                   <HoverTip
-                    text={`已测 ${counts.tested} 个频道；合格 ${counts.valid} 个。未测频道不计入。`}
+                    text={
+                      qualityEnabled === false
+                        ? `全局质量检测已关闭；组内显式免检 ${exemptInGroup} 个。本组设置保留，开启后生效。`
+                        : '全局质量检测状态未知；本组设置保留。'
+                    }
                   >
-                    <span className={`badge ${counts.valid === counts.tested ? 'ok' : 'warn'}`}>
-                      合格 {counts.valid} / {counts.tested}
-                    </span>
+                    <Badge tone="muted">
+                      {qualityEnabled === false ? '质量检测已关闭' : '质量检测状态未知'}
+                    </Badge>
                   </HoverTip>
+                ) : (
+                  <>
+                    {counts.tested > 0 && (
+                      <HoverTip
+                        text={`已测 ${counts.tested} 个频道；合格 ${counts.valid} 个。未测频道不计入。`}
+                      >
+                        <span className={`badge ${counts.valid === counts.tested ? 'ok' : 'warn'}`}>
+                          合格 {counts.valid} / {counts.tested}
+                        </span>
+                      </HoverTip>
+                    )}
+                    {exemptInGroup > 0 ? (
+                      <HoverTip text="显式免检频道不参与质量检测。合格分母不含免检频道。">
+                        <Badge tone="muted">免检 {exemptInGroup}</Badge>
+                      </HoverTip>
+                    ) : group.quality?.enabled === true ? (
+                      <HoverTip text="本组频道必检，除非更具体的频道设为免检。">
+                        <Badge tone="info">必检</Badge>
+                      </HoverTip>
+                    ) : group.quality?.enabled === false ? (
+                      <HoverTip text="本组及继承本值的频道不参与质量检测。更具体的频道可设为必检。">
+                        <Badge tone="muted">免检</Badge>
+                      </HoverTip>
+                    ) : null}
+                  </>
                 )}
-                {exemptInGroup > 0 ? (
-                  <HoverTip text="免检频道不探测、不移出。合格分母不含免检频道。">
-                    <Badge tone="muted">免检 {exemptInGroup}</Badge>
-                  </HoverTip>
-                ) : group.quality?.enabled === true ? (
-                  <HoverTip text="本组频道必检，除非更具体的频道设为免检。">
-                    <Badge tone="info">必检</Badge>
-                  </HoverTip>
-                ) : group.quality?.enabled === false ? (
-                  <HoverTip text="本组及继承本值的频道不参与质量检测。更具体的频道可设为必检。">
-                    <Badge tone="muted">免检</Badge>
-                  </HoverTip>
-                ) : null}
                 <span
                   className="count"
                   title={
@@ -2734,14 +2735,10 @@ export function GroupsPage({
                   const menuKey = `${group.id}/${channel.id}`;
                   const exemptLayer = channel.probe.exempt_layer ?? undefined;
                   const qualityResult = channel.probe.quality ?? undefined;
-                  const healthEntry = channel.probe.health ?? undefined;
                   const probe = channelProbeStatus(
-                    exemptLayer,
+                    channel.probe,
                     qualityEnabled,
-                    qualityResult,
                     healthEnabled,
-                    healthEntry,
-                    channel.probe.offline,
                   );
                   const effectiveMode = channel.effective_mode;
                   const modeDiff = channel.mode_differs;
@@ -2901,7 +2898,7 @@ export function GroupsPage({
                           {channel.has_tvg_id && <Badge tone="muted">tvg-id</Badge>}
                           {channel.has_logo && <Badge tone="muted">台标</Badge>}
                           <PrefetchBadge raw={channel.prefetch} />
-                          {qualityEnabled !== false && !exemptLayer ? (
+                          {qualityEnabled === true && !exemptLayer ? (
                             <QualityBadges
                               result={qualityResult}
                               latestRunId={qualityLastRunId}
@@ -2988,6 +2985,8 @@ export function GroupsPage({
                                   group.id,
                                   channel.id,
                                   channel.name || channel.id,
+                                  !channel.source_id,
+                                  channel.sync_follow === false,
                                 )
                               }
                             >
@@ -3275,8 +3274,8 @@ export function GroupsPage({
             value={groupForm.form.qualityMode}
             descriptions={{
               '': '清除本分组设置，跟随源分组、源级与全局。',
-              on: '本组频道必检，覆盖源级免检。',
-              off: '本组频道免检。更具体的频道仍可设为必检。',
+              on: '本组频道必检，覆盖源级免检。全局关闭时仍不探测。',
+              off: '本组频道免检，不参与质量检测。更具体的频道仍可设为必检。',
             }}
             onChange={(qualityMode) =>
               setGroupForm({ ...groupForm, form: { ...groupForm.form, qualityMode } })
@@ -3303,8 +3302,11 @@ export function GroupsPage({
             />
           </div>
           <p className="hint">
-            只影响手工频道的订阅输出，不删除频道。关闭后本组手工频道免检。
-            同步频道由质量准入处理。
+            {qualityEnabled === false
+              ? '只影响手工频道的订阅输出，不删除频道。全局质量检测已关闭，保存后暂不探测。同步频道由质量准入处理。'
+              : qualityEnabled === null
+                ? '只影响手工频道的订阅输出，不删除频道。全局质量检测状态未知；同步频道由质量准入处理。'
+                : '只影响手工频道的订阅输出，不删除频道。关闭后手工频道失败时仍保留在订阅中，仍按质量设置参与检测。同步频道由质量准入处理。'}
           </p>
           <NetworkBlock
             summary="网络配置 · 分组默认值，频道可以单独覆盖"
@@ -3624,20 +3626,16 @@ export function GroupsPage({
           <hr className="divider" />
           <div className="section-title">
             质量检测
-            {channelMode ? (
-              <Badge tone={channelMode === 'off' ? 'muted' : 'info'}>
-                {channelMode === 'off' ? '免检' : '必检'}
-              </Badge>
+            {channelDisplay?.badge ? (
+              <Badge tone={channelDisplay.tone}>{channelDisplay.badge}</Badge>
             ) : null}
           </div>
           <QualityChoice
             value={channelForm.form.qualityMode}
             descriptions={{
               '': '清除本频道设置，跟随分组、源与全局。',
-              on: channelForm.form.sourceId
-                ? '本频道必检，覆盖上层免检。'
-                : '本频道必检，覆盖上层免检。关闭失败隐藏时仍免检。',
-              off: '本频道不探测、不移出、不下线。',
+              on: '本频道必检，覆盖上层免检。',
+              off: '本频道免检，不参与质量检测。质量路径不移出、不隐藏。',
             }}
             onChange={(qualityMode) =>
               setChannelForm({
@@ -3651,14 +3649,7 @@ export function GroupsPage({
               ? '新建频道：保存后按本层设置计算。'
               : '三态为本频道设置；实际生效值见标题徽章与下方说明。'}
           </p>
-          <p className="hint">
-            {channelQualitySummary(
-              channelForm.isNew,
-              channelForm.form.qualityMode,
-              effective?.key === `${channelForm.gid}/${channelForm.form.id}` ? effective : null,
-              channelForm.form.sourceId ? '' : channelForm.form.offlineOnFail,
-            )}
-          </p>
+          {channelDisplay ? <p className="hint">{channelDisplay.summary}</p> : null}
 
           <hr className="divider" />
           <div className="section-title">失败处理</div>
@@ -3670,13 +3661,23 @@ export function GroupsPage({
             <>
               <Field
                 label="失败后从订阅隐藏"
-                tip="仅影响订阅清单，不删除频道。仅当本频道参与质量检测时，「隐藏」才生效。"
-                hint="选择「保留（不检测）」时，本频道不探测，也不会因质量失败隐藏。"
+                tip="仅影响订阅清单，不删除频道。失败处理不改变质量检测是否参与。"
+                hint={
+                  channelDetect === false
+                    ? '保存后本频道不参与质量检测。「保留」只不从订阅隐藏。'
+                    : qualityEnabled === false
+                      ? '全局质量检测已关闭，保存后本频道暂不探测。「保留」只不从订阅隐藏。'
+                      : qualityEnabled === null
+                        ? '「保留」只不从订阅隐藏；是否探测以实际全局状态为准。'
+                        : channelDetect === true
+                          ? '「保留」只不从订阅隐藏；本频道仍按质量设置参与检测。'
+                          : '「保留」只不从订阅隐藏；是否探测以实际生效状态为准。'
+                }
               >
                 <Select
                   ariaLabel="失败后从订阅隐藏"
                   value={channelForm.form.offlineOnFail}
-                  options={OFFLINE_OPTIONS}
+                  options={offlineOptions(qualityEnabled, channelDetect)}
                   onChange={(next) =>
                     setChannelForm({
                       ...channelForm,
@@ -3689,9 +3690,6 @@ export function GroupsPage({
                   width={200}
                 />
               </Field>
-              <p className="hint">
-                关闭失败隐藏是硬免检：即使质量选「必检」，本频道仍不探测。
-              </p>
             </>
           )}
 
@@ -3928,10 +3926,14 @@ export function GroupsPage({
           title="重新校验这个频道？"
           text={
             qualityConfirm.measureOnly === true
-              ? `将测量「${qualityConfirm.label}」。质量检测已关闭，只测量，不移出。`
-              : qualityConfirm.measureOnly === false
-                ? `将校验「${qualityConfirm.label}」。失败会立即从分组移出。`
-                : `将校验「${qualityConfirm.label}」。失败后是否移出取决于全局质量开关。`
+              ? `将测量「${qualityConfirm.label}」。质量检测已关闭，只测量，不改分组与订阅。`
+              : qualityConfirm.manual
+                ? `将校验「${qualityConfirm.label}」。失败后按失败处理保留或从订阅隐藏，不会移出分组。`
+                : qualityConfirm.fixed
+                  ? `将校验「${qualityConfirm.label}」。固定来源频道失败后保留在分组，不移出。`
+                  : qualityConfirm.measureOnly === false
+                    ? `将校验「${qualityConfirm.label}」。失败会由质量准入移出分组。`
+                    : `将校验「${qualityConfirm.label}」。失败后是否移出取决于全局质量开关。`
           }
           confirmText="开始校验"
           onCancel={() => setQualityConfirm(null)}

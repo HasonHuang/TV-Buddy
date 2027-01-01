@@ -294,6 +294,10 @@ pub struct SampleSummary {
     pub gid: String,
     pub cid: String,
     pub source_key: String,
+    /// 采样时频道地址哈希。用于提交前复核，避免旧测量写到新地址。
+    pub url_hash: String,
+    /// 手工频道采样时的上游输入指纹。提交前复核解析、请求头与代理。
+    pub upstream_fingerprint: String,
     pub identity_key: String,
     pub guard_scope: GuardScope,
     pub outcome: SampleOutcome,
@@ -2291,6 +2295,8 @@ mod tests {
             gid: "g1".to_string(),
             cid: "c1".to_string(),
             source_key: "key".to_string(),
+            url_hash: String::new(),
+            upstream_fingerprint: String::new(),
             identity_key: "identity".to_string(),
             guard_scope: GuardScope::Source,
             outcome: SampleOutcome::Pass,

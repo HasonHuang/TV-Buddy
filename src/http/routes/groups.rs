@@ -214,6 +214,9 @@ pub async fn update_group(
     let offline_changed = group.offline_on_fail != updated.offline_on_fail;
     let quality_changed = group.quality != updated.quality;
     let group_playback_changed = group.mode != updated.mode || group.format != updated.format;
+    let group_probe_changed = group.headers != updated.headers
+        || group.proxy != updated.proxy
+        || group.extra.get("user_agent") != updated.extra.get("user_agent");
     let old_channels = group.channels.clone();
     let new_channels = updated.channels.clone();
 
@@ -228,10 +231,10 @@ pub async fn update_group(
         })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || group_playback_changed {
+    if offline_changed || group_playback_changed || group_probe_changed {
         state.health.forget_group(&gid);
     }
-    if offline_changed || quality_changed {
+    if quality_changed {
         let next = state.snapshot();
         for old_channel in &old_channels {
             if became_exempt(&current, group, old_channel, &next, &gid, &old_channel.id) {
@@ -246,10 +249,10 @@ pub async fn update_group(
             .iter()
             .find(|channel| channel.id == old_channel.id)
             .is_none_or(|channel| {
-                old_channel.url != channel.url
+                crate::quality::admission::url_hash_hex(&old_channel.url)
+                    != crate::quality::admission::url_hash_hex(&channel.url)
                     || old_channel.mode != channel.mode
-                    || crate::resolver::Setting::from_channel(old_channel)
-                        != crate::resolver::Setting::from_channel(channel)
+                    || crate::resolver::address_changed(old_channel, channel)
             });
         if changed {
             state.health.forget(&gid, &old_channel.id);
@@ -504,8 +507,10 @@ pub async fn update_channel(
     let offline_changed = channel.offline_on_fail != updated.offline_on_fail;
     let quality_changed = channel.quality != updated.quality;
     // 解析脚本或上游地址变化后，旧探测结果不再代表这个频道。
-    let resolver_changed = crate::resolver::Setting::from_channel(channel)
-        != crate::resolver::Setting::from_channel(&updated);
+    let resolver_changed = crate::resolver::address_changed(channel, &updated);
+    let probe_changed = channel.proxy != updated.proxy
+        || crate::quality::engine::candidate_headers(group, channel)
+            != crate::quality::engine::candidate_headers(group, &updated);
 
     state
         .mutate(|config| {
@@ -522,15 +527,15 @@ pub async fn update_channel(
         })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || upstream_changed || resolver_changed {
+    if offline_changed || upstream_changed || resolver_changed || probe_changed {
         state.health.forget(&gid, &cid);
     }
-    let transitioned = (offline_changed || quality_changed)
-        && became_exempt(&current, group, channel, &state.snapshot(), &gid, &cid);
+    let transitioned =
+        quality_changed && became_exempt(&current, group, channel, &state.snapshot(), &gid, &cid);
     if transitioned {
         state.quality.forget(&gid, &cid);
         forget_quality_results(&state, &gid, channel);
-    } else if upstream_changed || resolver_changed {
+    } else if !channel.source_id.is_empty() && (upstream_changed || resolver_changed) {
         state.quality.forget(&gid, &cid);
     }
     Ok(Json(json!({ "ok": true })))
@@ -1055,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_offline_turn_off_is_cleaned() {
+    fn manual_hide_turn_off_keeps_results() {
         let mut old_channel = channel("c1");
         old_channel.offline_on_fail = Some(true);
         let old_group = Group {
@@ -1067,7 +1072,7 @@ mod tests {
         let mut new_group = old_group.clone();
         new_group.channels[0].offline_on_fail = Some(false);
         let current = participating_config(new_group);
-        assert!(became_exempt(
+        assert!(!became_exempt(
             &previous,
             &old_group,
             &old_group.channels[0],

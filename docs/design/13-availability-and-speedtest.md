@@ -522,7 +522,7 @@ effective.enabled =
 行为约定：
 
 - 新字段都有默认值。`quality.enabled` 默认 `false`。
-- `offline_on_fail` 与质量规则同时生效时，任一判定为隐藏即隐藏。
+- 全局质量开启时，手工频道隐藏只看质量结果；全局质量关闭时，健康探测按 `offline_on_fail` 隐藏。两者不同时判定。
 - `quality.enabled=false` 时，`quality` 覆盖对象被忽略。避免半开状态。
 - 规则修改立即影响订阅渲染。渲染使用「当前规则 + 最近结果」。测量值等下一轮探测更新。
 
@@ -1474,7 +1474,7 @@ limit_by_count  = max_channels_per_run（0 表示不限）
 | --- | --- |
 | `quality.enabled` | 默认 `false`。 |
 | `[health]` | 保持不变。质量关闭时按原逻辑运行。 |
-| `offline_on_fail` | 保持不变。与质量规则叠加。 |
+| `offline_on_fail` | 保持不变。全局质量开启时由质量结果控制隐藏；关闭时由健康探测控制。 |
 | `/api/panel/health` | 原字段不变。新增字段为附加项。 |
 | 订阅清单 | 质量关闭时字节级不变。 |
 | 备份 | 配置进备份。结果表不进备份，恢复后重新探测。 |

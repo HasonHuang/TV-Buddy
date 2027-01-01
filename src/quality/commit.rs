@@ -191,6 +191,22 @@ pub async fn commit_single(
         false
     };
     let _admission = state.admission_lock.lock().await;
+    if task.cancel.is_cancelled() {
+        // 配置变更在等待提交锁期间取消了任务。不得把旧测量写到新配置。
+        let mut stats = TaskStats::default();
+        fill_probe_counts(&mut stats, samples);
+        return TaskReport {
+            task_id: task.task_id.clone(),
+            generation: task.generation,
+            disposition: TaskDisposition::Superseded,
+            stats: TaskStats {
+                duration_ms: elapsed_ms(started),
+                ..stats
+            },
+            samples: Vec::new(),
+            note: None,
+        };
+    }
     let quality_store = &state.quality_store;
     let source_filter = task.source_id.as_deref().filter(|id| !id.is_empty());
     let result = state.commit_quality_config_tx(|tx, config| {
@@ -802,12 +818,26 @@ fn validate_manual(
     if !channel.source_id.is_empty() {
         return Ok(Validation::Drop("channel_moved"));
     }
+    let current_url_hash = url_hash_hex(&channel.url);
+    if sample.url_hash != current_url_hash {
+        return Ok(Validation::Drop("url_changed"));
+    }
+    if sample.upstream_fingerprint
+        != crate::quality::manual::upstream_fingerprint(config, group, channel)
+    {
+        return Ok(Validation::Drop("upstream_changed"));
+    }
     let rules = crate::quality::rules::effective_rules(config, group, channel);
+    if crate::quality::exempt::channel(config, group, channel).is_some() {
+        return Ok(Validation::Drop("exempt"));
+    }
     if !ctx.measure_only && !rules.enabled {
         return Ok(Validation::Drop("exempt"));
     }
     let key = format!("channel:{}/{}", group.id, channel.id);
-    let previous = quality_store.get_tx(tx, &key)?;
+    let previous = quality_store
+        .get_tx(tx, &key)?
+        .filter(|row| row.scope == "manual" && row.url_hash == current_url_hash);
     let candidate = Candidate {
         key: key.clone(),
         scope: CandidateScope::Manual,
@@ -835,7 +865,7 @@ fn validate_manual(
         headers: Vec::new(),
         proxy: None,
         rules,
-        url_hash: url_hash_hex(&channel.url),
+        url_hash: current_url_hash,
         is_url_change: false,
         sync_follow: true,
         offline_on_fail: config.offline_on_fail_for(&group.id, &channel.id),
@@ -1470,11 +1500,9 @@ fn build_result(
         CandidateScope::Manual => format!("channel:{}/{}", candidate.gid, candidate.cid),
         CandidateScope::Sync => format!("sync:{}:{}", candidate.source_id, candidate.source_key),
     };
-    let first_fail_at = if preserve_first_fail {
-        candidate.previous_first_fail_at
-    } else if verdict.ok {
+    let first_fail_at = if verdict.ok {
         None
-    } else if verdict.reason == Reason::ProbeError {
+    } else if preserve_first_fail || verdict.reason == Reason::ProbeError {
         candidate.previous_first_fail_at
     } else {
         candidate.previous_first_fail_at.or(Some(now))
@@ -1552,17 +1580,28 @@ fn process_manual(
         .previous_result
         .as_ref()
         .map_or(0, |row| row.attempts);
+    let preserve_hidden = !measure_only
+        && sample.outcome == SampleOutcome::ProbeError
+        && resolved.previous_result.as_ref().is_some_and(|row| {
+            row.action == "hidden"
+                && !row.ok
+                && !matches!(row.reason.as_str(), "probe_error" | "unknown")
+        });
     let (action, attempts, next_check_at, update_entry) = if measure_only {
         (
             Action::Kept,
             0,
             measured_at.saturating_add(interval_secs),
-            true,
+            false,
         )
     } else if sample.outcome == SampleOutcome::ProbeError {
         let attempts = prev_attempts.saturating_add(1);
         (
-            Action::Kept,
+            if preserve_hidden {
+                Action::Hidden
+            } else {
+                Action::Kept
+            },
             attempts,
             now_after_backoff(now, attempts),
             false,
@@ -1576,7 +1615,7 @@ fn process_manual(
         )
     } else {
         let attempts = prev_attempts.saturating_add(1);
-        let hide = candidate.offline_on_fail && engine::manual_hide_due(candidate, now);
+        let hide = engine::manual_hide_due(candidate, now);
         (
             if hide { Action::Hidden } else { Action::Kept },
             attempts,
@@ -1603,7 +1642,7 @@ fn process_manual(
             engine::entry_for(candidate, &outcome, now),
         ));
     }
-    build_result(
+    let mut result = build_result(
         candidate,
         probe,
         measurement,
@@ -1617,7 +1656,14 @@ fn process_manual(
         "source",
         next_check_at,
         now,
-    )
+    );
+    if preserve_hidden {
+        if let Some(previous) = resolved.previous_result.as_ref() {
+            result.reason = previous.reason.clone();
+            result.first_fail_at = previous.first_fail_at;
+        }
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2267,6 +2313,8 @@ mod tests {
                     gid: item.candidate.gid.clone(),
                     cid: item.candidate.cid.clone(),
                     source_key: item.candidate.source_key.clone(),
+                    url_hash: item.candidate.url_hash.clone(),
+                    upstream_fingerprint: String::new(),
                     identity_key: item.identity_key.clone(),
                     guard_scope: GuardScope::Source,
                     outcome: *outcome,
@@ -2479,6 +2527,7 @@ mod tests {
     fn manual_sample(
         gid: &str,
         cid: &str,
+        url: &str,
         outcome: SampleOutcome,
         measured_at: i64,
     ) -> SampleSummary {
@@ -2495,6 +2544,23 @@ mod tests {
             gid: gid.to_string(),
             cid: cid.to_string(),
             source_key: String::new(),
+            url_hash: url_hash_hex(url),
+            upstream_fingerprint: {
+                let config = Config {
+                    groups: vec![Group {
+                        id: gid.to_string(),
+                        channels: vec![Channel {
+                            id: cid.to_string(),
+                            url: url.to_string(),
+                            ..Channel::default()
+                        }],
+                        ..Group::default()
+                    }],
+                    ..Config::default()
+                };
+                crate::quality::manual::upstream_fingerprint_for(&config, gid, cid)
+                    .unwrap_or_default()
+            },
             identity_key: String::new(),
             guard_scope: GuardScope::Source,
             outcome,
@@ -2627,6 +2693,8 @@ mod tests {
             gid: group.id.clone(),
             cid: channel.id.clone(),
             source_key: channel.source_key.clone(),
+            url_hash: candidate.url_hash.clone(),
+            upstream_fingerprint: String::new(),
             identity_key: channel.source_key.clone(),
             guard_scope: GuardScope::Source,
             outcome,
@@ -3498,6 +3566,7 @@ mod tests {
                 vec![manual_sample(
                     "gm",
                     &cid,
+                    &format!("http://up/m{index}.m3u8"),
                     SampleOutcome::Pass,
                     measured_at - index,
                 )],
@@ -4462,6 +4531,7 @@ mod tests {
             action: "kept".into(),
             ok: false,
             reason: "unreachable".into(),
+            url_hash: url_hash_hex("http://up/manual1.m3u8"),
             first_fail_at: Some(fixture.now - 61),
             checked_at: fixture.now - 70,
             measured_at: fixture.now - 70,
@@ -4480,7 +4550,13 @@ mod tests {
             fixture.now,
         );
         let measured_at = fixture.now - 3;
-        let sample = manual_sample("g1", "c1", SampleOutcome::Fail, measured_at);
+        let sample = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Fail,
+            measured_at,
+        );
         let report = commit_single(
             &fixture.state,
             &task,
@@ -4519,7 +4595,13 @@ mod tests {
             .expect("查询 pending")
             .is_empty());
 
-        let sample = manual_sample("g1", "c2", SampleOutcome::ProbeError, fixture.now - 2);
+        let sample = manual_sample(
+            "g1",
+            "c2",
+            "http://up/manual2.m3u8",
+            SampleOutcome::ProbeError,
+            fixture.now - 2,
+        );
         let report = commit_single(
             &fixture.state,
             &task,
@@ -4537,6 +4619,85 @@ mod tests {
             fixture.state.quality.get("g1", "c2").is_none(),
             "探测错误不改手动频道质量状态"
         );
+    }
+
+    #[tokio::test]
+    async fn manual_probe_error_preserves_hidden_result_and_memory() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.interval_hours = 6;
+        config.quality.stale_keep_secs = 0;
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道1".into(),
+                url: "http://up/manual1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let task = Task::admission_sync(
+            SlotKey::ManualChannel {
+                gid: "g1".into(),
+                cid: "c1".into(),
+            },
+            "",
+            "",
+            0,
+            None,
+            false,
+            fixture.now,
+        );
+        let fail = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Fail,
+            fixture.now - 4,
+        );
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[fail],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let hidden = fixture.result("channel:g1/c1").expect("隐藏结果");
+        assert_eq!(hidden.action, "hidden");
+        let first_fail_at = hidden.first_fail_at;
+        assert!(first_fail_at.is_some());
+        assert!(fixture.state.quality.get("g1", "c1").is_some());
+
+        let error = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::ProbeError,
+            fixture.now - 2,
+        );
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[error],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        let result = fixture.result("channel:g1/c1").expect("探测错误结果");
+        assert_eq!(result.action, "hidden");
+        assert_eq!(result.reason, "unreachable");
+        assert_eq!(result.first_fail_at, first_fail_at);
+        assert_eq!(result.attempts, 2);
+        let entry = fixture.state.quality.get("g1", "c1").expect("质量状态条目");
+        assert!(!entry.ok());
+        assert_eq!(entry.first_fail_at, first_fail_at);
     }
 
     #[tokio::test]
@@ -4564,7 +4725,13 @@ mod tests {
         let sync_samples =
             fixture.prepare_samples(&state, &rows, &[SampleOutcome::Pass], measured_at);
         let sync_fp = sync_samples[0].candidate_fingerprint.clone().expect("指纹");
-        let manual = manual_sample("g1", "c1", SampleOutcome::Pass, measured_at);
+        let manual = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Pass,
+            measured_at,
+        );
         let mut samples = sync_samples;
         samples.push(manual);
         let task = admission_task(&fixture, "s1", "inc", 1);
@@ -4604,12 +4771,111 @@ mod tests {
         assert_eq!(manual_result.next_check_at, measured_at + 6 * 3_600);
         assert_eq!(manual_result.attempts, 0);
         assert!(!manual_result.cached);
-        assert!(fixture
-            .state
-            .quality
-            .get("g1", "c1")
-            .expect("手动频道状态")
-            .ok());
+        assert!(
+            fixture.state.quality.get("g1", "c1").is_none(),
+            "仅测量不写手动频道内存状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_sample_with_stale_url_hash_is_dropped() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道1".into(),
+                url: "http://up/manual1.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let task = Task::admission_sync(
+            SlotKey::ManualChannel {
+                gid: "g1".into(),
+                cid: "c1".into(),
+            },
+            "",
+            "",
+            0,
+            None,
+            false,
+            fixture.now,
+        );
+        let mut sample = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Fail,
+            fixture.now - 3,
+        );
+        sample.url_hash = url_hash_hex("http://up/old.m3u8");
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[sample],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(fixture.result("channel:g1/c1").is_none());
+        assert!(fixture.state.quality.get("g1", "c1").is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_sample_with_stale_upstream_fingerprint_is_dropped() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.groups.push(Group {
+            id: "g1".into(),
+            name: "手动组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "c1".into(),
+                name: "频道1".into(),
+                url: "http://up/manual1.m3u8".into(),
+                headers: vec![serde_json::json!({ "name": "X-Test", "value": "1" })],
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let fixture = Fixture::new(config);
+        let task = Task::admission_sync(
+            SlotKey::ManualChannel {
+                gid: "g1".into(),
+                cid: "c1".into(),
+            },
+            "",
+            "",
+            0,
+            None,
+            false,
+            fixture.now,
+        );
+        let mut sample = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Fail,
+            fixture.now - 3,
+        );
+        sample.upstream_fingerprint = "stale".into();
+        let report = commit_single(
+            &fixture.state,
+            &task,
+            &[sample],
+            StopReason::Done,
+            fixture.now,
+        )
+        .await;
+        assert_eq!(report.disposition, TaskDisposition::Done);
+        assert!(fixture.result("channel:g1/c1").is_none());
+        assert!(fixture.state.quality.get("g1", "c1").is_none());
     }
 
     struct PassProber;
@@ -5649,6 +5915,8 @@ mod tests {
             gid: String::new(),
             cid: String::new(),
             source_key: "k1".into(),
+            url_hash: String::new(),
+            upstream_fingerprint: String::new(),
             identity_key: "k1".into(),
             guard_scope: GuardScope::Source,
             outcome: SampleOutcome::Pass,
@@ -5808,6 +6076,7 @@ mod tests {
             scope: "manual".into(),
             gid: "g1".into(),
             cid: "c1".into(),
+            url_hash: url_hash_hex("http://up/manual1.m3u8"),
             action: "kept".into(),
             ok: false,
             attempts: 4,
@@ -5828,7 +6097,13 @@ mod tests {
             fixture.now,
         );
         let measured_at = fixture.now - 3;
-        let mut sample = manual_sample("g1", "c1", SampleOutcome::Pass, measured_at);
+        let mut sample = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Pass,
+            measured_at,
+        );
         sample.class = SampleClass::CacheReuse;
         let report = commit_single(
             &fixture.state,
@@ -5875,6 +6150,7 @@ mod tests {
             scope: "manual".into(),
             gid: "g1".into(),
             cid: "c1".into(),
+            url_hash: url_hash_hex("http://up/manual1.m3u8"),
             action: "kept".into(),
             ok: false,
             attempts: 4,
@@ -5895,7 +6171,13 @@ mod tests {
             fixture.now,
         );
         let measured_at = fixture.now - 2;
-        let mut sample = manual_sample("g1", "c1", SampleOutcome::Pass, measured_at);
+        let mut sample = manual_sample(
+            "g1",
+            "c1",
+            "http://up/manual1.m3u8",
+            SampleOutcome::Pass,
+            measured_at,
+        );
         sample.class = SampleClass::HostReuse;
         let report = commit_single(
             &fixture.state,
@@ -6052,6 +6334,8 @@ mod tests {
             gid: candidate.gid.clone(),
             cid: candidate.cid.clone(),
             source_key: candidate.source_key.clone(),
+            url_hash: candidate.url_hash.clone(),
+            upstream_fingerprint: String::new(),
             identity_key: candidate.source_key.clone(),
             guard_scope: GuardScope::Source,
             outcome,

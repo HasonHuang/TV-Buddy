@@ -519,6 +519,18 @@ pub(crate) fn result_json(item: &QualityResult) -> Value {
     })
 }
 
+/// 附带当前频道是否跟随来源的结果 JSON。
+fn result_json_with_sync_follow(item: &QualityResult, config: &crate::config::Config) -> Value {
+    let mut body = result_json(item);
+    if let Some(channel) = config
+        .group(&item.gid)
+        .and_then(|group| group.channels.iter().find(|channel| channel.id == item.cid))
+    {
+        body["sync_follow"] = json!(channel.sync_follow);
+    }
+    body
+}
+
 /// `GET /api/panel/quality/results`。
 pub async fn results(
     PanelAuth(_): PanelAuth,
@@ -530,6 +542,7 @@ pub async fn results(
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     let query = ResultsQuery::from_pairs(&pairs);
+    let config = state.snapshot();
     match state.quality_store.list(&query.filter) {
         Ok((total, items)) => {
             let last_run_id = state
@@ -541,7 +554,10 @@ pub async fn results(
             Json(json!({
                 "total": total,
                 "last_run_id": last_run_id,
-                "items": items.iter().map(result_json).collect::<Vec<_>>(),
+                "items": items
+                    .iter()
+                    .map(|item| result_json_with_sync_follow(item, &config))
+                    .collect::<Vec<_>>(),
             }))
         }
         Err(_) => Json(json!({ "total": 0, "last_run_id": "", "items": [] })),

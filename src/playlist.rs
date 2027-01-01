@@ -18,7 +18,7 @@ use crate::{
     naming::{RefParts, Resolver},
     paths,
     quality::{
-        rules::{effective_rules, Reason},
+        rules::Reason,
         state::{url_hash, QualityState},
     },
     subs::{filter_decision, FilterItem, GroupRules},
@@ -109,24 +109,14 @@ fn push_group(
 /// 手工频道是否因质量结果而不进订阅。
 ///
 /// 同步频道失败时已由准入移出分组，这里只做防御性哈希检查。
-/// 手工频道必须同时满足：质量启用、有效规则启用、`offline_on_fail` 为开、
-/// 结果失败且地址未变。`retain` 与 `action` 不参与判定。
+/// 手工频道必须当前允许隐藏、结果失败且地址未变。`retain` 与 `action` 不参与判定。
 pub(crate) fn manual_hidden(
     config: &Config,
     quality: Option<&QualityState>,
     group: &Group,
     channel: &Channel,
 ) -> bool {
-    if !config.quality.enabled {
-        return false;
-    }
-    if !channel.source_id.is_empty() {
-        return false;
-    }
-    if !effective_rules(config, group, channel).enabled {
-        return false;
-    }
-    if !config.offline_on_fail_for(&group.id, &channel.id) {
+    if !crate::quality::rules::manual_hide_allowed(config, group, channel) {
         return false;
     }
     let Some(entry) = quality.and_then(|quality| quality.get(&group.id, &channel.id)) else {
@@ -692,6 +682,28 @@ mod tests {
             },
         );
         quality
+    }
+
+    #[test]
+    fn explicit_exempt_manual_channel_is_not_hidden() {
+        let mut config = config_with(vec![group("g1", "public", "proxy")]);
+        config.quality.enabled = true;
+        config.groups[0].offline_on_fail = true;
+        config.groups[0].channels[0].quality = Some(crate::config::model::QualityOverride {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        let now = crate::schedule::now_epoch();
+        let state = quality_with(Reason::Unreachable, now, Some(now - 3600));
+        let body = render_user(
+            &config,
+            &admin(),
+            "http://host",
+            "tok",
+            Some(&Health::new()),
+            Some(&state),
+        );
+        assert!(body.contains("C1"), "显式免检不得因失败隐藏: {body}");
     }
 
     #[test]

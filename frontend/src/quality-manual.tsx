@@ -33,7 +33,7 @@ export function manualRunMessage(result: {
   position: number;
   queued: number;
 }): string {
-  const base = result.measure_only ? '质量已关闭，本次只测量' : '已排入手动检测';
+  const base = result.measure_only ? '质量检测已关闭，本次只测量，不改分组与订阅' : '已排入手动检测';
   if (result.position > 0) {
     return `${base}：队列第 ${result.position} 位，前方 ${result.queued} 个任务`;
   }

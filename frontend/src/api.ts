@@ -227,6 +227,8 @@ export type QualityResult = {
   rule_hash: string;
   /** 产生该结果的校验任务。结果接口可能对旧数据返回空串。 */
   run_id?: string;
+  /** 当前频道是否跟随来源；固定来源的频道失败后不移出。 */
+  sync_follow?: boolean;
   /** 分组页徽章兼容字段；结果接口不返回时按最新结果推导。 */
   hidden?: boolean;
   stale?: boolean;
@@ -305,7 +307,7 @@ export type QualityStatus = {
     admitted: number;
     removed_7d: number;
     probe_errors_7d: number;
-    /** 免检频道数，含手工频道保留。 */
+    /** 显式免检频道数。 */
     exempt?: number;
     sources: number;
   };

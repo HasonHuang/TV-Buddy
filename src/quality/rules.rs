@@ -193,6 +193,16 @@ pub fn effective_rules(config: &Config, group: &Group, channel: &Channel) -> Eff
     }
 }
 
+/// 手工频道当前是否允许按失败结果从订阅隐藏。
+///
+/// 检测参与由 quality 三态链决定。失败处理只控制订阅隐藏，二者互不代替。
+pub fn manual_hide_allowed(config: &Config, group: &Group, channel: &Channel) -> bool {
+    channel.source_id.is_empty()
+        && config.quality.enabled
+        && effective_rules(config, group, channel).enabled
+        && config.offline_on_fail_for(&group.id, &channel.id)
+}
+
 /// 按有效规则判定一条测量结果。
 pub fn evaluate(rules: &EffectiveRules, measurement: &Measurement) -> Verdict {
     if measurement.probe_error {
@@ -432,6 +442,33 @@ mod tests {
             ..Channel::default()
         };
         assert!(!effective_rules(&config, &group, &channel).enabled);
+    }
+
+    #[test]
+    fn manual_channel_inherits_quality_without_offline_on_fail() {
+        let config = base();
+        let group = Group {
+            id: "g".into(),
+            channels: vec![Channel {
+                id: "c".into(),
+                url: "http://up/a.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        };
+        let channel = &group.channels[0];
+        assert!(effective_rules(&config, &group, channel).enabled);
+        assert!(!manual_hide_allowed(&config, &group, channel));
+        let mut offline = config.clone();
+        offline.groups.push(Group {
+            offline_on_fail: true,
+            ..group.clone()
+        });
+        assert!(manual_hide_allowed(
+            &offline,
+            &offline.groups[0],
+            &offline.groups[0].channels[0]
+        ));
     }
 
     #[test]

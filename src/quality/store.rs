@@ -222,7 +222,7 @@ impl QualityStore {
         Ok(items)
     }
 
-    /// 删除非准入的过期结果。返回删除行数。
+    /// 删除非准入的过期结果。活跃手工隐藏行保留。返回删除行数。
     pub fn cleanup(&self, retention_days: u64, now: i64) -> Result<usize> {
         if retention_days == 0 {
             return Ok(0);
@@ -234,7 +234,7 @@ impl QualityStore {
         );
         let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         Ok(conn.execute(
-            "DELETE FROM quality_results WHERE action != 'admitted' AND checked_at < ?1",
+            "DELETE FROM quality_results \n             WHERE action != 'admitted' \n               AND NOT (scope = 'manual' AND action = 'hidden') \n               AND checked_at < ?1",
             params![cutoff],
         )?)
     }
@@ -242,6 +242,15 @@ impl QualityStore {
     /// 手工频道结果。启动水合使用。
     pub fn manual_entries(&self) -> Result<Vec<QualityResult>> {
         let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        Self::manual_entries_conn(&conn)
+    }
+
+    /// 调用方已持有事务时读取手工结果。
+    pub fn manual_entries_tx(tx: &Transaction<'_>) -> Result<Vec<QualityResult>> {
+        Self::manual_entries_conn(tx)
+    }
+
+    fn manual_entries_conn(conn: &rusqlite::Connection) -> Result<Vec<QualityResult>> {
         let mut statement = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM quality_results WHERE scope = 'manual'"
         ))?;

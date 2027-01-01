@@ -842,6 +842,7 @@ export function SourceWorkspace({
             onQualityGroups={(next) => patch({ quality_groups: next })}
             onQualityChannels={(next) => patch({ quality_channels: next })}
             qualityReadOnly={draft.mode !== 'sync'}
+            globalQuality={globalQuality}
             onNotice={ok}
             onError={setSaveError}
             onPreview={setPreviewRequest}
@@ -1298,7 +1299,7 @@ function SyncSection({
 /**
  * 源级质量三态。
  *
- * 免检只在质量路径生效：不探测、不移出、不下线。
+ * 免检只在质量路径生效：不参与质量检测。
  * 更具体的分组或频道可以覆盖本值。
  */
 function QualityCard({
@@ -1338,7 +1339,7 @@ function QualityCard({
         descriptions={{
           '': inheritText,
           on: '本源频道必检。全局开关仍需开启。',
-          off: '本源频道不探测、不移出、不下线。',
+          off: '本源频道免检，不参与质量检测。',
         }}
       />
       {readOnly ? (

@@ -12649,6 +12649,16 @@ async fn panel_channel_list_filters_by_probe_state() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
+    // 手工频道默认参与检测。显式免检才能命中免检筛选。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/pt",
+        Some(json!({ "quality": { "enabled": false } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let seed = |gid: &str, cid: &str, name: &str, ok: bool, action: &str, reason: &str| {
         let item = tv_buddy::quality::store::QualityResult {
@@ -12720,8 +12730,8 @@ async fn panel_channel_list_filters_by_probe_state() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{none_only}");
-    // 归档组不参与免检判定，未检测的归档频道归入“暂无结果”。
-    assert_eq!(none_only["total"], json!(2));
+    // 未检测的普通频道与归档频道归入“暂无结果”。
+    assert_eq!(none_only["total"], json!(4));
     let none_gids: Vec<&str> = none_only["items"]
         .as_array()
         .expect("频道数组")
@@ -12730,6 +12740,8 @@ async fn panel_channel_list_filters_by_probe_state() {
         .collect();
     assert!(none_gids.contains(&"op"));
     assert!(none_gids.contains(&"ar"));
+    assert!(none_gids.contains(&"badlist"));
+    assert!(none_gids.contains(&"badseg"));
 
     let (status, exempt_only) = panel_call(
         &fixture,
@@ -12740,7 +12752,8 @@ async fn panel_channel_list_filters_by_probe_state() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{exempt_only}");
-    assert_eq!(exempt_only["total"], json!(3));
+    assert_eq!(exempt_only["total"], json!(1));
+    assert_eq!(exempt_only["items"][0]["gid"], json!("pt"));
     assert!(
         exempt_only["items"]
             .as_array()
@@ -13096,16 +13109,21 @@ async fn preview_flv_remuxes_to_hls_segments() {
     assert_eq!(body["protocol"], json!("hls"));
     let id = body["id"].as_str().expect("会话 ID").to_string();
     let play_url = body["play_url"].as_str().expect("播放地址").to_string();
-    assert_eq!(
-        play_url,
-        format!("{}/api/preview/{id}.m3u8", fixture.base)
-    );
-    let response = fixture.client.get(&play_url).send().await.expect("FLV 清单");
+    assert_eq!(play_url, format!("{}/api/preview/{id}.m3u8", fixture.base));
+    let response = fixture
+        .client
+        .get(&play_url)
+        .send()
+        .await
+        .expect("FLV 清单");
     assert_eq!(response.status(), StatusCode::OK);
     let root = response.text().await.expect("清单正文");
     assert!(root.starts_with("#EXTM3U"), "{root}");
     assert!(root.contains("#EXT-X-INDEPENDENT-SEGMENTS"), "{root}");
-    assert!(root.contains(&format!("/api/preview/{id}/item/seg_")), "{root}");
+    assert!(
+        root.contains(&format!("/api/preview/{id}/item/seg_")),
+        "{root}"
+    );
     assert!(!root.contains(&fixture.upstream), "{root}");
     let segment = first_preview_line(&root, &format!("/api/preview/{id}/item/"));
     let segment_url = if segment.starts_with("http") {
@@ -13113,7 +13131,12 @@ async fn preview_flv_remuxes_to_hls_segments() {
     } else {
         format!("{}{}", fixture.base, segment)
     };
-    let response = fixture.client.get(&segment_url).send().await.expect("FLV 切片");
+    let response = fixture
+        .client
+        .get(&segment_url)
+        .send()
+        .await
+        .expect("FLV 切片");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response
@@ -13123,11 +13146,20 @@ async fn preview_flv_remuxes_to_hls_segments() {
         Some("video/mp2t")
     );
     let bytes = response.bytes().await.expect("切片正文");
-    assert!(bytes.len() >= 188 && bytes.len() % 188 == 0, "{}", bytes.len());
+    assert!(
+        bytes.len() >= 188 && bytes.len() % 188 == 0,
+        "{}",
+        bytes.len()
+    );
     assert!(bytes.chunks(188).all(|packet| packet[0] == 0x47));
     let (status, deleted) = preview_delete(&fixture, Some(&admin), &id).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    let response = fixture.client.get(&play_url).send().await.expect("失效清单");
+    let response = fixture
+        .client
+        .get(&play_url)
+        .send()
+        .await
+        .expect("失效清单");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 

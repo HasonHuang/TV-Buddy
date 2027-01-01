@@ -24,6 +24,7 @@ import { baseOverride, migrateRowOverride } from './channel-view';
 import type { NameSuggestion } from './name-suggest';
 import { PatternListEditor } from '../pattern-list';
 import type { PreviewRequest } from '../player/PreviewButton';
+import type { GlobalQuality } from '../quality-override';
 
 type ProcessMode = 'default' | 'map' | 'new' | 'existing';
 
@@ -76,6 +77,7 @@ export function GroupsChannels({
   onQualityGroups,
   onQualityChannels,
   qualityReadOnly,
+  globalQuality,
   onNotice,
   onError,
   onPreview,
@@ -103,6 +105,8 @@ export function GroupsChannels({
   onQualityChannels: (next: Record<string, boolean>) => void;
   /** 聚合源只读。 */
   qualityReadOnly?: boolean;
+  /** 全局质量开关；关闭时本页设置仅保存不生效。 */
+  globalQuality?: GlobalQuality;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
   onPreview: (request: PreviewRequest) => void;
@@ -255,8 +259,13 @@ export function GroupsChannels({
       : []),
   ];
 
+  const globalQualityOff = globalQuality === 'off';
+
   return (
     <div className="groups-channels">
+      {globalQualityOff ? (
+        <p className="hint">全局质量检测已关闭；以下质量设置保存后在开启时生效。</p>
+      ) : null}
       <details className="group-defaults">
         <summary>
           分组默认 · {groupModeOf(draft) === 'keep' ? '保留原名' : groupModeOf(draft) === 'map' ? '按映射改名' : '全部并成一组'}
@@ -462,9 +471,9 @@ export function GroupsChannels({
                     <span className="group-count">{group.total}</span>
                   </span>
                 </button>
-                {quality === false ? (
+                {!globalQualityOff && quality === false ? (
                   <Badge tone="muted">免检</Badge>
-                ) : quality === true ? (
+                ) : !globalQualityOff && quality === true ? (
                   <Badge tone="info">必检</Badge>
                 ) : null}
               </div>
@@ -507,6 +516,9 @@ export function GroupsChannels({
               </div>
               {qualityReadOnly ? (
                 <p className="hint">聚合源不使用质量检测；切换到托管后生效。</p>
+              ) : null}
+              {globalQualityOff ? (
+                <p className="hint">全局质量检测已关闭；本组设置保存后在开启时生效。</p>
               ) : null}
               <div className="group-process-controls">
                 <span className="group-quality-label">分组目标</span>
@@ -670,6 +682,7 @@ export function GroupsChannels({
               groupKey={selected}
               disabled={disabled}
               onChange={onOverrides}
+              globalQuality={globalQuality}
               onWhitelist={(patterns, keepKeys) => {
                 if (!selected) return false;
                 let nextOverrides = overrides;

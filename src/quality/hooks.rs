@@ -38,6 +38,8 @@ pub struct HookEffects {
     pub cancelled_sources: Vec<String>,
     pub cancel_all: bool,
     pub cancel_manual_channels: Vec<(String, String)>,
+    /// 配置提交前需清理的手工频道内存隐藏状态。
+    pub forget_manual_quality: Vec<(String, String)>,
     pub reconfigure_workers: bool,
     pub reconfigure_runtime: bool,
     /// 关闭缓存、ttl=0、关闭质量、队列回滚或全量替换等需递增缓存代次。
@@ -90,7 +92,12 @@ pub fn apply_config_effects(
 ) -> anyhow::Result<HookEffects> {
     let now = ctx.now;
     if ctx.mode == ConfigWriteMode::Edit && config_equal(ctx.old, ctx.new) {
-        return Ok(HookEffects::default());
+        let reconcile = crate::quality::manual::reconcile_tx(tx, ctx.old, ctx.new, now)?;
+        return Ok(HookEffects {
+            cancel_manual_channels: reconcile.cancel,
+            forget_manual_quality: reconcile.forget,
+            ..HookEffects::default()
+        });
     }
     let probe_changed = ProbeSignature::from_config(ctx.old, ctx.ffprobe_ready)
         != ProbeSignature::from_config(ctx.new, ctx.ffprobe_ready);
@@ -112,7 +119,11 @@ pub fn apply_config_effects(
     };
 
     if ctx.mode == ConfigWriteMode::ReplaceAll {
-        return apply_replace_all(tx, &ctx, now, effects);
+        let mut effects = apply_replace_all(tx, &ctx, now, effects)?;
+        let reconcile = crate::quality::manual::reconcile_tx(tx, ctx.old, ctx.new, now)?;
+        effects.cancel_manual_channels.extend(reconcile.cancel);
+        effects.forget_manual_quality.extend(reconcile.forget);
+        return Ok(effects);
     }
 
     let old_sources: HashMap<String, PlaylistSource> = ctx
@@ -400,6 +411,9 @@ pub fn apply_config_effects(
         reenable_quality_tx(tx, &new_plan_hashes, &old_sources, now, &mut bumped)?;
     }
 
+    let reconcile = crate::quality::manual::reconcile_tx(tx, ctx.old, ctx.new, now)?;
+    effects.cancel_manual_channels.extend(reconcile.cancel);
+    effects.forget_manual_quality.extend(reconcile.forget);
     effects.delete_keys.sort();
     effects.delete_keys.dedup();
     Ok(effects)
@@ -453,6 +467,28 @@ pub fn apply_post_commit(state: &AppState, effects: &HookEffects, config: &Confi
         state.probe_runtime.reconfigure(config);
     }
     apply_cache_effects(&state.probe_cache, effects, config);
+}
+
+/// 在替换配置快照前清理不再有效的手工频道内存状态。
+///
+/// `delete_keys` 中的手工结果键也要清理，避免数据库行删掉后内存继续隐藏。
+pub fn apply_manual_quality_forget(
+    state: &AppState,
+    effects: &HookEffects,
+    delete_keys: &[String],
+) {
+    for (gid, cid) in &effects.forget_manual_quality {
+        state.quality.forget(gid, cid);
+    }
+    for key in delete_keys {
+        let Some(rest) = key.strip_prefix("channel:") else {
+            continue;
+        };
+        let Some((gid, cid)) = rest.split_once('/') else {
+            continue;
+        };
+        state.quality.forget(gid, cid);
+    }
 }
 
 /// 把配置变更联动应用到进程级探测缓存。
@@ -1838,6 +1874,7 @@ mod tests {
             && effects.cancelled_sources.is_empty()
             && !effects.cancel_all
             && effects.cancel_manual_channels.is_empty()
+            && effects.forget_manual_quality.is_empty()
             && !effects.reconfigure_workers
             && !effects.reconfigure_runtime
             && !effects.cache_epoch_bump
@@ -2617,6 +2654,50 @@ mod tests {
             .expect("generation=1 flush 结果应写入");
         assert_eq!(stored.source_generation, 1);
         assert_eq!(stored.measured_at, NOW);
+    }
+
+    #[test]
+    fn manual_hide_off_normalizes_result_and_requests_memory_cleanup() {
+        let mut old = base_config();
+        old.groups.push(Group {
+            id: "mg".into(),
+            name: "手工组".into(),
+            offline_on_fail: true,
+            channels: vec![Channel {
+                id: "mc".into(),
+                name: "手工频道".into(),
+                url: "http://up/manual.m3u8".into(),
+                ..Channel::default()
+            }],
+            ..Group::default()
+        });
+        let mut new = old.clone();
+        new.group_mut("mg").unwrap().offline_on_fail = false;
+        let fixture = Fixture::new();
+        fixture.seed_result(&QualityResult {
+            key: "channel:mg/mc".into(),
+            scope: "manual".into(),
+            gid: "mg".into(),
+            cid: "mc".into(),
+            url_hash: url_hash_hex("http://up/manual.m3u8"),
+            action: "hidden".into(),
+            reason: "unreachable".into(),
+            ok: false,
+            first_fail_at: Some(10),
+            ..QualityResult::default()
+        });
+        let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);
+        assert_eq!(
+            effects.forget_manual_quality,
+            vec![("mg".into(), "mc".into())]
+        );
+        let row = fixture
+            .results
+            .get("channel:mg/mc")
+            .expect("读取结果")
+            .expect("结果存在");
+        assert_eq!(row.action, "kept");
+        assert_eq!(row.first_fail_at, None);
     }
 
     #[test]

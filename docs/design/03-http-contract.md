@@ -950,7 +950,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 ```
 
 - 只含免检频道。
-- `layer` 取值：`channel`、`source_channel`、`group`、`source_group`、`source`、`manual_offline`。
+- `layer` 取值：`channel`、`source_channel`、`group`、`source_group`、`source`。
 - 跳过归档分组。
 - 全局关闭时仍返回。
 
@@ -960,7 +960,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 
 - 类型：number。
 - 口径与 exemptions 一致。
-- 包含手工频道保留。
+- 只计显式免检频道。
 
 ### 7.4 `POST /api/panel/quality/run`
 
