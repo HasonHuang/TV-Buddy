@@ -1813,6 +1813,9 @@ export function PlaylistPage({
               globalDirtyRef.current = false;
               globalBaseRef.current = '';
               setGlobalDirty(false);
+              setGlobalSaveError('');
+              setGlobalNotice('');
+              setGlobalSaveIssue(null);
               reportDirty();
             }
             void (async () => {

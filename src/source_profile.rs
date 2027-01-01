@@ -184,10 +184,21 @@ pub fn parse_and_validate(config: &Config, value: &Value) -> Result<SourceProfil
             profile.version
         ));
     }
-    if let Some(playlist) = &profile.playlist {
+    if let Some(playlist) = &mut profile.playlist {
         if !playlist.sources.is_empty() {
             return Err("配置档案的 playlist 不应包含 sources".to_string());
         }
+        // 归一规则与时间列表，使预检与导入规划看到同一份数据。
+        for rule in &mut playlist.group_matches {
+            rule.normalize();
+        }
+        for rule in &mut playlist.name_rules {
+            rule.normalize();
+        }
+        playlist.sync_daily_times = crate::config::model::normalize_daily_times(std::mem::take(
+            &mut playlist.sync_daily_times,
+        ));
+        playlist.merge_ttl_secs = playlist.merge_ttl_secs.clamp(30, 86_400);
     }
     for source in &mut profile.sources {
         source.normalize();
@@ -211,7 +222,10 @@ pub fn parse_and_validate(config: &Config, value: &Value) -> Result<SourceProfil
         }
     }
     // 以当前配置为底校验：先套用档案全局设置，再放入档案源。
+    // 清空本机分组与频道：跳过决策下它们保持原样，跨配置的质量有效值
+    // 由导入阶段的候选配置校验判定。
     let mut candidate = config.clone();
+    candidate.groups.clear();
     if let Some(playlist) = &profile.playlist {
         apply_global_settings(&mut candidate.playlist, playlist);
     }
@@ -468,7 +482,7 @@ pub fn inspect(config: &Config, profile: &SourceProfile) -> InspectReport {
             .filter(|id| !id.is_empty())
             .collect();
         for rule in &playlist.group_matches {
-            if rule.source_scope != "selected" {
+            if !rule.enabled || rule.source_scope != "selected" {
                 continue;
             }
             for source_id in &rule.sources {
@@ -1073,5 +1087,92 @@ mod tests {
                 .map(|target| target.value.as_str()),
             Some("g1")
         );
+    }
+
+    #[test]
+    fn parse_normalizes_profile_playlist_rules_before_inspect() {
+        let config = base_config();
+        let mut value = serde_json::to_value(base_profile()).expect("序列化");
+        value["playlist"]["group_matches"] = serde_json::json!([{
+            "id": " r1 ",
+            "enabled": true,
+            "source_scope": " selected ",
+            "sources": [" s1 ", " ghost "],
+            "target_group": " g1 ",
+            "include": ["*"]
+        }]);
+        let parsed = parse_and_validate(&config, &value).expect("解析");
+        let rule = &parsed.playlist.as_ref().unwrap().group_matches[0];
+        assert_eq!(rule.id, "r1");
+        assert_eq!(rule.source_scope, "selected");
+        assert_eq!(rule.sources, vec!["s1".to_string(), "ghost".to_string()]);
+        assert_eq!(rule.target_group, "g1");
+        let report = inspect(&config, &parsed);
+        assert_eq!(report.missing_source_refs.len(), 1);
+        assert_eq!(report.missing_source_refs[0].source_id, "ghost");
+        assert!(report.group_refs.iter().any(|item| item.group_id == "g1"
+            && item
+                .refs
+                .iter()
+                .any(|owner| owner.rule_id.as_deref() == Some("r1"))));
+    }
+
+    #[test]
+    fn inspect_ignores_disabled_rules_for_missing_source_refs() {
+        let config = base_config();
+        let mut profile = base_profile();
+        profile.playlist.as_mut().unwrap().group_matches = vec![GroupMatchRule {
+            id: "r1".into(),
+            enabled: false,
+            source_scope: "selected".into(),
+            sources: vec!["gone".into()],
+            target_group: "g1".into(),
+            include: vec!["*".into()],
+            ..GroupMatchRule::default()
+        }];
+        let report = inspect(&config, &profile);
+        assert!(
+            report.missing_source_refs.is_empty(),
+            "停用规则不参与匹配，不应提示未知源"
+        );
+        profile.playlist.as_mut().unwrap().group_matches[0].enabled = true;
+        let report = inspect(&config, &profile);
+        assert_eq!(report.missing_source_refs.len(), 1);
+        assert_eq!(report.missing_source_refs[0].source_id, "gone");
+    }
+
+    #[test]
+    fn parse_ignores_local_channel_quality_cross_check() {
+        use crate::config::model::{Channel, QualityOverride};
+
+        let mut config = base_config();
+        config.groups[0].channels.push(Channel {
+            id: "c1".into(),
+            name: "频道".into(),
+            url: "http://up/c1.m3u8".into(),
+            source_id: "s1".into(),
+            quality: Some(QualityOverride {
+                max_resolution: Some("1280x720".into()),
+                ..QualityOverride::default()
+            }),
+            ..Channel::default()
+        });
+        let mut profile = base_profile();
+        profile.sources[0].id = "s1".into();
+        profile.sources[0].quality = Some(QualityOverride {
+            min_resolution: Some("1920x1080".into()),
+            ..QualityOverride::default()
+        });
+        let value = serde_json::to_value(&profile).expect("序列化");
+        parse_and_validate(&config, &value).expect("预检不校验档案源与本机频道的有效质量");
+    }
+
+    #[test]
+    fn parse_rejects_invalid_merge_position() {
+        let config = base_config();
+        let mut value = serde_json::to_value(base_profile()).expect("序列化");
+        value["playlist"]["merge_position"] = serde_json::json!("middle");
+        let error = parse_and_validate(&config, &value).expect_err("应拒绝");
+        assert!(error.contains("merge_position"), "{error}");
     }
 }

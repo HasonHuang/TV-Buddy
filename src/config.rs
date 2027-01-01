@@ -569,6 +569,9 @@ fn validate_playlist(playlist: &crate::config::model::PlaylistCfg) -> anyhow::Re
         "interval" | "daily" => {}
         other => bail!("playlist.sync_schedule 不支持 {other}"),
     }
+    if playlist.merge_position != "top" && playlist.merge_position != "bottom" {
+        bail!("merge_position 只能是 top 或 bottom");
+    }
     if playlist.sync_interval_secs != 0 && !(300..=2_592_000).contains(&playlist.sync_interval_secs)
     {
         bail!("playlist.sync_interval_secs 必须在 300–2592000 之间");
@@ -1270,5 +1273,17 @@ mod tests {
         assert!(json.contains("\"group_matches\":[]"), "空列表仍写出");
         let parsed: crate::config::model::PlaylistCfg = serde_json::from_str("{}").unwrap();
         assert!(parsed.group_matches.is_empty());
+    }
+
+    #[test]
+    fn merge_position_must_be_top_or_bottom() {
+        let mut config = Config::default();
+        config.playlist.merge_position = "middle".into();
+        let error = crate::config::validate(&config).expect_err("非法合并位置应拒绝");
+        assert!(error.to_string().contains("merge_position"), "{error}");
+        for valid in ["top", "bottom"] {
+            config.playlist.merge_position = valid.into();
+            crate::config::validate(&config).expect("合法合并位置");
+        }
     }
 }
