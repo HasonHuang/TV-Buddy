@@ -136,7 +136,7 @@
 | --- | --- | --- | --- |
 | `source_id` | string | 空 | 空 = 手工频道 |
 | `source_key` | string | 空 | 源内稳定键 |
-| `source_name` | string | 空 | 上游原名。名称规则、EPG 匹配与防回流键用它 |
+| `source_name` | string | 空 | 上游原名。名称规则、取消改名与防回流键用它 |
 | `sync_follow` | bool | true | 跟随上游字段。用户改上游字段后置 false |
 
 序列化：
@@ -193,7 +193,7 @@
 
 目标分组内 ID 冲突时追加 `-2`、`-3`。
 
-频道显示名按以下顺序取：频道级 `new_name` → 源级名称规则首条命中 → 上游原名。规则内首个命中的匹配值生效。上游原名取 `#EXTINF` 逗号后的名称。它为空时取 `tvg-name`，再为空时取 `频道-<URL 摘要前 8 位>`。`source_name` 保存上游原名。名称规则的结果为空时回退原名。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。EPG 匹配优先用 `tvg_name`，其次 `source_name`，最后当前显示名。
+频道显示名按以下顺序取：频道级 `new_name` → 源级名称规则首条命中 → 上游原名。规则内首个命中的匹配值生效。上游原名取 `#EXTINF` 逗号后的名称。它为空时取 `tvg-name`，再为空时取 `频道-<URL 摘要前 8 位>`。`source_name` 保存上游原名。名称规则的结果为空时回退原名。`tvg-name` 只作 EPG 元数据，不用作显示名，避免丢掉 `(字幕)`、`4K` 等后缀。未改名时 EPG 匹配优先用 `tvg_name`，其次 `source_name`，最后当前显示名。改名后 EPG 频道名称与匹配基线跟随改名后的显示名。同步把上游原 `tvg-name` 存入 `extra.source_tvg_name` 作为基线，取消改名时恢复。
 
 ### 4.3 分组 ID
 
@@ -256,7 +256,7 @@
 
 同步只改写基础频道数组，不改写 `Group.sort_view`。同步新增频道追加到基础顺序末尾；删除频道后，对应视图项保留为未匹配项。播放输出按派生顺序排列，基础数组保持同步计划顺序。
 
-“更新”指上游字段实际变化：`name`、`source_name`、`url`、`headers`、`tvg_id`、`tvg_name`、`tvg_logo`、`group_title`。值相同不计。
+“更新”指上游字段实际变化：`name`、`source_name`、`url`、`headers`、`tvg_id`、`tvg_name`、`source_tvg_name`、`tvg_logo`、`group_title`。值相同不计。
 
 `sync_follow=false` 的频道保留字段与分组，计入 `skipped_removals`。输出动作仍由源规则派生。
 

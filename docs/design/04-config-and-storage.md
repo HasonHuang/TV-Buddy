@@ -115,7 +115,7 @@
 | `Group` | `offline_on_fail`（默认 false） | 总是写出 |
 | `Group` | `sort_view` | 可选。空视图或没有视图时省略。见 §1.3.2 |
 | `Channel` | `source_id`、`source_key` | 空时省略 |
-| `Channel` | `source_name` | 上游 `#EXTINF` 原名。空时省略。名称规则、EPG 匹配与防回流键用它 |
+| `Channel` | `source_name` | 上游 `#EXTINF` 原名。空时省略。名称规则、取消改名与防回流键用它 |
 | `Channel` | `sync_follow`（默认 true） | true 时省略，只写 false |
 | `Channel` | `offline_on_fail`（三态） | 未设置时省略，表示继承分组 |
 | `Channel` | `mode` | 未设置时省略，表示继承分组的工作模式 |

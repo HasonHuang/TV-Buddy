@@ -147,6 +147,68 @@ pub fn channel_upstream_name(channel: &Channel) -> &str {
     }
 }
 
+/// 上游 `tvg-name` 基线键。改名覆盖 `tvg_name` 时保存原值，供取消改名恢复。
+pub const SOURCE_TVG_NAME_KEY: &str = "source_tvg_name";
+
+/// 频道是否已被改名：上游原名存在且与当前显示名不同。
+pub fn channel_renamed(channel: &Channel) -> bool {
+    let source = channel.source_name.trim();
+    let name = channel.name.trim();
+    !source.is_empty() && !name.is_empty() && source != name
+}
+
+/// 频道改名后写入的 EPG 名称与上游 `tvg-name` 基线。
+///
+/// 返回 `(tvg_name, source_tvg_name)`。`source_tvg_name` 为 `Some`
+/// 表示当前名称来自改名，值为上游原 `tvg-name`（空串也算存在）。
+pub fn synced_epg_names(
+    name: &str,
+    source_name: &str,
+    upstream_tvg_name: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let name = name.trim();
+    let source_name = source_name.trim();
+    let renamed = !source_name.is_empty() && !name.is_empty() && source_name != name;
+    if renamed {
+        (
+            Some(name.to_string()),
+            Some(upstream_tvg_name.unwrap_or("").trim().to_string()),
+        )
+    } else {
+        (upstream_tvg_name.map(str::to_string), None)
+    }
+}
+
+/// EPG 频道名称。
+///
+/// 改名后的频道跟随显示名，避免仍用上游原名或旧 `tvg-name`。未改名时
+/// 优先用频道上的 `tvg_name`，其次上游原名，最后当前显示名。
+pub fn channel_epg_name(channel: &Channel) -> String {
+    let renamed = channel_renamed(channel);
+    if renamed && channel.sync_follow {
+        return channel.name.trim().to_string();
+    }
+    for key in ["tvg_name", "tvg-name"] {
+        if let Some(value) = channel
+            .extra
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return value.to_string();
+        }
+    }
+    if renamed {
+        return channel.name.trim().to_string();
+    }
+    let source = channel.source_name.trim();
+    if !source.is_empty() {
+        return source.to_string();
+    }
+    channel.name.clone()
+}
+
 /// URL 的 SHA-256 十六进制。
 pub fn url_hash(url: &str) -> String {
     hex::encode(Sha256::digest(url.trim().as_bytes()))
@@ -1092,7 +1154,7 @@ pub fn remove_override_for_channel(source: &mut PlaylistSource, channel: &Channe
 /// 只处理 `sync` 源与 `sync_follow=true` 的频道。`source_name` 为空时先以
 /// 当前名称作为上游基线。没有规则的源只恢复被旧规则改过的名称。
 pub fn reapply_sync_names(config: &mut Config) -> usize {
-    let mut updates: Vec<(String, String, String, String)> = Vec::new();
+    let mut updates: Vec<(String, String, String, String, String, Option<String>)> = Vec::new();
     {
         let global_rules = &config.playlist.name_rules;
         for source in &config.playlist.sources {
@@ -1130,15 +1192,58 @@ pub fn reapply_sync_names(config: &mut Config) -> usize {
                             resolved.name
                         }
                     };
-                    if channel.source_name != upstream || channel.name != name {
-                        updates.push((group.id.clone(), channel.id.clone(), upstream, name));
+                    let renamed = !upstream.trim().is_empty()
+                        && !name.trim().is_empty()
+                        && upstream.trim() != name.trim();
+                    let baseline = match channel
+                        .extra
+                        .get(SOURCE_TVG_NAME_KEY)
+                        .and_then(Value::as_str)
+                    {
+                        Some(value) => value.to_string(),
+                        None => channel
+                            .extra
+                            .get("tvg_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    };
+                    let tvg_name = if renamed {
+                        name.trim().to_string()
+                    } else {
+                        baseline.clone()
+                    };
+                    let marker = renamed.then_some(baseline);
+                    let current_tvg = channel
+                        .extra
+                        .get("tvg_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let current_marker = channel
+                        .extra
+                        .get(SOURCE_TVG_NAME_KEY)
+                        .and_then(Value::as_str);
+                    if channel.source_name != upstream
+                        || channel.name != name
+                        || current_tvg != tvg_name
+                        || current_marker != marker.as_deref()
+                    {
+                        updates.push((
+                            group.id.clone(),
+                            channel.id.clone(),
+                            upstream,
+                            name,
+                            tvg_name,
+                            marker,
+                        ));
                     }
                 }
             }
         }
     }
     let mut changed = 0usize;
-    for (gid, cid, source_name, name) in updates {
+    for (gid, cid, source_name, name, tvg_name, marker) in updates {
         let Some(group) = config.groups.iter_mut().find(|group| group.id == gid) else {
             continue;
         };
@@ -1151,6 +1256,38 @@ pub fn reapply_sync_names(config: &mut Config) -> usize {
         }
         if channel.name != name {
             channel.name = name;
+            changed += 1;
+        }
+        let current_tvg = channel
+            .extra
+            .get("tvg_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current_tvg != tvg_name {
+            if tvg_name.is_empty() {
+                channel.extra.remove("tvg_name");
+            } else {
+                channel
+                    .extra
+                    .insert("tvg_name".to_string(), Value::String(tvg_name));
+            }
+            changed += 1;
+        }
+        let current_marker = channel
+            .extra
+            .get(SOURCE_TVG_NAME_KEY)
+            .and_then(Value::as_str);
+        if current_marker != marker.as_deref() {
+            match marker {
+                Some(value) => {
+                    channel
+                        .extra
+                        .insert(SOURCE_TVG_NAME_KEY.to_string(), Value::String(value));
+                }
+                None => {
+                    channel.extra.remove(SOURCE_TVG_NAME_KEY);
+                }
+            }
             changed += 1;
         }
     }
@@ -1480,6 +1617,49 @@ mod tests {
         let changed = reapply_sync_names(&mut config);
         assert!(changed > 0);
         assert_eq!(config.groups[0].channels[0].name, "全局名");
+    }
+
+    #[test]
+    fn reapply_follows_rename_in_epg_name_and_restores_it() {
+        let mut config = Config::default();
+        config
+            .playlist
+            .name_rules
+            .push(rule("literal", "上游名", "全局名"));
+        config.playlist.sources.push(PlaylistSource {
+            id: "s1".into(),
+            mode: "sync".into(),
+            ..PlaylistSource::default()
+        });
+        let mut group = crate::config::model::Group {
+            id: "g1".into(),
+            ..Default::default()
+        };
+        let mut channel = Channel {
+            id: "c1".into(),
+            name: "上游名".into(),
+            source_name: "上游名".into(),
+            source_id: "s1".into(),
+            source_key: "id:c1".into(),
+            ..Channel::default()
+        };
+        channel
+            .extra
+            .insert("tvg_name".into(), Value::String("上游Tvg".into()));
+        group.channels.push(channel);
+        config.groups.push(group);
+        reapply_sync_names(&mut config);
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.name, "全局名");
+        assert_eq!(channel.extra["tvg_name"], "全局名");
+        assert_eq!(channel.extra["source_tvg_name"], "上游Tvg");
+
+        config.playlist.name_rules.clear();
+        reapply_sync_names(&mut config);
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.name, "上游名");
+        assert_eq!(channel.extra["tvg_name"], "上游Tvg");
+        assert!(!channel.extra.contains_key("source_tvg_name"));
     }
 
     #[test]

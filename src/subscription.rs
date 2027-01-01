@@ -3948,13 +3948,33 @@ fn build_channel(source: &PlaylistSource, planned: &PlannedChannel, id: String) 
     channel
 }
 
+fn planned_epg_fields(planned: &PlannedChannel) -> (Option<String>, Option<String>) {
+    crate::naming::synced_epg_names(
+        &planned.name,
+        &planned.source_name,
+        planned.tvg_name.as_deref(),
+    )
+}
+
 fn write_upstream(channel: &mut Channel, planned: &PlannedChannel) {
     channel.name = planned.name.clone();
     channel.source_name = planned.source_name.clone();
     channel.url = planned.url.clone();
     channel.headers = planned.headers.clone();
+    let (tvg_name, source_tvg_name) = planned_epg_fields(planned);
     set_extra(channel, "tvg_id", planned.tvg_id.as_deref());
-    set_extra(channel, "tvg_name", planned.tvg_name.as_deref());
+    set_extra(channel, "tvg_name", tvg_name.as_deref());
+    match source_tvg_name {
+        Some(value) => {
+            channel.extra.insert(
+                crate::naming::SOURCE_TVG_NAME_KEY.to_string(),
+                Value::String(value),
+            );
+        }
+        None => {
+            channel.extra.remove(crate::naming::SOURCE_TVG_NAME_KEY);
+        }
+    }
     set_extra(channel, "tvg_logo", planned.tvg_logo.as_deref());
     set_extra(channel, "group_title", Some(planned.source_group.as_str()));
     set_extra(channel, "match_rule", Some(planned.match_rule.as_str()));
@@ -3993,12 +4013,18 @@ fn update_fields(source: &PlaylistSource, channel: &mut Channel, planned: &Plann
 }
 
 fn same_upstream(channel: &Channel, planned: &PlannedChannel) -> bool {
+    let (tvg_name, source_tvg_name) = planned_epg_fields(planned);
     channel.name == planned.name
         && channel.source_name == planned.source_name
         && channel.url == planned.url
         && channel.headers == planned.headers
         && extra_str(channel, "tvg_id") == planned.tvg_id.as_deref().unwrap_or("")
-        && extra_str(channel, "tvg_name") == planned.tvg_name.as_deref().unwrap_or("")
+        && extra_str(channel, "tvg_name") == tvg_name.as_deref().unwrap_or("")
+        && channel
+            .extra
+            .get(crate::naming::SOURCE_TVG_NAME_KEY)
+            .and_then(Value::as_str)
+            == source_tvg_name.as_deref()
         && extra_str(channel, "tvg_logo") == planned.tvg_logo.as_deref().unwrap_or("")
         && extra_str(channel, "group_title") == planned.source_group
         && extra_str(channel, "match_rule") == planned.match_rule.trim()
@@ -4467,6 +4493,20 @@ mod tests {
             config.groups[0].channels[0].extra["tvg_name"], "翡翠台",
             "tvg-name 仍保留为元数据"
         );
+    }
+
+    #[test]
+    fn renamed_channel_uses_renamed_name_for_epg() {
+        let mut config = config_with_source();
+        let mut source = source();
+        source.name_rules = vec![rule("翡翠台(字幕)", "TVB 翡翠台")];
+        let mut item = entry("翡翠台(字幕)", "港台", "a", "http://up/a.m3u8");
+        item.tvg_name = Some("翡翠台".into());
+        run(&mut config, &source, &[item]);
+        let channel = &config.groups[0].channels[0];
+        assert_eq!(channel.name, "TVB 翡翠台");
+        assert_eq!(channel.extra["tvg_name"], "TVB 翡翠台");
+        assert_eq!(channel.extra["source_tvg_name"], "翡翠台");
     }
 
     #[test]

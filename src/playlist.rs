@@ -258,7 +258,7 @@ pub fn entry_url(group: &Group, channel: &Channel, base: &str, token: &str) -> S
 
 fn push_entry(body: &mut String, group: &Group, channel: &Channel, base: &str, token: &str) {
     let tvg_id = string_field(channel, "tvg_id").unwrap_or_else(|| channel.id.clone());
-    let tvg_name = string_field(channel, "tvg_name").unwrap_or_else(|| channel.name.clone());
+    let tvg_name = crate::naming::channel_epg_name(channel);
     let logo = string_field(channel, "logo")
         .or_else(|| string_field(channel, "tvg_logo"))
         .unwrap_or_default();
@@ -433,6 +433,20 @@ mod tests {
         );
         let body = render_user(&config, &admin(), "http://host", "tok", None, None);
         assert!(body.contains("tvg-logo=\"https://cdn.example/a.png\""));
+    }
+
+    #[test]
+    fn renamed_channel_uses_display_name_as_tvg_name() {
+        let mut config = config_with(vec![group("g1", "public", "proxy")]);
+        let channel = &mut config.groups[0].channels[0];
+        channel.name = "央视一套".into();
+        channel.source_name = "CCTV-1 高清".into();
+        channel
+            .extra
+            .insert("tvg_name".into(), serde_json::Value::String("CCTV1".into()));
+        let body = render_user(&config, &admin(), "http://host", "tok", None, None);
+        assert!(body.contains("tvg-name=\"央视一套\""));
+        assert!(body.contains(",央视一套\n"));
     }
 
     #[test]

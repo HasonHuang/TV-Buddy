@@ -1144,24 +1144,9 @@ fn tvg_id_of(channel: &crate::config::model::Channel) -> Option<String> {
         .map(str::to_string)
 }
 
-/// EPG 名称匹配基线：`tvg-name` → 上游原名 → 当前名。
+/// EPG 名称匹配基线：改名后取显示名；否则 `tvg-name` → 上游原名 → 当前名。
 fn match_name_of(channel: &crate::config::model::Channel) -> String {
-    for key in ["tvg_name", "tvg-name"] {
-        if let Some(value) = channel
-            .extra
-            .get(key)
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return value.to_string();
-        }
-    }
-    let source = channel.source_name.trim();
-    if !source.is_empty() {
-        return source.to_string();
-    }
-    channel.name.clone()
+    crate::naming::channel_epg_name(channel)
 }
 
 fn normalize_name(value: &str) -> String {
@@ -3777,6 +3762,40 @@ mod tests {
         assert_eq!(targets[2].out_id, "e3");
         assert_eq!(targets[1].normalized, "cctv-3综艺");
         assert_eq!(normalize_name("  A　B  "), "ab");
+    }
+
+    #[test]
+    fn renamed_channel_uses_display_name_for_epg_match() {
+        let mut config = Config::default();
+        let mut group = crate::config::model::Group {
+            id: "g".into(),
+            ..crate::config::model::Group::default()
+        };
+        let mut channel = crate::config::model::Channel {
+            id: "e1".into(),
+            name: "央视一套".into(),
+            source_name: "CCTV-1 高清".into(),
+            ..crate::config::model::Channel::default()
+        };
+        channel
+            .extra
+            .insert("tvg_name".into(), serde_json::Value::String("CCTV1".into()));
+        group.channels = vec![channel];
+        config.groups.push(group);
+        let targets = channel_targets(&config);
+        assert_eq!(targets[0].name, "央视一套");
+        assert_eq!(targets[0].match_name, "央视一套");
+        assert_eq!(targets[0].normalized, "央视一套");
+        let document = parse(
+            r#"<tv><channel id="cctv1"><display-name>CCTV1</display-name></channel>
+<channel id="cctv1-hd"><display-name>央视一套</display-name></channel>
+<programme start="20261020080000 +0000" stop="20261020090000 +0000" channel="cctv1-hd"><title>A</title></programme></tv>"#,
+        )
+        .expect("解析");
+        let result = match_source(&targets, document, &HashMap::new(), "s1", &config);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].channel_id, "cctv1-hd");
+        assert_eq!(result.candidates[0].via, "name");
     }
 
     #[test]
