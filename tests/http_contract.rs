@@ -5718,6 +5718,315 @@ async fn source_save_roundtrips_group_include_and_daily_times() {
 }
 
 #[tokio::test]
+async fn source_profile_export_inspect_and_import() {
+    let fixture = fixture_with_extra(
+        r#"{
+          "playlist": {
+            "name_rules": [{ "kind": "literal", "pattern": "A", "replacement": "B" }],
+            "group_matches": [{
+              "id": "r1",
+              "enabled": true,
+              "source_scope": "all",
+              "target_group": "pg",
+              "include": ["*"]
+            }],
+            "sources": [
+              {
+                "id": "s1",
+                "name": "源一",
+                "url": "{upstream}/extra.m3u8",
+                "enabled": false,
+                "mode": "sync",
+                "merge_into": { "远端组": "pg" }
+              },
+              {
+                "id": "s2",
+                "name": "源二",
+                "url": "{upstream}/extra.m3u8",
+                "enabled": false,
+                "mode": "aggregate"
+              }
+            ]
+          }
+        }"#,
+    )
+    .await;
+    let session = login(&fixture).await;
+    let auth = format!("Bearer {session}");
+
+    // 导出所选源：包含全局配置档案与引用分组名。
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/panel/playlist/profile/export?ids=s1",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("导出档案");
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(exported["format"], "tv-buddy-source-profile");
+    assert_eq!(exported["version"], 1);
+    assert_eq!(exported["sources"].as_array().expect("源数组").len(), 1);
+    assert_eq!(exported["sources"][0]["id"], "s1");
+    assert!(exported["playlist"].get("sources").is_none());
+    assert_eq!(
+        exported["playlist"]["name_rules"]
+            .as_array()
+            .expect("全局规则")
+            .len(),
+        1
+    );
+    assert_eq!(exported["group_refs"]["pg"]["name"], "代理组");
+
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/panel/playlist/profile/export?ids=missing",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("导出缺失源");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // 重复 ids 参数导出多个源。
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/panel/playlist/profile/export?ids=s1&ids=s2",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("导出多个源");
+    assert_eq!(response.status(), StatusCode::OK);
+    let many: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(many["sources"].as_array().expect("源数组").len(), 2);
+
+    // 不带 ids 时导出全部源。
+    let response = fixture
+        .client
+        .get(format!(
+            "{}/api/panel/playlist/profile/export",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("导出全部");
+    let mut archive: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(archive["sources"].as_array().expect("源数组").len(), 2);
+
+    // 追加一个新源与缺失的分组引用。s1 改成聚合，覆盖时会离开托管。
+    archive["sources"][0]["mode"] = serde_json::json!("aggregate");
+    archive["sources"]
+        .as_array_mut()
+        .expect("源数组")
+        .push(serde_json::json!({
+            "id": "s3",
+            "name": "源三",
+            "url": format!("{}/extra.m3u8", fixture.upstream),
+            "enabled": false,
+            "mode": "sync",
+            "merge_into": { "远端组": "old-group" }
+        }));
+    archive["playlist"]["name_rules"] =
+        serde_json::json!([{ "kind": "literal", "pattern": "X", "replacement": "Y" }]);
+    archive["playlist"]["group_matches"] = serde_json::json!([{
+        "id": "r1",
+        "enabled": true,
+        "source_scope": "selected",
+        "sources": ["s2"],
+        "target_group": "old-group",
+        "include": ["*"]
+    }]);
+    archive["group_refs"] = serde_json::json!({
+        "old-group": { "name": "远端旧组", "origin": "manual" }
+    });
+
+    // 预检：列出冲突、引用与全局摘要。
+    let response = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/playlist/profile/inspect",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(archive.to_string())
+        .send()
+        .await
+        .expect("预检档案");
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let inspected_sources = report["sources"].as_array().expect("源列表");
+    assert_eq!(inspected_sources.len(), 3);
+    assert_eq!(inspected_sources[0]["conflict"], true);
+    assert_eq!(inspected_sources[1]["conflict"], true);
+    assert_eq!(inspected_sources[2]["conflict"], false);
+    assert_eq!(
+        inspected_sources[0]["existing"]["leaves_sync"], true,
+        "源一覆盖后会离开托管"
+    );
+    assert!(report["group_refs"]
+        .as_array()
+        .expect("引用列表")
+        .iter()
+        .any(|item| item["group_id"] == "old-group"
+            && item["local"].is_null()
+            && item["bundle"]["name"] == "远端旧组"));
+    assert!(report["group_refs"]
+        .as_array()
+        .expect("引用列表")
+        .iter()
+        .any(|item| item["group_id"] == "pg" && !item["local"].is_null()));
+    assert_eq!(report["profile"]["group_matches"], 1);
+
+    // 导入：跳过 s1、s2 新建 ID、s3 新增；应用全局设置并映射缺失分组。
+    let request = serde_json::json!({
+        "profile": archive,
+        "decisions": [
+            { "action": "skip" },
+            { "action": "new_id" },
+            { "action": "create" }
+        ],
+        "apply_profile": true,
+        "group_map": { "old-group": "pg" }
+    });
+    let response = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/playlist/profile/import",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("导入档案");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["imported"], 2);
+    assert_eq!(result["skipped"], 1);
+    assert_eq!(result["overwritten"], 0);
+    assert_eq!(result["applied_profile"], true);
+    assert_eq!(result["mapped_groups"], 1);
+    assert_eq!(result["new_ids"][0]["old_id"], "s2");
+    let new_s2 = result["new_ids"][0]["new_id"]
+        .as_str()
+        .expect("新 ID")
+        .to_string();
+
+    let config = fixture.state.snapshot();
+    assert_eq!(
+        config.playlist.sources.len(),
+        4,
+        "原 s1、原 s2、新 s3 与新 ID 源"
+    );
+    assert_eq!(
+        config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("s1")
+            .name,
+        "源一",
+        "跳过的源不变"
+    );
+    assert!(config
+        .playlist
+        .sources
+        .iter()
+        .any(|source| source.id == new_s2 && source.name == "源二"));
+    let s3 = config
+        .playlist
+        .sources
+        .iter()
+        .find(|source| source.id == "s3")
+        .expect("s3");
+    assert_eq!(s3.merge_into.get("远端组").map(String::as_str), Some("pg"));
+    assert_eq!(config.playlist.name_rules.len(), 1);
+    assert_eq!(config.playlist.name_rules[0].replacement, "Y");
+    let rule = &config.playlist.group_matches[0];
+    assert_eq!(rule.target_group, "pg");
+    assert_eq!(rule.sources, vec![new_s2], "规则源范围按新 ID 重映射");
+    assert!(rule.enabled);
+
+    // 覆盖导入：apply_profile=false 时不改全局设置。
+    let mut overwrite = exported;
+    overwrite["sources"][0]["name"] = serde_json::json!("源一改");
+    let request = serde_json::json!({
+        "profile": overwrite,
+        "decisions": [{ "action": "overwrite" }],
+        "apply_profile": false
+    });
+    let response = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/playlist/profile/import",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(request.to_string())
+        .send()
+        .await
+        .expect("覆盖导入");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["overwritten"], 1);
+    assert_eq!(result["applied_profile"], false);
+    let config = fixture.state.snapshot();
+    assert_eq!(
+        config
+            .playlist
+            .sources
+            .iter()
+            .find(|source| source.id == "s1")
+            .expect("s1")
+            .name,
+        "源一改"
+    );
+    assert_eq!(
+        config.playlist.name_rules[0].replacement, "Y",
+        "未应用档案全局设置"
+    );
+
+    // 不支持的版本在预检时拒绝。
+    let bad = serde_json::json!({
+        "format": "tv-buddy-source-profile",
+        "version": 99,
+        "sources": []
+    });
+    let response = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/playlist/profile/inspect",
+            fixture.base
+        ))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(bad.to_string())
+        .send()
+        .await
+        .expect("预检坏版本");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn global_settings_save_name_rules_and_daily_times() {
     let fixture = fixture().await;
     let session = login(&fixture).await;

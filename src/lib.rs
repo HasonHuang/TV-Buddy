@@ -47,6 +47,7 @@ pub mod share;
 pub mod sign;
 pub mod sort_view;
 pub mod source_cache;
+pub mod source_profile;
 pub mod state;
 pub mod stats;
 pub mod subs;

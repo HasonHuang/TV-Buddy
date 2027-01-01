@@ -12,8 +12,9 @@ use axum::{
 use serde_json::{json, Value};
 
 use crate::{
-    config::model::{PlaylistCfg, PlaylistSource},
+    config::model::{Config, PlaylistCfg, PlaylistSource},
     http::{error::ApiError, ext::PanelAuth},
+    source_profile,
     state::AppState,
     subscription,
 };
@@ -112,7 +113,7 @@ pub async fn update_settings(
     }
     // 先校验候选配置。失败返回 400，不能走到保存阶段变成 500。
     let mut candidate = (*state.snapshot()).clone();
-    apply_global_settings(&mut candidate.playlist, &cfg);
+    source_profile::apply_global_settings(&mut candidate.playlist, &cfg);
     candidate.normalize();
     crate::config::validate(&candidate)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
@@ -120,31 +121,12 @@ pub async fn update_settings(
     state
         .mutate(|config| {
             // 只改全局字段。并发修改的其他字段（如源列表）保持不动。
-            apply_global_settings(&mut config.playlist, &cfg);
+            source_profile::apply_global_settings(&mut config.playlist, &cfg);
             Ok(())
         })
         .await
         .map_err(map_internal)?;
     Ok(Json(json!({ "ok": true })))
-}
-
-/// 把全局同步与聚合设置写入目标。源列表不动。
-fn apply_global_settings(target: &mut PlaylistCfg, cfg: &PlaylistCfg) {
-    target.merge_ttl_secs = cfg.merge_ttl_secs.clamp(30, 86_400);
-    target.merge_position = cfg.merge_position.clone();
-    target.global_exclude = cfg.global_exclude.clone();
-    target.name_rules = cfg.name_rules.clone();
-    target.group_matches = cfg.group_matches.clone();
-    target.sync_enabled = cfg.sync_enabled;
-    target.sync_schedule = cfg.sync_schedule.clone();
-    target.sync_interval_secs = cfg.sync_interval_secs;
-    target.sync_daily_times = cfg.sync_daily_times.clone();
-    target.sync_allow_empty = cfg.sync_allow_empty;
-    target.sync_warn_removal_ratio = cfg.sync_warn_removal_ratio;
-    target.sync_max_channels = cfg.sync_max_channels;
-    target.sync_total_warn = cfg.sync_total_warn;
-    target.sync_concurrency = cfg.sync_concurrency;
-    target.sync_fetch_timeout_secs = cfg.sync_fetch_timeout_secs;
 }
 
 /// `POST /api/panel/playlist/sources`——新建一个源。
@@ -185,6 +167,288 @@ pub async fn create_source(
 
 /// `PUT /api/panel/playlist/sources/:id`——保存一个源。
 ///
+/// `GET /api/panel/playlist/profile/export`——导出订阅源配置档案。
+pub async fn export_profile(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<Json<Value>, ApiError> {
+    let ids: Vec<String> = params
+        .into_iter()
+        .filter(|(key, _)| key == "ids")
+        .map(|(_, value)| value)
+        .collect();
+    let config = state.snapshot();
+    let profile = source_profile::export(&config, (!ids.is_empty()).then_some(ids.as_slice()))
+        .map_err(|message| ApiError::not_found(message))?;
+    serde_json::to_value(profile)
+        .map(Json)
+        .map_err(|error| ApiError::internal(format!("序列化配置档案失败：{error}")))
+}
+
+/// `POST /api/panel/playlist/profile/inspect`——预检配置档案。
+pub async fn inspect_profile(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.snapshot();
+    let profile = source_profile::parse_and_validate(&config, &body)
+        .map_err(|message| ApiError::bad_request(message))?;
+    let report = source_profile::inspect(&config, &profile);
+    serde_json::to_value(report)
+        .map(Json)
+        .map_err(|error| ApiError::internal(format!("序列化预检结果失败：{error}")))
+}
+
+/// `POST /api/panel/playlist/profile/import`——按决策导入配置档案。
+pub async fn import_profile(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let request: source_profile::ImportRequest = serde_json::from_value(body)
+        .map_err(|error| ApiError::bad_request(format!("导入请求字段不合法：{error}")))?;
+    let Some(profile_value) = request.profile.clone() else {
+        return Err(ApiError::bad_request("缺少 profile"));
+    };
+    // 与删除源一致：启用 ffprobe 时在取锁前预热可用性缓存。
+    let initial = state.snapshot();
+    if initial.quality.ffprobe {
+        state.ffprobe_ready().await;
+    }
+    drop(initial);
+    let _admission = state.admission_lock.lock().await;
+    let snapshot = state.snapshot();
+    let profile = source_profile::parse_and_validate(&snapshot, &profile_value)
+        .map_err(|message| ApiError::bad_request(message))?;
+    let plan =
+        source_profile::plan_import(&snapshot, &profile, &request).map_err(
+            |error| match error {
+                source_profile::PlanError::BadRequest(message) => ApiError::bad_request(message),
+                source_profile::PlanError::Conflict(message) => ApiError::conflict(message),
+            },
+        )?;
+    // 先校验候选配置。失败返回 400，不进入写入。
+    let mut candidate = (*snapshot).clone();
+    if let Some(globals) = &plan.profile {
+        source_profile::apply_global_settings(&mut candidate.playlist, globals);
+    }
+    for op in &plan.operations {
+        match op {
+            source_profile::ImportOp::Skip { .. } => {}
+            source_profile::ImportOp::Create { source, .. } => {
+                candidate.playlist.sources.push(source.clone());
+            }
+            source_profile::ImportOp::Overwrite { id, source, .. } => {
+                if let Some(slot) = candidate
+                    .playlist
+                    .sources
+                    .iter_mut()
+                    .find(|item| &item.id == id)
+                {
+                    *slot = source.clone();
+                }
+            }
+        }
+    }
+    candidate.normalize();
+    crate::config::validate(&candidate)
+        .map_err(|error| ApiError::bad_request(format!("导入后的配置不合法：{error:#}")))?;
+
+    let mut detached = 0usize;
+    let mut forget_channels: Vec<(String, String)> = Vec::new();
+    let profile_for_mutation = plan.profile.clone();
+    let ops_for_mutation = plan.operations.clone();
+    state
+        .mutate_admission_full_locked(&[], |config| {
+            if let Some(globals) = &profile_for_mutation {
+                source_profile::apply_global_settings(&mut config.playlist, globals);
+            }
+            let mut delete_keys = Vec::new();
+            for op in &ops_for_mutation {
+                match op {
+                    source_profile::ImportOp::Skip { .. } => {}
+                    source_profile::ImportOp::Create { source, .. } => {
+                        config.playlist.sources.push(source.clone());
+                    }
+                    source_profile::ImportOp::Overwrite {
+                        id,
+                        source,
+                        keep_content,
+                        ..
+                    } => {
+                        let effects =
+                            replace_source_with_effects(config, id, source.clone(), *keep_content);
+                        delete_keys.extend(effects.delete_keys);
+                        forget_channels.extend(effects.forget_channels);
+                        detached += effects.detached;
+                    }
+                }
+            }
+            Ok((Vec::new(), delete_keys))
+        })
+        .map_err(map_internal)?;
+    for (gid, cid) in forget_channels {
+        state.quality.forget(&gid, &cid);
+    }
+    let current = state.snapshot();
+    for op in &plan.operations {
+        let source_profile::ImportOp::Overwrite { id, source, .. } = op else {
+            continue;
+        };
+        let Some(old) = snapshot.playlist.sources.iter().find(|item| &item.id == id) else {
+            continue;
+        };
+        if old.mode != source.mode {
+            let mode = source.mode.clone();
+            state.sources.update_status(id, |status| {
+                *status = crate::subs::SourceStatus {
+                    mode,
+                    ..Default::default()
+                };
+            });
+            if source.mode == "sync" {
+                state
+                    .sources
+                    .update_status(id, |status| status.last_try = 0);
+            }
+        }
+        let still_active = current.groups.iter().any(|group| {
+            group.channels.iter().any(|channel| {
+                channel.source_id == *id
+                    && crate::quality::rules::effective_rules(&current, group, channel).enabled
+            })
+        });
+        if !still_active {
+            state.sources.update_status(id, clear_gate);
+        }
+        if old.url.trim() != source.url.trim()
+            || old.headers != source.headers
+            || old.proxy != source.proxy
+            || old.mode != source.mode
+        {
+            let fingerprint = crate::preview_snapshot::fingerprint(source);
+            state
+                .preview_snapshots
+                .clear_source_changed(id, &fingerprint);
+        }
+    }
+    let mut imported = 0usize;
+    let mut overwritten = 0usize;
+    let mut skipped = 0usize;
+    for op in &plan.operations {
+        match op {
+            source_profile::ImportOp::Skip { .. } => skipped += 1,
+            source_profile::ImportOp::Create { .. } => imported += 1,
+            source_profile::ImportOp::Overwrite { .. } => overwritten += 1,
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "imported": imported,
+        "overwritten": overwritten,
+        "skipped": skipped,
+        "new_ids": plan.remapped,
+        "applied_profile": plan.profile.is_some(),
+        "disabled_rules": plan.disabled_rules,
+        "mapped_groups": plan.mapped_groups,
+        "detached_channels": detached,
+    })))
+}
+
+/// 一个源替换带来的质量副作用。
+struct SourceEffects {
+    delete_keys: Vec<String>,
+    forget_channels: Vec<(String, String)>,
+    detached: usize,
+}
+
+/// 用新配置替换已有源，并返回需要清理的质量键与内容变化。
+///
+/// 单源保存与配置档案导入共用。调用方持有配置写锁。
+fn replace_source_with_effects(
+    config: &mut Config,
+    id: &str,
+    source: PlaylistSource,
+    keep_content: bool,
+) -> SourceEffects {
+    let existing_mode = config
+        .playlist
+        .sources
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.mode.clone())
+        .unwrap_or_default();
+    let content = subscription::content_count(config, id);
+    let leaves_sync = existing_mode == "sync" && source.mode != "sync";
+    let mut delete_keys = if leaves_sync {
+        subscription::source_result_keys(config, id)
+    } else {
+        Vec::new()
+    };
+    // 替换前记录该源仍参与检测的频道。替换后按新配置重算，
+    // 只清理结论从参与变为免检的频道。
+    let active: Vec<(String, String, String)> = config
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .channels
+                .iter()
+                .filter(|channel| channel.source_id == id)
+                .filter(|channel| crate::quality::exempt::channel(config, group, channel).is_none())
+                .map(|channel| {
+                    (
+                        group.id.clone(),
+                        channel.id.clone(),
+                        channel.source_key.clone(),
+                    )
+                })
+        })
+        .collect();
+    let Some(slot) = config
+        .playlist
+        .sources
+        .iter_mut()
+        .find(|item| item.id == id)
+    else {
+        return SourceEffects {
+            delete_keys,
+            forget_channels: Vec::new(),
+            detached: 0,
+        };
+    };
+    *slot = source;
+    let mut forget_channels = Vec::new();
+    for (gid, cid, source_key) in active {
+        let Some(group) = config.group(&gid) else {
+            continue;
+        };
+        let Some(channel) = group.channels.iter().find(|channel| channel.id == cid) else {
+            continue;
+        };
+        if crate::quality::exempt::channel(config, group, channel).is_some() {
+            delete_keys.push(format!("sync:{id}:{source_key}"));
+            forget_channels.push((gid, cid));
+        }
+    }
+    let detached = if leaves_sync && content > 0 {
+        if keep_content {
+            subscription::detach_source(config, id)
+        } else {
+            subscription::remove_source_content(config, id)
+        }
+    } else {
+        0
+    };
+    SourceEffects {
+        delete_keys,
+        forget_channels,
+        detached,
+    }
+}
+
 /// `?keep_content=1` 保留为手工；`0` 一并删除。源不再托管且已有内容时，
 /// 缺少该参数返回 `409`，`code=content_exists`。
 pub async fn update_source(
@@ -237,64 +501,13 @@ pub async fn update_source(
 
     let mut detached = 0;
     let mut forget_channels: Vec<(String, String)> = Vec::new();
+    let keep_content = keep != Some(false);
     state
         .mutate_admission_full(&[], |config| {
-            let mut delete_keys = if leaves_sync {
-                subscription::source_result_keys(config, &id)
-            } else {
-                Vec::new()
-            };
-            // 替换前记录该源仍参与检测的频道。替换后按新配置重算，
-            // 只清理结论从参与变为免检的频道。
-            let active: Vec<(String, String, String)> = config
-                .groups
-                .iter()
-                .flat_map(|group| {
-                    group
-                        .channels
-                        .iter()
-                        .filter(|channel| channel.source_id == id)
-                        .filter(|channel| {
-                            crate::quality::exempt::channel(config, group, channel).is_none()
-                        })
-                        .map(|channel| {
-                            (
-                                group.id.clone(),
-                                channel.id.clone(),
-                                channel.source_key.clone(),
-                            )
-                        })
-                })
-                .collect();
-            let Some(slot) = config
-                .playlist
-                .sources
-                .iter_mut()
-                .find(|item| item.id == id)
-            else {
-                anyhow::bail!("订阅源不存在");
-            };
-            *slot = source.clone();
-            for (gid, cid, source_key) in active {
-                let Some(group) = config.group(&gid) else {
-                    continue;
-                };
-                let Some(channel) = group.channels.iter().find(|channel| channel.id == cid) else {
-                    continue;
-                };
-                if crate::quality::exempt::channel(config, group, channel).is_some() {
-                    delete_keys.push(format!("sync:{id}:{source_key}"));
-                    forget_channels.push((gid, cid));
-                }
-            }
-            if leaves_sync && content > 0 {
-                detached = if keep == Some(false) {
-                    subscription::remove_source_content(config, &id)
-                } else {
-                    subscription::detach_source(config, &id)
-                };
-            }
-            Ok((Vec::new(), delete_keys))
+            let effects = replace_source_with_effects(config, &id, source.clone(), keep_content);
+            detached = effects.detached;
+            forget_channels = effects.forget_channels;
+            Ok((Vec::new(), effects.delete_keys))
         })
         .await
         .map_err(map_internal)?;
