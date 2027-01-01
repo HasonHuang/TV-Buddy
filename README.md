@@ -722,6 +722,9 @@ ls scripts/smoke-*.sh
 | `POST` | `/api/panel/playlist/sources` | 新建订阅源 |
 | `PUT`/`DELETE` | `/api/panel/playlist/sources/{id}` | 保存 / 删除订阅源 |
 | `PUT` | `/api/panel/playlist/settings` | 保存全局同步设置 |
+| `GET` | `/api/panel/playlist/profile/export` | 导出订阅源配置档案（`?ids=` 可重复） |
+| `POST` | `/api/panel/playlist/profile/inspect` | 预检配置档案冲突与引用 |
+| `POST` | `/api/panel/playlist/profile/import` | 按决策导入配置档案 |
 | `GET` | `/api/panel/subs/status` | 订阅源状态与同步差异 |
 | `POST` | `/api/panel/subs/sync` | 立即同步（异步） |
 | `DELETE` | `/api/panel/subs/{id}/content` | 清理某源内容（可转手工） |

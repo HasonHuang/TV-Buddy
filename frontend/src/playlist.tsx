@@ -12,6 +12,7 @@ import { PatternListEditor } from './pattern-list';
 import { GroupMatchesEditor, groupMatchError } from './group-matches';
 import type { GroupMatchSaveIssue } from './group-matches';
 import { SourceWorkspace } from './source/workspace';
+import { SourceExportDialog, SourceImportWizard } from './source-profile';
 import type { EditableRule, WorkspaceTab } from './source/model';
 import {
   cleanDailyTimes,
@@ -455,6 +456,8 @@ export function PlaylistPage({
   const [statuses, setStatuses] = useState<Record<string, Status>>({});
   const [pending, setPending] = useState<Pending | null>(null);
   const [ruleDeleteConfirm, setRuleDeleteConfirm] = useState<Source | null>(null);
+  const [profileExportOpen, setProfileExportOpen] = useState(false);
+  const [profileImportOpen, setProfileImportOpen] = useState(false);
   const [allGroups, setAllGroups] = useState<ExistingGroup[]>([]);
   const [unauthorizedSync, setUnauthorizedSync] = useState(0);
   /** 正在切换启用状态的源 id。 */
@@ -1170,6 +1173,24 @@ export function PlaylistPage({
           <Icon name="refresh" size={14} />
           {refreshing ? '刷新中…' : '刷新'}
         </button>
+        <button
+          className="ghost"
+          title="导入订阅源配置档案"
+          disabled={loading}
+          onClick={() => setProfileImportOpen(true)}
+        >
+          <Icon name="upload" size={14} />
+          导入
+        </button>
+        <button
+          className="ghost"
+          title={sources.length === 0 ? '还没有可导出的订阅源' : '选择订阅源并导出配置档案'}
+          disabled={loading || sources.length === 0}
+          onClick={() => setProfileExportOpen(true)}
+        >
+          <Icon name="download" size={14} />
+          导出
+        </button>
         <button title="添加一个订阅源" disabled={loading} onClick={() => openSource()}>
           <Icon name="plus" size={14} />
           添加源
@@ -1772,6 +1793,36 @@ export function PlaylistPage({
           onConfirm={() => void runBackfill()}
         />
       )}
+
+      {profileExportOpen ? (
+        <SourceExportDialog
+          sources={sources}
+          onClose={() => setProfileExportOpen(false)}
+          onExported={(count) => ok(`已导出 ${count} 个订阅源`)}
+          onError={(message) => err(message)}
+        />
+      ) : null}
+
+      {profileImportOpen ? (
+        <SourceImportWizard
+          groups={allGroups}
+          globalDirty={globalDirty}
+          onClose={() => setProfileImportOpen(false)}
+          onImported={(appliedProfile) => {
+            if (appliedProfile) {
+              globalDirtyRef.current = false;
+              globalBaseRef.current = '';
+              setGlobalDirty(false);
+              reportDirty();
+            }
+            void (async () => {
+              await load();
+              await loadGroups();
+              ok('订阅源配置已导入');
+            })();
+          }}
+        />
+      ) : null}
 
       {node}
     </>

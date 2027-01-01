@@ -882,6 +882,26 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - 编辑同步频道的上游字段且未显式传 `sync_follow` 时，自动置 `false`。
 - 分组与频道可设 `offline_on_fail`。订阅渲染按 `/api/panel/health` 的最近结果隐藏探测失败的频道；接口形状不变。
 
+### 6.21 订阅源配置档案导入导出（v2026.102 已实现）
+
+证据：自有功能。设计见 [`../superpowers/specs/2027-01-01-source-profile-import-export-design.md`](../superpowers/specs/2027-01-01-source-profile-import-export-design.md)。
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/panel/playlist/profile/export` | 查询参数 `ids` 可重复；省略时导出全部源 | 配置档案 JSON：`{format, version, exported_at, app_version, sources, playlist, group_refs}` |
+| POST | `/api/panel/playlist/profile/inspect` | 配置档案 JSON | `{format, version, sources:[{index,id,name,url,mode,enabled,conflict,existing?}], profile?, group_refs, missing_source_refs}` |
+| POST | `/api/panel/playlist/profile/import` | `{profile, decisions, apply_profile?, group_map?}` | `{ok, imported, overwritten, skipped, new_ids, applied_profile, disabled_rules, mapped_groups, detached_channels}` |
+
+规则：
+
+- 档案 `format` 必须为 `tv-buddy-source-profile`，`version` 必须为 `1`。不合法返回 `400`。
+- 未知导出 `id` 返回 `404`。`inspect` 不依赖导入决策；`import` 在校验失败时返回 `400`，id 冲突或源已变化返回 `409`。
+- `decisions` 与档案 `sources` 下标对齐。`action`：`create`、`skip`、`overwrite`、`new_id`。省略时全部 `create`。`new_id` 重新分配 UUID，并改写档案全局规则 `sources` 中的旧 id。
+- `apply_profile` 缺省为 `true`。档案 `playlist` 覆盖当前全局字段；改写后的规则目标不存在或不是手工分组时，规则停用并写入 `disabled_rules`。
+- `group_map` 的值为本地分组 id。目标不存在返回 `400`。它作用于导入源的 `merge_into`、`channel_overrides` 中 `existing` 目标与档案全局规则 `target_group`。
+- 覆盖复用单源保存的副作用。整次导入在一次配置写入内完成。
+- 不脱敏。导出包含请求头、代理密码与源地址。
+
 ## 7. 错误串对照
 
 面板错误体保留目标原文，便于前端与外部脚本匹配（F-012 §3、F-013 §5）：

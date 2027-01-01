@@ -180,6 +180,18 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
         )
         .route("/playlist/settings", put(routes::playlist::update_settings))
         .route(
+            "/playlist/profile/export",
+            get(routes::playlist::export_profile),
+        )
+        .route(
+            "/playlist/profile/inspect",
+            post(routes::playlist::inspect_profile),
+        )
+        .route(
+            "/playlist/profile/import",
+            post(routes::playlist::import_profile),
+        )
+        .route(
             "/playlist/group-matches/preview",
             post(routes::playlist::preview_group_matches),
         )
