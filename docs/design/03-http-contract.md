@@ -199,8 +199,8 @@ GET /media/{gid}/{cid}/<P>_<S>.<ext>
 | `#EXT-X-KEY` 等 | `URI="…"` 绝对化，不改名 | S-DIS-02（不改载荷） |
 | 主清单属性 | 只保留 `BANDWIDTH`、`CODECS`、`RESOLUTION`、`FRAME-RATE` | F-019 |
 | HLS 清单重试 | 传输错误、正文解码错误、5xx、408、429 最多 4 次；退避 1/2/4 秒；其它 4xx 不重试 | F-019 |
-| 切片失败 | 上游 404/连接错误 → `200` 空正文；正文中断 → `200` 部分正文；半包不写缓存 | F-019 |
-| 清单失败 | 入口或变体清单失败 → `302 error_url` | F-019 |
+| 切片失败 | 上游 404/连接错误 → `200` 空正文；正文中断 → `200` 部分正文；半包不写缓存；上游切片正文是文本或 HTML 错误页 → `200` 空正文，不写缓存 | F-019 |
+| 清单失败 | 入口或变体清单失败 → `302 error_url`；上游正文不是 HLS 或 DASH 清单（如 HTML 错误页）→ `302 error_url` | F-019 |
 
 ### 4.2 直连模式（M3）
 
@@ -710,7 +710,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 项 | 规则 |
 | --- | --- |
 | 调度 | 每 10 秒扫描；开始时间已到 → `recording` |
-| 取材（HLS） | 抓媒体清单，增量下载切片并合并；主清单取最高码率 |
+| 取材（HLS） | 抓媒体清单，增量下载切片并合并；主清单取最高码率。上游正文不是 HLS 清单时记失败原因并重试 |
 | 取材（DASH） | 确认 `type=dynamic` 后，增量抓取各轨 init/切片；静态 MPD 直接失败 |
 | 产物（HLS） | `<cache>/recordings/<name>_<unix>.ts`；`format=mkv` 且有 ffmpeg 时转封装为 MKV |
 | 产物（DASH） | `<cache>/recordings/<name>_<unix>.mkv`；`ffmpeg -c copy` 并轨视频与音频 |
@@ -725,7 +725,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 项 | 规则 |
 | --- | --- |
 | 启用 | 频道 `livestream = true`（代理）。DASH 频道走 `/dash-timeshift/…`，见 §6.19 |
-| 缓冲 | 抓上游媒体清单，增量下载切片；主清单取最高码率；窗口 `timeshift_hours`，容量 `timeshift_max_gb`（0 = 不限） |
+| 缓冲 | 抓上游媒体清单，增量下载切片；主清单取最高码率；窗口 `timeshift_hours`，容量 `timeshift_max_gb`（0 = 不限）。上游正文不是 HLS 清单时跳过本轮 |
 | 参数 | `?start=<unix>&end=<unix>` 或 `?playseek=<本地 yyyymmddHHMMSS-yyyymmddHHMMSS>` |
 | 清单 | `#EXT-X-PLAYLIST-TYPE:VOD`、`#EXT-X-TARGETDURATION`、`#EXT-X-ENDLIST`；`Cache-Control: no-cache, must-revalidate` |
 | 切片 | `/media/{gid}/{cid}/timeshift/<16hex>.<png\|gif\|bmp\|jpg\|webp>`；图片 Content-Type；`Cache-Control: private, max-age=3600` |

@@ -2426,6 +2426,25 @@ button.chip.danger-text:hover:not(:disabled) {
   gap: 5px;
 }
 
+.quality-limit-panel {
+  display: grid;
+  gap: 4px;
+}
+
+.quality-limit-title {
+  font-weight: 600;
+}
+
+.quality-limit-warnings {
+  display: grid;
+  gap: 2px;
+}
+
+.msg.quality-limit-panel > button {
+  justify-self: start;
+  margin-left: 0;
+}
+
 /* 结果页筛选条。 */
 .quality-filters {
   margin-bottom: 2px;

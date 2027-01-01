@@ -30,7 +30,7 @@ const BADSEG: &str =
 const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nv0/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv1/index.m3u8\n";
 const VARIANT: &str =
     "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nv1.ts\n#EXT-X-ENDLIST\n";
-const SEGMENT: &[u8] = b"segment-bytes";
+const SEGMENT: &[u8] = b"\x47\x40\x00\x10segment-bytes";
 /// 伪 HLS 媒体清单：相对切片地址，用于重定向基准测试。
 const JUMP_HLS: &str =
     "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg.ts\n#EXT-X-ENDLIST\n";
@@ -470,6 +470,14 @@ async fn upstream_file(
         )
             .into_response();
     }
+    if path == "html-page" {
+        return (
+            [(header::CONTENT_TYPE, "text/html; charset=UTF-8")],
+            b"<!DOCTYPE html>\n<html><head><title>welcome</title></head><body>Loading</body></html>"
+                .to_vec(),
+        )
+            .into_response();
+    }
     if path == "clip.mp4" {
         let range = incoming
             .get(header::RANGE)
@@ -555,6 +563,22 @@ async fn upstream_file(
         "gate-live.m3u8" => ("application/vnd.apple.mpegurl", LIVE.as_bytes()),
         "badseg.m3u8" => ("application/vnd.apple.mpegurl", BADSEG.as_bytes()),
         "sign-error.m3u8" => ("text/html; charset=UTF-8", b"sign error"),
+        "text-sign-error.m3u8" => ("text/plain; charset=UTF-8", b"sign error"),
+        "text-error" => ("text/plain; charset=UTF-8", b"sign error"),
+        "xml-error" => ("application/xml; charset=UTF-8", b"<error>sign error</error>"),
+        "tvlist-html" => (
+            "text/html; charset=UTF-8",
+            b"\n# comment\nCCTV,#genre#\nCCTV-1,http://placeholder.test/c1.m3u8\n",
+        ),
+        "tvlist-direct-html" => (
+            "text/html; charset=UTF-8",
+            b"# comment\nCCTV-1,http://placeholder.test/c1.m3u8\n",
+        ),
+        "bad-seg.m3u8" => (
+            "application/vnd.apple.mpegurl",
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg-bad.ts\n#EXT-X-ENDLIST\n",
+        ),
+        "seg-bad.ts" => ("text/plain; charset=UTF-8", b"sign error"),
         "master.m3u8" => ("application/vnd.apple.mpegurl", MASTER.as_bytes()),
         "v0/index.m3u8" => ("application/vnd.apple.mpegurl", VARIANT.as_bytes()),
         "seg1.ts" | "seg2.ts" | "v0/v1.ts" => ("video/mp2t", SEGMENT),
@@ -1632,6 +1656,143 @@ async fn upstream_playlist_failure_redirects_to_error_url() {
         header(&response, "location"),
         "http://placeholder.test/mistake.mp4"
     );
+}
+
+#[tokio::test]
+async fn html_upstream_redirects_to_error_url() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"html","name":"HTML 组","mode":"proxy","access":"public","channels":[
+            {"id":"c1","name":"HTML 频道","url":"{upstream}/html-page"}
+        ]}]}"#,
+    )
+    .await;
+    let response = fetch(
+        &fixture,
+        &format!("/api/play/html/c1.m3u8?token={}", fixture.token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        header(&response, "location"),
+        "http://placeholder.test/mistake.mp4"
+    );
+}
+
+#[tokio::test]
+async fn sync_source_rejects_html_error_page() {
+    let extra = r#"{"playlist":{"sources":[{"id":"html","name":"HTML 源","mode":"sync","enabled":true,"url":"{upstream}/html-page"}]}}"#;
+    let fixture = fixture_with_extra(extra).await;
+    let error = tv_buddy::subscription::sync_source(&fixture.state, "html", false)
+        .await
+        .expect_err("HTML 页面应按抓取失败处理");
+    assert!(format!("{error:#}").contains("HTML"), "{error:#}");
+    let statuses = fixture.state.sources.statuses();
+    let row = statuses.get("html").expect("源状态");
+    assert!(
+        row.error
+            .as_deref()
+            .is_some_and(|message| message.contains("HTML")),
+        "{row:?}"
+    );
+    assert!(!row.syncing);
+}
+
+#[tokio::test]
+async fn sync_source_rejects_text_and_xml_error_pages() {
+    let extra = r#"{"playlist":{"sources":[
+        {"id":"text","name":"文本源","mode":"sync","enabled":true,"url":"{upstream}/text-error"},
+        {"id":"xml","name":"XML 源","mode":"sync","enabled":true,"url":"{upstream}/xml-error"}
+    ]}}"#;
+    let fixture = fixture_with_extra(extra).await;
+    for id in ["text", "xml"] {
+        let error = tv_buddy::subscription::sync_source(&fixture.state, id, false)
+            .await
+            .expect_err("文本或 XML 错误页应按抓取失败处理");
+        assert!(format!("{error:#}").contains("HTML"), "{error:#}");
+        let statuses = fixture.state.sources.statuses();
+        let row = statuses.get(id).expect("源状态");
+        assert!(
+            row.error
+                .as_deref()
+                .is_some_and(|message| message.contains("HTML")),
+            "{row:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_source_accepts_tvlist_with_html_content_type() {
+    let extra = r#"{"playlist":{"sources":[
+        {"id":"tv1","name":"TVLIST 源","mode":"sync","enabled":true,"url":"{upstream}/tvlist-html"},
+        {"id":"tv2","name":"TVLIST 直接源","mode":"sync","enabled":true,"url":"{upstream}/tvlist-direct-html"}
+    ]}}"#;
+    let fixture = fixture_with_extra(extra).await;
+    for id in ["tv1", "tv2"] {
+        tv_buddy::subscription::sync_source(&fixture.state, id, false)
+            .await
+            .unwrap_or_else(|error| panic!("{id} 应接受 TVLIST：{error:#}"));
+    }
+}
+
+#[tokio::test]
+async fn redirect_best_rejects_text_error_page() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"rdx","name":"跳转错误","mode":"redirect","redirect_mode":"best","access":"open","channels":[{"id":"c1","name":"跳转错误频道","url":"{upstream}/text-sign-error.m3u8"}]}]}"#,
+    )
+    .await;
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .expect("客户端");
+    let response = client
+        .get(format!(
+            "{}/api/play/rdx/c1.m3u8?token={}",
+            fixture.base, fixture.token
+        ))
+        .send()
+        .await
+        .expect("请求");
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        header(&response, "location"),
+        "http://placeholder.test/mistake.mp4"
+    );
+}
+
+#[tokio::test]
+async fn text_error_segment_is_not_cached_or_forwarded() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[{"id":"tx","name":"文本切片","mode":"proxy","access":"open","prefetch":{"enabled":false},"channels":[{"id":"c1","name":"文本切片频道","url":"{upstream}/bad-seg.m3u8"}]}]}"#,
+    )
+    .await;
+    let response = fetch(
+        &fixture,
+        &format!("/api/play/tx/c1.m3u8?token={}", fixture.token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("读正文");
+    let segments = media_lines(&body);
+    assert_eq!(segments.len(), 1, "{body}");
+    let path = segments[0]
+        .strip_prefix(&fixture.base)
+        .unwrap_or(segments[0]);
+    let response = fetch(&fixture, path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.bytes().await.expect("读字节").is_empty(),
+        "文本错误页不得转发给客户端"
+    );
+    let cache_dir = fixture.dir.join("cache/seg_bytes");
+    let cached: Vec<String> = std::fs::read_dir(&cache_dir)
+        .map(|read| {
+            read.filter_map(Result::ok)
+                .filter(|item| item.file_name().to_string_lossy().starts_with("tx_"))
+                .map(|item| item.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(cached.is_empty(), "文本错误页不得写入切片缓存：{cached:?}");
 }
 
 /// 跳转地址留空时返回 `404`，不发空 `Location`。
@@ -13080,6 +13241,19 @@ async fn preview_direct_streams_bytes_and_range() {
         response.bytes().await.expect("Range 正文").as_ref(),
         b"mp4-"
     );
+}
+
+#[tokio::test]
+async fn preview_rejects_html_upstream() {
+    let fixture = fixture().await;
+    let admin = preview_login(&fixture, "admin", "admin").await;
+    let (status, body) = preview_post(
+        &fixture,
+        Some(&admin),
+        json!({"target": {"type": "url", "url": format!("{}/html-page", fixture.upstream)}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
 }
 
 #[tokio::test]

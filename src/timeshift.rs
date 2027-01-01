@@ -389,6 +389,11 @@ fn spawn_poller(session: Arc<Session>, state: Arc<AppState>, url: String) {
                     continue;
                 }
             };
+            if !crate::proxy::modes::looks_like_hls(&playlist) {
+                warn!(gid = %session.gid, cid = %session.cid, "回看上游不是有效 HLS 清单");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
             if crate::proxy::media::is_master(&playlist) {
                 if let Some((_, variant)) = crate::proxy::media::best_variant(&playlist, &base) {
                     base = variant;
@@ -403,6 +408,11 @@ fn spawn_poller(session: Arc<Session>, state: Arc<AppState>, url: String) {
                         }
                         Err(_) => String::new(),
                     };
+                    if !crate::proxy::modes::looks_like_hls(&playlist) {
+                        warn!(gid = %session.gid, cid = %session.cid, "回看上游变体不是有效 HLS 清单");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
                 }
             }
             let mut duration = 0f64;

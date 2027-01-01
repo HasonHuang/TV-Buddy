@@ -9,6 +9,7 @@ use reqwest::{
 };
 use url::Url;
 
+use crate::proxy::modes::SNIFF_BYTES;
 use crate::quality::rules::Measurement;
 
 /// 探测档位。
@@ -23,10 +24,13 @@ pub enum ProbeMode {
 /// 单次探测的上限。
 #[derive(Debug, Clone)]
 pub struct ProbeLimits {
+    /// 单频道总时长。所有请求、读取、许可等待与 ffprobe 共用。
     pub timeout: Duration,
+    /// 单次测速请求上限。实际取剩余时间与该值的较小值。
     pub speed_timeout: Duration,
     pub max_playlist_bytes: usize,
     pub max_sample_bytes: u64,
+    /// 每个切片或连续流的采样时长上限。实际取剩余时间与该值的较小值。
     pub max_sample_secs: f64,
     pub sample_segments: usize,
     pub ffprobe: bool,
@@ -225,6 +229,17 @@ fn with_headers(mut request: RequestBuilder, headers: &[(String, String)]) -> Re
     request
 }
 
+fn wait_budget(started: Instant, max_secs: f64) -> Option<Duration> {
+    if !max_secs.is_finite() || max_secs <= 0.0 {
+        return None;
+    }
+    let remaining = max_secs - started.elapsed().as_secs_f64();
+    if remaining <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(remaining))
+}
+
 async fn read_bounded(
     mut response: Response,
     max_bytes: usize,
@@ -233,11 +248,14 @@ async fn read_bounded(
     let started = Instant::now();
     let mut body = Vec::new();
     loop {
-        if body.len() >= max_bytes || started.elapsed().as_secs_f64() >= max_secs {
+        if body.len() >= max_bytes {
             break;
         }
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+        let Some(wait) = wait_budget(started, max_secs) else {
+            break;
+        };
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let remaining = max_bytes.saturating_sub(body.len());
                 if chunk.len() > remaining {
                     body.extend_from_slice(&chunk[..remaining]);
@@ -245,8 +263,9 @@ async fn read_bounded(
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(None) => break,
-            Err(error) => return Err(error.to_string()),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => break,
         }
     }
     Ok((body, started.elapsed()))
@@ -255,7 +274,9 @@ async fn read_bounded(
 /// 首块读出后的判定结果。连续流不保留正文，只计数。
 enum ProbeBody {
     Hls(Vec<u8>),
-    Stream { bytes: u64, elapsed: Duration },
+    DashUnsupported,
+    NotMedia,
+    Stream { bytes: u64 },
 }
 
 fn strip_bom(text: &str) -> &str {
@@ -270,10 +291,79 @@ fn starts_hls(chunk: &[u8]) -> bool {
     is_hls_playlist(&String::from_utf8_lossy(chunk))
 }
 
+enum SniffDecision {
+    Hls,
+    Dash,
+    NotMedia,
+    Stream,
+}
+
+/// 按开头字节判定正文类别。HLS 优先；DASH 按不支持处理；文本页面按非媒体处理。
+fn classify_probe_head(hls_hint: bool, html_hint: bool, head: &[u8]) -> SniffDecision {
+    if hls_hint || starts_hls(head) {
+        return SniffDecision::Hls;
+    }
+    if head.is_empty() {
+        return SniffDecision::Stream;
+    }
+    let text = String::from_utf8_lossy(head);
+    if crate::proxy::modes::looks_like_mpd(&text) {
+        return SniffDecision::Dash;
+    }
+    if html_hint || crate::proxy::modes::looks_like_text(head) {
+        return SniffDecision::NotMedia;
+    }
+    SniffDecision::Stream
+}
+
+fn finish_sniff(
+    decision: SniffDecision,
+    mut head: Vec<u8>,
+    total: u64,
+    playlist_limit: usize,
+    stream_limit: usize,
+) -> ProbeBody {
+    match decision {
+        SniffDecision::Hls => {
+            head.truncate(playlist_limit);
+            ProbeBody::Hls(head)
+        }
+        SniffDecision::Dash => ProbeBody::DashUnsupported,
+        SniffDecision::NotMedia => ProbeBody::NotMedia,
+        SniffDecision::Stream => ProbeBody::Stream {
+            bytes: total.min(stream_limit as u64),
+        },
+    }
+}
+
+/// 连通档只读开头少量字节，用于识别 200 文本错误页。
+async fn read_reachability_head(response: &mut Response) -> Result<Vec<u8>, String> {
+    let mut head = Vec::new();
+    while head.len() < SNIFF_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(SNIFF_BYTES - head.len());
+                head.extend_from_slice(&chunk[..take]);
+                if starts_hls(&head)
+                    || !crate::proxy::modes::looks_like_text(&head)
+                    || take < chunk.len()
+                {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(head)
+}
+
 /// 读首块判定 HLS。HLS 保留正文到清单上限；连续流只累计字节数。
+/// 文本页面（HTML、JSON、错误提示）不按连续流处理，应判为不可达。
 async fn read_probe_body(
     mut response: Response,
     hls_hint: bool,
+    html_hint: bool,
     playlist_limit: usize,
     stream_limit: usize,
     max_secs: f64,
@@ -281,19 +371,94 @@ async fn read_probe_body(
     let started = Instant::now();
     let mut head = Vec::new();
     let mut total = 0u64;
-    let mut decided = hls_hint;
     let mut is_hls = hls_hint;
+    let mut decided = hls_hint;
+
+    // 非 HLS 提示：先收齐少量开头字节再分类，避免网络分块切断标记。
+    while !decided {
+        let Some(wait) = wait_budget(started, max_secs) else {
+            return Ok(finish_sniff(
+                classify_probe_head(hls_hint, html_hint, &head),
+                head,
+                total,
+                playlist_limit,
+                stream_limit,
+            ));
+        };
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let first = chunk.len().min(SNIFF_BYTES.saturating_sub(head.len()));
+                head.extend_from_slice(&chunk[..first]);
+                total = total.saturating_add(first as u64);
+                if head.len() < SNIFF_BYTES && first == chunk.len() {
+                    continue;
+                }
+                match classify_probe_head(hls_hint, html_hint, &head) {
+                    SniffDecision::Hls => {
+                        is_hls = true;
+                        decided = true;
+                        let rest = &chunk[first..];
+                        let room = (playlist_limit as u64).saturating_sub(total) as usize;
+                        let take = rest.len().min(room);
+                        head.extend_from_slice(&rest[..take]);
+                        total = total.saturating_add(take as u64).min(playlist_limit as u64);
+                        head.truncate(playlist_limit);
+                    }
+                    SniffDecision::Dash => return Ok(ProbeBody::DashUnsupported),
+                    SniffDecision::NotMedia => return Ok(ProbeBody::NotMedia),
+                    SniffDecision::Stream => {
+                        decided = true;
+                        let rest = &chunk[first..];
+                        let room = (stream_limit as u64).saturating_sub(total) as usize;
+                        let take = rest.len().min(room);
+                        total = total.saturating_add(take as u64).min(stream_limit as u64);
+                        head.clear();
+                    }
+                }
+            }
+            Ok(Ok(None)) => {
+                return Ok(finish_sniff(
+                    classify_probe_head(hls_hint, html_hint, &head),
+                    head,
+                    total,
+                    playlist_limit,
+                    stream_limit,
+                ));
+            }
+            Ok(Err(error)) => {
+                if total > 0 {
+                    return Ok(finish_sniff(
+                        classify_probe_head(hls_hint, html_hint, &head),
+                        head,
+                        total,
+                        playlist_limit,
+                        stream_limit,
+                    ));
+                }
+                return Err(error.to_string());
+            }
+            Err(_) => {
+                return Ok(finish_sniff(
+                    classify_probe_head(hls_hint, html_hint, &head),
+                    head,
+                    total,
+                    playlist_limit,
+                    stream_limit,
+                ));
+            }
+        }
+    }
+
     loop {
         let limit = if is_hls { playlist_limit } else { stream_limit } as u64;
-        if total >= limit || started.elapsed().as_secs_f64() >= max_secs {
+        if total >= limit {
             break;
         }
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                if !decided {
-                    is_hls = hls_hint || starts_hls(&chunk);
-                    decided = true;
-                }
+        let Some(wait) = wait_budget(started, max_secs) else {
+            break;
+        };
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let limit = if is_hls { playlist_limit } else { stream_limit } as u64;
                 let remaining = limit.saturating_sub(total) as usize;
                 let take = chunk.len().min(remaining);
@@ -305,17 +470,21 @@ async fn read_probe_body(
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => return Err(error.to_string()),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                // 连续流已读到字节时保留部分结果，按实际速率判定。
+                if !is_hls && total > 0 {
+                    break;
+                }
+                return Err(error.to_string());
+            }
+            Err(_) => break,
         }
     }
     if is_hls {
         Ok(ProbeBody::Hls(head))
     } else {
-        Ok(ProbeBody::Stream {
-            bytes: total,
-            elapsed: started.elapsed(),
-        })
+        Ok(ProbeBody::Stream { bytes: total })
     }
 }
 
@@ -329,13 +498,30 @@ async fn read_counted(
 ) -> Result<(u64, Duration), String> {
     let started = Instant::now();
     let mut total = 0u64;
+    let mut head = Vec::new();
+    let mut head_decided = false;
     let mut capture = capture;
+    let is_text_page = |bytes: &[u8]| crate::proxy::modes::looks_like_text(bytes);
     loop {
-        if total >= max_bytes as u64 || started.elapsed().as_secs_f64() >= max_secs {
+        if total >= max_bytes as u64 {
             break;
         }
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+        let Some(wait) = wait_budget(started, max_secs) else {
+            break;
+        };
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if !head_decided {
+                    let room = SNIFF_BYTES.saturating_sub(head.len());
+                    let take = chunk.len().min(room);
+                    head.extend_from_slice(&chunk[..take]);
+                    if head.len() >= SNIFF_BYTES {
+                        head_decided = true;
+                        if is_text_page(&head) {
+                            return Err("上游切片返回文本错误页".to_string());
+                        }
+                    }
+                }
                 let remaining = max_bytes.saturating_sub(total as usize);
                 let take = chunk.len().min(remaining);
                 total = total.saturating_add(take as u64);
@@ -350,17 +536,55 @@ async fn read_counted(
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
+            Ok(Ok(None)) => {
+                if !head_decided && is_text_page(&head) {
+                    return Err("上游切片返回文本错误页".to_string());
+                }
+                break;
+            }
+            Ok(Err(error)) => {
+                if !head_decided && is_text_page(&head) {
+                    return Err("上游切片返回文本错误页".to_string());
+                }
                 // 已读到字节时保留部分结果，慢速流仍按实测速率判定。
                 if total > 0 {
                     break;
                 }
                 return Err(error.to_string());
             }
+            Err(_) => {
+                if !head_decided && is_text_page(&head) {
+                    return Err("上游切片返回文本错误页".to_string());
+                }
+                break;
+            }
         }
     }
     Ok((total, started.elapsed()))
+}
+
+/// 单频道总时长还剩多少时间。
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::ZERO)
+}
+
+/// 把单项超时限制在单频道总时长之内。时间已用尽或上限为零时返回 None。
+fn capped_timeout(deadline: Instant, cap: Duration) -> Option<Duration> {
+    let remaining = remaining_until(deadline);
+    if remaining.is_zero() || cap.is_zero() {
+        return None;
+    }
+    Some(remaining.min(cap))
+}
+
+/// 把采样时长上限限制在单频道总时长之内。
+fn capped_secs(deadline: Instant, cap_secs: f64) -> f64 {
+    if cap_secs <= 0.0 {
+        return 0.0;
+    }
+    remaining_until(deadline).as_secs_f64().min(cap_secs)
 }
 
 fn content_type(response: &Response) -> String {
@@ -540,6 +764,7 @@ pub async fn probe(
     gates: &ProbeGates,
 ) -> ProbeOutput {
     let started = Instant::now();
+    let deadline = started + limits.timeout;
     let url = clean_url(url);
     let mut total_bytes = 0u64;
     let mut ffprobe_skipped = false;
@@ -573,7 +798,7 @@ pub async fn probe(
     }
 
     let request = with_headers(client.get(url).timeout(limits.timeout), headers);
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
             tls_error = is_tls_cert_error(&error);
@@ -603,9 +828,47 @@ pub async fn probe(
     measurement.reachable = true;
     measurement.delay_ms = Some(started.elapsed().as_millis() as u32);
     let final_url = response.url().clone();
-    let content_type = content_type(&response);
+    let response_type = content_type(&response);
+    let hls = looks_like_hls(url, &response_type);
 
     if mode == ProbeMode::Reachability {
+        match read_reachability_head(&mut response).await {
+            Ok(head) => {
+                let is_hls = starts_hls(&head);
+                let text = String::from_utf8_lossy(&head);
+                let is_dash_body = crate::proxy::modes::looks_like_mpd(&text);
+                let text_page = !head.is_empty()
+                    && !is_dash_body
+                    && (crate::proxy::modes::is_html_content_type(&response_type)
+                        || crate::proxy::modes::looks_like_text(&head));
+                if !is_hls && text_page {
+                    measurement.reachable = false;
+                    measurement.error = Some(if hls {
+                        "响应不是有效 HLS 清单".to_string()
+                    } else {
+                        "响应不是有效流媒体".to_string()
+                    });
+                    return ProbeOutput {
+                        measurement,
+                        bytes: 0,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        ffprobe_skipped: false,
+                        tls_error,
+                    };
+                }
+            }
+            Err(error) => {
+                measurement.reachable = false;
+                measurement.error = Some(error);
+                return ProbeOutput {
+                    measurement,
+                    bytes: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ffprobe_skipped: false,
+                    tls_error,
+                };
+            }
+        }
         return ProbeOutput {
             measurement,
             bytes: 0,
@@ -615,21 +878,46 @@ pub async fn probe(
         };
     }
 
-    let hls = looks_like_hls(url, &content_type);
+    // DASH 探测未实现。内容类型声明为 DASH 时同样记 probe_error，避免误判文本页面。
+    if response_type.contains("dash+xml") {
+        measurement.probe_error = true;
+        measurement.error = Some("DASH 清单暂不支持".to_string());
+        return ProbeOutput {
+            measurement,
+            bytes: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
+            tls_error,
+        };
+    }
+
     let stream_limit = if mode == ProbeMode::Playlist {
         limits.max_playlist_bytes
     } else {
         limits.max_sample_bytes as usize
     };
+    let remaining_secs = remaining_until(deadline).as_secs_f64();
+    if remaining_secs <= 0.0 {
+        measurement.reachable = false;
+        measurement.error = Some("探测超时".to_string());
+        return ProbeOutput {
+            measurement,
+            bytes: total_bytes,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ffprobe_skipped: false,
+            tls_error,
+        };
+    }
     let read_secs = if hls || mode == ProbeMode::Playlist {
-        limits.timeout.as_secs_f64()
+        remaining_secs
     } else {
-        limits.max_sample_secs
+        remaining_secs.min(limits.max_sample_secs)
     };
 
     let body = match read_probe_body(
         response,
         hls,
+        crate::proxy::modes::is_html_content_type(&response_type),
         limits.max_playlist_bytes,
         stream_limit,
         read_secs,
@@ -637,9 +925,33 @@ pub async fn probe(
     .await
     {
         Ok(ProbeBody::Hls(body)) => body,
-        Ok(ProbeBody::Stream { bytes, elapsed }) => {
+        Ok(ProbeBody::DashUnsupported) => {
+            measurement.probe_error = true;
+            measurement.error = Some("DASH 清单暂不支持".to_string());
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+                tls_error,
+            };
+        }
+        Ok(ProbeBody::NotMedia) => {
+            measurement.reachable = false;
+            measurement.error = Some("响应不是有效流媒体".to_string());
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+                tls_error,
+            };
+        }
+        Ok(ProbeBody::Stream { bytes }) => {
             total_bytes = total_bytes.saturating_add(bytes);
             if mode == ProbeMode::Playlist {
+                measurement.reachable = false;
+                measurement.error = Some("响应不是有效 HLS 清单".to_string());
                 return ProbeOutput {
                     measurement,
                     bytes: total_bytes,
@@ -659,6 +971,8 @@ pub async fn probe(
                     tls_error,
                 };
             }
+            // 连续流耗时从发起请求算起，包含连接与首包延迟，避免小正文被微秒级耗时放大。
+            let elapsed = started.elapsed();
             measurement.speed_mib = Some(if elapsed > Duration::ZERO {
                 bytes as f64 / elapsed.as_secs_f64() / 1024.0 / 1024.0
             } else {
@@ -689,7 +1003,11 @@ pub async fn probe(
     let body_cow = String::from_utf8_lossy(&body);
     if !is_hls_playlist(&body_cow) {
         measurement.reachable = false;
-        measurement.error = Some("响应不是有效 HLS 清单".to_string());
+        measurement.error = Some(if remaining_until(deadline).is_zero() {
+            "探测超时".to_string()
+        } else {
+            "响应不是有效 HLS 清单".to_string()
+        });
         return ProbeOutput {
             measurement,
             bytes: total_bytes,
@@ -715,10 +1033,18 @@ pub async fn probe(
                 tls_error,
             };
         };
-        let request = with_headers(
-            client.get(&variant.url).timeout(limits.speed_timeout),
-            headers,
-        );
+        let Some(variant_timeout) = capped_timeout(deadline, limits.speed_timeout) else {
+            measurement.reachable = false;
+            measurement.error = Some("探测超时".to_string());
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+                tls_error,
+            };
+        };
+        let request = with_headers(client.get(&variant.url).timeout(variant_timeout), headers);
         let response = match request.send().await {
             Ok(response) if response.status().is_success() => response,
             Ok(response) => {
@@ -745,31 +1071,11 @@ pub async fn probe(
                 };
             }
         };
-        let (media, _) = match read_bounded(
-            response,
-            limits.max_playlist_bytes,
-            limits.timeout.as_secs_f64(),
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                measurement.reachable = false;
-                measurement.error = Some(error);
-                return ProbeOutput {
-                    measurement,
-                    bytes: total_bytes,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    ffprobe_skipped: false,
-                    tls_error,
-                };
-            }
-        };
-        total_bytes = total_bytes.saturating_add(media.len() as u64);
-        let media_text = strip_bom(&String::from_utf8_lossy(&media)).to_string();
-        if !is_hls_playlist(&media_text) {
+        let variant_final_url = response.url().to_string();
+        let variant_read_secs = remaining_until(deadline).as_secs_f64();
+        if variant_read_secs <= 0.0 {
             measurement.reachable = false;
-            measurement.error = Some("变体响应不是有效 HLS 清单".to_string());
+            measurement.error = Some("探测超时".to_string());
             return ProbeOutput {
                 measurement,
                 bytes: total_bytes,
@@ -778,12 +1084,39 @@ pub async fn probe(
                 tls_error,
             };
         }
-        (
-            variant.url.clone(),
-            media_text,
-            variant.width,
-            variant.height,
-        )
+        let (media, _) =
+            match read_bounded(response, limits.max_playlist_bytes, variant_read_secs).await {
+                Ok(value) => value,
+                Err(error) => {
+                    measurement.reachable = false;
+                    measurement.error = Some(error);
+                    return ProbeOutput {
+                        measurement,
+                        bytes: total_bytes,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        ffprobe_skipped: false,
+                        tls_error,
+                    };
+                }
+            };
+        total_bytes = total_bytes.saturating_add(media.len() as u64);
+        let media_text = strip_bom(&String::from_utf8_lossy(&media)).to_string();
+        if !is_hls_playlist(&media_text) {
+            measurement.reachable = false;
+            measurement.error = Some(if remaining_until(deadline).is_zero() {
+                "探测超时".to_string()
+            } else {
+                "变体响应不是有效 HLS 清单".to_string()
+            });
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+                tls_error,
+            };
+        }
+        (variant_final_url, media_text, variant.width, variant.height)
     } else {
         (final_url.to_string(), body_text.to_string(), None, None)
     };
@@ -807,10 +1140,18 @@ pub async fn probe(
     }
 
     if mode == ProbeMode::Playlist {
-        let request = with_headers(
-            client.get(&segments[0]).timeout(limits.speed_timeout),
-            headers,
-        );
+        let Some(segment_timeout) = capped_timeout(deadline, limits.speed_timeout) else {
+            measurement.reachable = false;
+            measurement.error = Some("探测超时".to_string());
+            return ProbeOutput {
+                measurement,
+                bytes: total_bytes,
+                duration_ms: started.elapsed().as_millis() as u64,
+                ffprobe_skipped: false,
+                tls_error,
+            };
+        };
+        let request = with_headers(client.get(&segments[0]).timeout(segment_timeout), headers);
         return match request.send().await {
             Ok(response) if response.status().is_success() => ProbeOutput {
                 measurement,
@@ -847,7 +1188,8 @@ pub async fn probe(
 
     let mut sample_bytes = 0u64;
     let mut sample_time = Duration::ZERO;
-    let mut first_delay = None;
+    let mut delay_total_ms = 0u64;
+    let mut delay_count = 0u64;
     let mut capture_permit = None;
     let mut capture: Option<Vec<u8>> = None;
     let mut captured: Option<Vec<u8>> = None;
@@ -862,29 +1204,46 @@ pub async fn probe(
             );
         } else {
             // 采集许可限制并发缓冲的内存。许可数与探测并发一致时不会等待。
-            match tokio::time::timeout(
-                limits.speed_timeout,
-                gates.capture_semaphore.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => {
-                    capture_permit = Some(permit);
-                    capture = Some(Vec::with_capacity(limits.ffprobe_sample_bytes));
+            match capped_timeout(deadline, limits.speed_timeout) {
+                Some(wait) => {
+                    match tokio::time::timeout(
+                        wait,
+                        gates.capture_semaphore.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => {
+                            capture_permit = Some(permit);
+                            capture = Some(Vec::with_capacity(limits.ffprobe_sample_bytes));
+                        }
+                        _ => {
+                            ffprobe_skipped = true;
+                            tracing::debug!(
+                                source = "unknown",
+                                reason = "等待采集许可超时",
+                                "跳过分辨率识别"
+                            );
+                        }
+                    }
                 }
-                _ => {
+                None => {
                     ffprobe_skipped = true;
                     tracing::debug!(
                         source = "unknown",
-                        reason = "等待采集许可超时",
+                        reason = "单频道检测时长用尽",
                         "跳过分辨率识别"
                     );
                 }
             }
         }
     }
+    let mut deadline_hit = remaining_until(deadline).is_zero();
     for segment in segments {
-        let request = with_headers(client.get(&segment).timeout(limits.speed_timeout), headers);
+        let Some(segment_timeout) = capped_timeout(deadline, limits.speed_timeout) else {
+            deadline_hit = true;
+            break;
+        };
+        let request = with_headers(client.get(&segment).timeout(segment_timeout), headers);
         let segment_started = Instant::now();
         let response = match request.send().await {
             Ok(response) if response.status().is_success() => response,
@@ -894,18 +1253,26 @@ pub async fn probe(
                 continue;
             }
         };
-        if first_delay.is_none() {
-            first_delay = Some(segment_started.elapsed().as_millis() as u32);
+        let segment_delay_ms = segment_started.elapsed().as_millis() as u64;
+        let segment_type = content_type(&response);
+        if crate::proxy::modes::is_html_content_type(&segment_type) || segment_type.contains("json")
+        {
+            continue;
+        }
+        let sample_secs = capped_secs(deadline, limits.max_sample_secs);
+        if sample_secs <= 0.0 {
+            deadline_hit = true;
+            break;
         }
         let slot = if captured.is_none() {
             capture.as_mut()
         } else {
             None
         };
-        let (bytes, elapsed) = match read_counted(
+        let (bytes, _) = match read_counted(
             response,
             limits.max_sample_bytes as usize,
-            limits.max_sample_secs,
+            sample_secs,
             slot,
             limits.ffprobe_sample_bytes,
         )
@@ -917,20 +1284,35 @@ pub async fn probe(
         if capture.as_ref().is_some_and(|buffer| !buffer.is_empty()) {
             captured = capture.take();
         }
+        // HLS 切片耗时从发起请求算起，与连续流一致，包含连接与首包等待。
+        let elapsed = segment_started.elapsed();
+        if bytes > 0 {
+            delay_total_ms = delay_total_ms.saturating_add(segment_delay_ms);
+            delay_count = delay_count.saturating_add(1);
+            sample_time = sample_time.saturating_add(elapsed);
+        }
         sample_bytes = sample_bytes.saturating_add(bytes);
-        sample_time = sample_time.saturating_add(elapsed);
+    }
+    if sample_bytes == 0 && (deadline_hit || remaining_until(deadline).is_zero()) {
+        deadline_hit = true;
     }
     // 先释放采样缓冲，再释放许可。否则缓冲可能比许可晚一个轮询释放。
     drop(capture);
     total_bytes = total_bytes.saturating_add(sample_bytes);
     if sample_bytes == 0 || sample_time.is_zero() {
-        // 清单可读但所有样本切片都未取到字节：按不可达处理，不再归于探测错误。
+        // 清单可读但没有有效样本切片：按不可达处理，不再归于探测错误。
         measurement.reachable = false;
-        measurement.error = Some("切片全部失败".to_string());
+        measurement.error = Some(if deadline_hit {
+            "探测超时".to_string()
+        } else {
+            "切片全部失败".to_string()
+        });
     } else {
         measurement.speed_mib =
             Some(sample_bytes as f64 / sample_time.as_secs_f64() / 1024.0 / 1024.0);
-        measurement.delay_ms = first_delay.or(measurement.delay_ms);
+        if delay_count > 0 {
+            measurement.delay_ms = Some((delay_total_ms / delay_count).min(u32::MAX as u64) as u32);
+        }
     }
 
     if let Some(bytes) = captured {
@@ -942,52 +1324,85 @@ pub async fn probe(
         }
         if speed_ok && !bytes.is_empty() {
             // 进程许可限制 CPU 并发。排队有上限，超时只跳过识别，不判不可达。
-            match tokio::time::timeout(
-                limits.speed_timeout,
-                gates.ffprobe_semaphore.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(process_permit)) => {
-                    if reserve_ffprobe_attempt(&gates.ffprobe_counter, gates.max_ffprobe_per_run) {
-                        match detect_resolution(
-                            &limits.ffprobe_path,
-                            &bytes,
-                            limits.ffprobe_timeout,
-                        )
-                        .await
-                        {
-                            Ok((width, height)) => {
-                                measurement.width = measurement.width.or(Some(width));
-                                measurement.height = measurement.height.or(Some(height));
-                                tracing::debug!(
-                                    source = "ffprobe",
-                                    width,
-                                    height,
-                                    "分辨率识别完成"
-                                );
+            match capped_timeout(deadline, limits.speed_timeout) {
+                Some(wait) => {
+                    match tokio::time::timeout(
+                        wait,
+                        gates.ffprobe_semaphore.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(process_permit)) => {
+                            match capped_timeout(deadline, limits.ffprobe_timeout) {
+                                Some(probe_timeout) => {
+                                    if reserve_ffprobe_attempt(
+                                        &gates.ffprobe_counter,
+                                        gates.max_ffprobe_per_run,
+                                    ) {
+                                        match detect_resolution(
+                                            &limits.ffprobe_path,
+                                            &bytes,
+                                            probe_timeout,
+                                        )
+                                        .await
+                                        {
+                                            Ok((width, height)) => {
+                                                measurement.width =
+                                                    measurement.width.or(Some(width));
+                                                measurement.height =
+                                                    measurement.height.or(Some(height));
+                                                tracing::debug!(
+                                                    source = "ffprobe",
+                                                    width,
+                                                    height,
+                                                    "分辨率识别完成"
+                                                );
+                                            }
+                                            Err(error) => {
+                                                // 识别失败说明分辨率仍未知，测量不完整，不得入缓存或作为账本复用依据。
+                                                ffprobe_skipped = true;
+                                                tracing::debug!(
+                                                    source = "unknown",
+                                                    %error,
+                                                    "分辨率识别失败"
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        ffprobe_skipped = true;
+                                        tracing::debug!(
+                                            source = "unknown",
+                                            reason = "单轮上限达到",
+                                            "跳过分辨率识别"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    ffprobe_skipped = true;
+                                    tracing::debug!(
+                                        source = "unknown",
+                                        reason = "单频道检测时长用尽",
+                                        "跳过分辨率识别"
+                                    );
+                                }
                             }
-                            Err(error) => {
-                                // 识别失败说明分辨率仍未知，测量不完整，不得入缓存或作为账本复用依据。
-                                ffprobe_skipped = true;
-                                tracing::debug!(source = "unknown", %error, "分辨率识别失败");
-                            }
+                            drop(process_permit);
                         }
-                    } else {
-                        ffprobe_skipped = true;
-                        tracing::debug!(
-                            source = "unknown",
-                            reason = "单轮上限达到",
-                            "跳过分辨率识别"
-                        );
+                        _ => {
+                            ffprobe_skipped = true;
+                            tracing::debug!(
+                                source = "unknown",
+                                reason = "等待 ffprobe 进程许可超时",
+                                "跳过分辨率识别"
+                            );
+                        }
                     }
-                    drop(process_permit);
                 }
-                _ => {
+                None => {
                     ffprobe_skipped = true;
                     tracing::debug!(
                         source = "unknown",
-                        reason = "等待 ffprobe 进程许可超时",
+                        reason = "单频道检测时长用尽",
                         "跳过分辨率识别"
                     );
                 }
@@ -1069,10 +1484,11 @@ high/index.m3u8\n";
     async fn serve_once(
         path: &'static str,
         content_type: &'static str,
-        body: String,
+        body: impl Into<Vec<u8>>,
         status: &'static str,
     ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.into();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1081,11 +1497,12 @@ high/index.m3u8\n";
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut buf = [0u8; 1024];
             let _ = socket.read(&mut buf).await;
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
         });
         format!("http://{addr}{path}")
     }
@@ -1142,6 +1559,167 @@ high/index.m3u8\n";
                 Some("响应不是有效 HLS 清单")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_marks_text_stream_responses_unreachable() {
+        let html =
+            "<!DOCTYPE html>\n<html><head><title>welcome</title></head><body>Loading</body></html>";
+        for (mime, body) in [
+            ("text/html; charset=UTF-8", "sign error".to_string()),
+            ("application/octet-stream", html.to_string()),
+            ("text/plain", "sign error".to_string()),
+            ("application/json", "{\"error\":\"sign error\"}".to_string()),
+            (
+                "application/octet-stream",
+                "{\"error\":\"sign error\"}".to_string(),
+            ),
+            ("application/xml", "<error>sign error</error>".to_string()),
+        ] {
+            for mode in [ProbeMode::Playlist, ProbeMode::Speed, ProbeMode::Full] {
+                let url = serve_once("/live", mime, body.clone(), "200 OK").await;
+                let client = reqwest::Client::new();
+                let out = probe(
+                    &client,
+                    &url,
+                    &[],
+                    mode,
+                    None,
+                    &ProbeLimits::for_test(),
+                    &ProbeGates::unlimited(),
+                )
+                .await;
+                assert!(!out.measurement.reachable, "{mime} {mode:?} 应判不可达");
+                assert!(
+                    !out.measurement.probe_error,
+                    "{mime} {mode:?} 不得判探测错误"
+                );
+                assert_eq!(out.measurement.error.as_deref(), Some("响应不是有效流媒体"));
+                assert!(out.measurement.speed_mib.is_none(), "不得给出测速结果");
+            }
+        }
+    }
+
+    #[test]
+    fn detects_text_responses() {
+        use crate::proxy::modes::{is_html_content_type, looks_like_text};
+        assert!(looks_like_text(b"sign error"));
+        assert!(looks_like_text(html_probe_sample().as_bytes()));
+        assert!(looks_like_text("\u{feff}  <html lang=\"zh\">".as_bytes()));
+        assert!(!looks_like_text(b""));
+        assert!(!looks_like_text(&[0x47, 0x40, 0x00, 0x10]));
+        assert!(!looks_like_text(b"FLV\x01\x05\x00\x00\x00\x09"));
+        assert!(is_html_content_type("text/html; charset=utf-8"));
+        assert!(is_html_content_type("application/xhtml+xml"));
+        assert!(!is_html_content_type("application/vnd.apple.mpegurl"));
+    }
+
+    fn html_probe_sample() -> &'static str {
+        "<!DOCTYPE html>\n<html><head><title>welcome</title></head></html>"
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_hls_body_marked_as_html() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (mime, payload): (&str, Vec<u8>) = if request.starts_with("GET /live ") {
+                    (
+                        "text/html",
+                        b"#EXTM3U\n#EXTINF:1,\nseg1\n#EXTINF:1,\nseg2\n".to_vec(),
+                    )
+                } else {
+                    let mut segment = vec![0u8; 512];
+                    segment[0] = 0x47;
+                    segment[188] = 0x47;
+                    segment[376] = 0x47;
+                    ("video/mp2t", segment)
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &format!("http://{addr}/live"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error);
+        assert!(out.measurement.speed_mib.is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_hls_split_across_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let playlist =
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg1\n#EXTINF:1,\nseg2\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        playlist.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&playlist[..4]).await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = socket.write_all(&playlist[4..]).await;
+                } else {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let mut segment = vec![0u8; 512];
+                    segment[0] = 0x47;
+                    segment[188] = 0x47;
+                    segment[376] = 0x47;
+                    let _ = socket.write_all(&segment).await;
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let out = probe(
+            &client,
+            &format!("http://{addr}/live"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error);
+        assert!(out.measurement.speed_mib.is_some());
     }
 
     #[test]
@@ -1288,9 +1866,17 @@ high/index.m3u8\n";
         );
     }
 
+    fn binary_sample(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        for offset in (0..len).step_by(188) {
+            bytes[offset] = 0x47;
+        }
+        bytes
+    }
+
     #[tokio::test]
     async fn probe_measures_continuous_stream() {
-        let url = serve_once("/live.ts", "video/mp2t", "x".repeat(64 * 1024), "200 OK").await;
+        let url = serve_once("/live.ts", "video/mp2t", binary_sample(64 * 1024), "200 OK").await;
         let client = reqwest::Client::new();
         let out = probe(
             &client,
@@ -1308,9 +1894,275 @@ high/index.m3u8\n";
         assert!(out.bytes >= 64 * 1024);
     }
 
-    /// 只接受指定路径；其他路径返回 404，用来验证请求地址已被规范化。
-    async fn serve_path(expected: &'static str, body: String) -> String {
+    #[tokio::test]
+    async fn continuous_stream_speed_includes_request_delay() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = binary_sample(64 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        });
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.ts"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        let speed = out.measurement.speed_mib.expect("速率");
+        assert!(speed < 2.0, "耗时须包含请求延迟，实际 {speed} MiB/s");
+    }
+
+    #[tokio::test]
+    async fn hls_speed_includes_request_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else {
+                    // 延迟首包，验证 HLS 切片速率包含请求延迟。
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let payload = binary_sample(8192);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                }
+            }
+        });
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        let speed = out.measurement.speed_mib.expect("速率");
+        assert!(speed > 0.0);
+        assert!(
+            speed < 0.25,
+            "HLS 切片耗时须包含请求延迟，实际 {speed} MiB/s"
+        );
+    }
+
+    #[tokio::test]
+    async fn hls_sampling_stops_at_channel_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for index in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n#EXTINF:1,\nseg3.ts\n#EXTINF:1,\nseg4.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else if index == 1 {
+                    let payload = binary_sample(8192);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                } else {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&binary_sample(8192)).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
+            }
+        });
+        let limits = ProbeLimits {
+            timeout: Duration::from_millis(250),
+            speed_timeout: Duration::from_secs(2),
+            max_sample_secs: 5.0,
+            sample_segments: 3,
+            ..ProbeLimits::for_test()
+        };
+        let started = Instant::now();
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(
+            out.measurement.speed_mib.is_some(),
+            "超时前的切片字节必须保留"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "全部采样必须受单频道总时长的约束，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_partial_bytes_when_stream_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = binary_sample(8192);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let limits = ProbeLimits {
+            timeout: Duration::from_millis(200),
+            max_sample_secs: 5.0,
+            ..ProbeLimits::for_test()
+        };
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.ts"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error, "超时不得判探测错误");
+        assert!(
+            out.measurement.speed_mib.is_some(),
+            "超时前读到的字节必须计入速率"
+        );
+        assert!(out.bytes >= 8192);
+    }
+
+    #[tokio::test]
+    async fn probe_resolves_variant_segments_after_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, location, mime, payload): (&str, Option<String>, &str, Vec<u8>) =
+                    match path.as_str() {
+                        "/master.m3u8" => (
+                            "200 OK",
+                            None,
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8\n".to_vec(),
+                        ),
+                        "/variant.m3u8" => (
+                            "302 Found",
+                            Some(format!("http://{addr}/real/index.m3u8")),
+                            "text/plain",
+                            Vec::new(),
+                        ),
+                        "/real/index.m3u8" => (
+                            "200 OK",
+                            None,
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n".to_vec(),
+                        ),
+                        "/real/seg1.ts" => ("200 OK", None, "video/mp2t", binary_sample(512)),
+                        _ => ("404 Not Found", None, "text/plain", Vec::new()),
+                    };
+                let location = location
+                    .map(|value| format!("Location: {value}\r\n"))
+                    .unwrap_or_default();
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+            }
+        });
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/master.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error);
+        assert!(out.measurement.speed_mib.is_some(), "{:?}", out.measurement);
+    }
+
+    // 只接受指定路径；其他路径返回 404，用来验证请求地址已被规范化。
+    async fn serve_path(expected: &'static str, body: impl Into<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.into();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1321,23 +2173,24 @@ high/index.m3u8\n";
             let read = socket.read(&mut buf).await.unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..read]);
             let ok = request.starts_with(&format!("GET {expected} "));
-            let (status, payload) = if ok {
+            let (status, payload): (&str, Vec<u8>) = if ok {
                 ("200 OK", body)
             } else {
-                ("404 Not Found", String::new())
+                ("404 Not Found", Vec::new())
             };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()
             );
-            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&payload).await;
         });
         format!("http://{addr}")
     }
 
     #[tokio::test]
     async fn probe_strips_dollar_description_before_request() {
-        let base = serve_path("/live.ts", "x".repeat(4096)).await;
+        let base = serve_path("/live.ts", binary_sample(4096)).await;
         let client = reqwest::Client::new();
         let out = probe(
             &client,
@@ -1367,6 +2220,37 @@ high/index.m3u8\n";
         .await;
         assert!(out.measurement.probe_error);
         assert!(out.measurement.reachable, "解析能力缺失不算不可达");
+    }
+
+    #[tokio::test]
+    async fn probe_marks_dash_by_content_type_or_body_as_probe_error() {
+        let mpd = "<?xml version=\"1.0\"?>\n<MPD></MPD>";
+        for (mime, body, mode) in [
+            ("application/dash+xml", "mpd".to_string(), ProbeMode::Speed),
+            ("text/plain", mpd.to_string(), ProbeMode::Speed),
+            ("text/html", mpd.to_string(), ProbeMode::Speed),
+            ("text/plain", mpd.to_string(), ProbeMode::Reachability),
+            ("text/html", mpd.to_string(), ProbeMode::Reachability),
+        ] {
+            let url = serve_once("/dash", mime, body, "200 OK").await;
+            let out = probe(
+                &reqwest::Client::new(),
+                &url,
+                &[],
+                mode,
+                None,
+                &ProbeLimits::for_test(),
+                &ProbeGates::unlimited(),
+            )
+            .await;
+            assert!(out.measurement.reachable, "{mime} {mode:?} 应可达");
+            if mode == ProbeMode::Speed {
+                assert!(out.measurement.probe_error, "{mime} 应判探测错误");
+            } else {
+                assert!(!out.measurement.probe_error, "连通档不判探测错误");
+                assert!(out.measurement.error.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1491,7 +2375,7 @@ high/index.m3u8\n";
                     // 发送响应头与部分正文后停顿，触发读取超时。
                     let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
                     let _ = socket.write_all(header.as_bytes()).await;
-                    let _ = socket.write_all(&vec![0x47u8; 8192]).await;
+                    let _ = socket.write_all(&binary_sample(8192)).await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
@@ -1518,6 +2402,284 @@ high/index.m3u8\n";
             out.measurement.speed_mib.is_some(),
             "超时前读到的字节必须计入速率"
         );
+    }
+
+    #[tokio::test]
+    async fn hls_sampling_stops_at_sample_duration() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&binary_sample(8192)).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        });
+        let limits = ProbeLimits {
+            timeout: Duration::from_secs(5),
+            speed_timeout: Duration::from_secs(5),
+            max_sample_secs: 0.2,
+            ..ProbeLimits::for_test()
+        };
+        let started = Instant::now();
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(out.measurement.speed_mib.is_some());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "采样时长必须是硬上限，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn continuous_stream_stops_at_sample_duration() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&binary_sample(8192)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let limits = ProbeLimits {
+            timeout: Duration::from_secs(5),
+            speed_timeout: Duration::from_secs(5),
+            max_sample_secs: 0.2,
+            ..ProbeLimits::for_test()
+        };
+        let started = Instant::now();
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.ts"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(out.measurement.speed_mib.is_some());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "采样时长必须是硬上限，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_mode_skips_ffprobe_after_channel_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("tvb-ffprobe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let marker = dir.join("ran");
+        let script = write_script(
+            &dir,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\ntouch '{}'\nprintf '{{\"streams\":[{{\"codec_type\":\"video\",\"width\":1280,\"height\":720}}]}}'\n",
+                marker.display()
+            )
+            .as_bytes(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&binary_sample(8192)).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
+            }
+        });
+        let limits = ProbeLimits {
+            timeout: Duration::from_millis(250),
+            speed_timeout: Duration::from_secs(2),
+            max_sample_secs: 5.0,
+            ffprobe: true,
+            ffprobe_ready: true,
+            ffprobe_path: script,
+            ..ProbeLimits::for_test()
+        };
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Full,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(out.measurement.speed_mib.is_some(), "测速结果必须保留");
+        assert!(out.measurement.width.is_none());
+        assert!(out.measurement.height.is_none());
+        assert!(out.ffprobe_skipped, "总时长用尽时必须跳过 ffprobe");
+        assert!(!marker.exists(), "总时长用尽后不得启动 ffprobe");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn probe_marks_html_segments_unreachable() {
+        let html = b"<!DOCTYPE html><html><body>Loading</body></html>".to_vec();
+        let cases = [
+            ("text/html; charset=UTF-8", html.clone()),
+            ("application/octet-stream", html),
+            ("text/plain; charset=UTF-8", b"sign error".to_vec()),
+            ("application/octet-stream", b"sign error".to_vec()),
+        ];
+        for (mime, payload) in cases {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mime = mime.to_string();
+            let segment_mime = mime.clone();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let (content_type, payload): (&str, Vec<u8>) =
+                        if request.starts_with("GET /live.m3u8 ") {
+                            (
+                                "application/vnd.apple.mpegurl",
+                                b"#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n".to_vec(),
+                            )
+                        } else {
+                            (segment_mime.as_str(), payload.clone())
+                        };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                }
+            });
+            let out = probe(
+                &reqwest::Client::new(),
+                &format!("http://{addr}/live.m3u8"),
+                &[],
+                ProbeMode::Speed,
+                None,
+                &ProbeLimits::for_test(),
+                &ProbeGates::unlimited(),
+            )
+            .await;
+            assert!(!out.measurement.reachable, "{mime} 应判不可达");
+            assert!(!out.measurement.probe_error);
+            assert_eq!(out.measurement.error.as_deref(), Some("切片全部失败"));
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_marks_split_html_segments_unreachable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.starts_with("GET /live.m3u8 ") {
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else {
+                    let payload = b"<!DOCTYPE html><html><body>Loading</body></html>";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload[..10]).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = socket.write_all(&payload[10..]).await;
+                }
+            }
+        });
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable, "跨分片 HTML 应判不可达");
+        assert!(!out.measurement.probe_error);
+        assert_eq!(out.measurement.error.as_deref(), Some("切片全部失败"));
     }
 
     #[tokio::test]
@@ -1567,8 +2729,95 @@ high/index.m3u8\n";
     }
 
     #[tokio::test]
+    async fn playlist_mode_rejects_binary_non_hls_stream() {
+        let url = serve_once("/live.ts", "video/mp2t", binary_sample(4096), "200 OK").await;
+        let out = probe(
+            &reqwest::Client::new(),
+            &url,
+            &[],
+            ProbeMode::Playlist,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(!out.measurement.reachable, "非 HLS 二进制流不得判可达");
+        assert!(!out.measurement.probe_error);
+        assert_eq!(
+            out.measurement.error.as_deref(),
+            Some("响应不是有效 HLS 清单")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reachability_rejects_text_error_pages() {
+        for (path, mime, body, expected) in [
+            (
+                "/live",
+                "text/html; charset=UTF-8",
+                "<!DOCTYPE html><html><body>Loading</body></html>",
+                "响应不是有效流媒体",
+            ),
+            (
+                "/live",
+                "application/octet-stream",
+                "{\"error\":\"sign error\"}",
+                "响应不是有效流媒体",
+            ),
+            (
+                "/live.m3u8",
+                "application/vnd.apple.mpegurl",
+                "<!DOCTYPE html><html><body>Loading</body></html>",
+                "响应不是有效 HLS 清单",
+            ),
+            (
+                "/live.mpd",
+                "text/html; charset=UTF-8",
+                "<!DOCTYPE html><html><body>Loading</body></html>",
+                "响应不是有效流媒体",
+            ),
+        ] {
+            let url = serve_once(path, mime, body.to_string(), "200 OK").await;
+            let client = reqwest::Client::new();
+            let out = probe(
+                &client,
+                &url,
+                &[],
+                ProbeMode::Reachability,
+                None,
+                &ProbeLimits::for_test(),
+                &ProbeGates::unlimited(),
+            )
+            .await;
+            assert!(!out.measurement.reachable, "{mime} 应判不可达");
+            assert!(!out.measurement.probe_error);
+            assert_eq!(out.measurement.error.as_deref(), Some(expected));
+        }
+
+        let url = serve_once("/live", "video/mp2t", binary_sample(64 * 1024), "200 OK").await;
+        let out = probe(
+            &reqwest::Client::new(),
+            &url,
+            &[],
+            ProbeMode::Reachability,
+            None,
+            &ProbeLimits::for_test(),
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        assert!(!out.measurement.probe_error);
+    }
+
+    #[tokio::test]
     async fn probe_reachability_checks_dash_http_status() {
-        let url = serve_once("/live.mpd", "application/dash+xml", "mpd".into(), "200 OK").await;
+        let url = serve_once(
+            "/live.mpd",
+            "application/dash+xml",
+            "<MPD></MPD>".to_string(),
+            "200 OK",
+        )
+        .await;
         let client = reqwest::Client::new();
         let out = probe(
             &client,

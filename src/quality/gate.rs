@@ -1200,6 +1200,7 @@ async fn probe_with_tls_fallback(
     mode: ProbeMode,
     gates: &ProbeGates,
 ) -> ProbeOutput {
+    let started = Instant::now();
     let client = state.probe_client_for_candidate(prepared.proxy.as_ref());
     let output = probe(
         &client,
@@ -1214,19 +1215,25 @@ async fn probe_with_tls_fallback(
     if !output.tls_error {
         return output;
     }
+    let remaining = prepared.limits.timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return output;
+    }
     let relaxed = state.probe_client_relaxed_for_candidate(prepared.proxy.as_ref());
     tracing::debug!(
         source = "quality",
         url = %prepared.probe_url,
         "探测遇到 TLS 证书错误，放宽证书校验重试"
     );
+    let mut retry_limits = prepared.limits.clone();
+    retry_limits.timeout = remaining;
     probe(
         &relaxed,
         &prepared.probe_url,
         &prepared.headers,
         mode,
         candidate.rules.max_resolution_px,
-        &prepared.limits,
+        &retry_limits,
         gates,
     )
     .await
