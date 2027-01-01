@@ -609,17 +609,22 @@ sudo TV_BUDDY_VERSION=v2026.0.0 tv-buddy update    # 固定版本
 ### 本地构建
 
 ```bash
+# 首次克隆后启用提交前格式检查
+scripts/install-hooks.sh
+
 # 1) 前端（Vite + React + TS → frontend/dist）
 scripts/build-frontend.sh
 
-# 2) 后端（Rust）
-cargo build --release
+# 2) 后端（Rust）：先自动运行 cargo fmt --all，再构建
+scripts/build.sh --release
 
 # 3) 运行
 target/release/tv-buddy ./tv-buddy.db
 ```
 
 数据库路径要写成路径形式（如 `./tv-buddy.db`）。裸词按未知子命令拒绝，避免误在当前目录建库。
+
+直接运行 `cargo build` 不会自动格式化。请优先使用 `scripts/build.sh`；启用 git hooks 后，提交含 Rust 改动的变更前会校验格式。
 
 ### 交叉编译静态二进制
 
@@ -654,8 +659,8 @@ git push origin v2026.4.0
 
 ```bash
 cargo test                 # 单元测试与契约测试
-cargo clippy -- -D warnings
-cargo fmt --check
+cargo clippy --all-targets
+cargo fmt --all --check
 ```
 
 端到端冒烟脚本按功能拆分，每个脚本自起真实服务与伪上游：

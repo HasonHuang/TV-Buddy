@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# 提交前检查 Rust 格式。只检查暂存的 Rust 改动。
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+if ! git diff --cached --name-only --diff-filter=ACM | grep -qE '\.rs$'; then
+  exit 0
+fi
+
+if ! cargo fmt --all --check; then
+  echo "Rust 格式不符合 rustfmt。请先运行：cargo fmt --all" >&2
+  exit 1
+fi
