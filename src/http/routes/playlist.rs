@@ -165,8 +165,6 @@ pub async fn create_source(
     Ok(Json(json!({ "ok": true, "source": source })))
 }
 
-/// `PUT /api/panel/playlist/sources/:id`——保存一个源。
-///
 /// `GET /api/panel/playlist/profile/export`——导出订阅源配置档案。
 pub async fn export_profile(
     PanelAuth(_): PanelAuth,
@@ -279,7 +277,7 @@ pub async fn import_profile(
                         ..
                     } => {
                         let effects =
-                            replace_source_with_effects(config, id, source.clone(), *keep_content);
+                            replace_source_with_effects(config, id, source.clone(), *keep_content)?;
                         delete_keys.extend(effects.delete_keys);
                         forget_channels.extend(effects.forget_channels);
                         detached += effects.detached;
@@ -372,7 +370,7 @@ fn replace_source_with_effects(
     id: &str,
     source: PlaylistSource,
     keep_content: bool,
-) -> SourceEffects {
+) -> anyhow::Result<SourceEffects> {
     let existing_mode = config
         .playlist
         .sources
@@ -413,11 +411,7 @@ fn replace_source_with_effects(
         .iter_mut()
         .find(|item| item.id == id)
     else {
-        return SourceEffects {
-            delete_keys,
-            forget_channels: Vec::new(),
-            detached: 0,
-        };
+        anyhow::bail!("订阅源不存在: {id}");
     };
     *slot = source;
     let mut forget_channels = Vec::new();
@@ -442,13 +436,15 @@ fn replace_source_with_effects(
     } else {
         0
     };
-    SourceEffects {
+    Ok(SourceEffects {
         delete_keys,
         forget_channels,
         detached,
-    }
+    })
 }
 
+/// `PUT /api/panel/playlist/sources/:id`——保存一个源。
+///
 /// `?keep_content=1` 保留为手工；`0` 一并删除。源不再托管且已有内容时，
 /// 缺少该参数返回 `409`，`code=content_exists`。
 pub async fn update_source(
@@ -504,7 +500,7 @@ pub async fn update_source(
     let keep_content = keep != Some(false);
     state
         .mutate_admission_full(&[], |config| {
-            let effects = replace_source_with_effects(config, &id, source.clone(), keep_content);
+            let effects = replace_source_with_effects(config, &id, source.clone(), keep_content)?;
             detached = effects.detached;
             forget_channels = effects.forget_channels;
             Ok((Vec::new(), effects.delete_keys))
@@ -1254,6 +1250,19 @@ mod tests {
             "already"
         );
         assert_eq!(preview_row_status(false, true, true, false, false), "move");
+    }
+
+    #[test]
+    fn replace_source_missing_returns_error() {
+        let mut config = Config::default();
+        let source = PlaylistSource {
+            id: "missing".into(),
+            name: "源".into(),
+            url: "http://up/a.m3u".into(),
+            ..PlaylistSource::default()
+        };
+        let result = replace_source_with_effects(&mut config, "missing", source, true);
+        assert!(result.is_err(), "缺少源时不能静默成功");
     }
 }
 
