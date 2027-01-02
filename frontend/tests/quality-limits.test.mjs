@@ -7,38 +7,56 @@ import {
   qualityLimitAdvice,
 } from '../src/quality-limits.js';
 
-test('测速筛查预设满足 10 秒单频道检测时长', () => {
+test('测速筛查预设满足 20 秒单频道检测时长', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'speed',
-    timeoutSecs: 10,
-    speedTimeoutSecs: 8,
-    sampleSecs: 2.5,
-    sampleSegments: 2,
+    timeoutSecs: 20,
+    speedTimeoutSecs: 10,
+    sampleSecs: 5,
+    sampleSegments: 3,
     sampleBytesKb: 8192,
     ffprobe: false,
     ffprobeTimeoutSecs: 5,
   });
-  assert.equal(advice.suggestedSpeedTimeoutSecs, 8);
-  assert.equal(advice.suggestedChannelTimeoutSecs, 10);
-  assert.equal(advice.maxHlsBytesKb, 16384);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 10);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 20);
+  assert.equal(advice.maxHlsBytesKb, 24576);
   assert.equal(advice.hasWarning, false);
   assert.equal(advice.canApply, false);
 });
 
-test('精准测速预设满足 15 秒单频道检测时长', () => {
+test('均衡测速预设满足 23 秒单频道检测时长', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'speed',
-    timeoutSecs: 15,
-    speedTimeoutSecs: 9,
-    sampleSecs: 4,
-    sampleSegments: 2,
+    timeoutSecs: 23,
+    speedTimeoutSecs: 11,
+    sampleSecs: 6,
+    sampleSegments: 3,
     sampleBytesKb: 16384,
     ffprobe: false,
     ffprobeTimeoutSecs: 5,
   });
-  assert.equal(advice.suggestedSpeedTimeoutSecs, 9);
-  assert.equal(advice.suggestedChannelTimeoutSecs, 13);
-  assert.equal(advice.maxHlsBytesKb, 32768);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 23);
+  assert.equal(advice.maxHlsBytesKb, 49152);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
+});
+
+test('精准测速预设满足 29 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'speed',
+    timeoutSecs: 29,
+    speedTimeoutSecs: 13,
+    sampleSecs: 8,
+    sampleSegments: 3,
+    sampleBytesKb: 16384,
+    ffprobe: false,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 13);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 29);
+  assert.equal(advice.maxHlsBytesKb, 49152);
   assert.equal(advice.hasWarning, false);
   assert.equal(advice.canApply, false);
 });
@@ -46,18 +64,56 @@ test('精准测速预设满足 15 秒单频道检测时长', () => {
 test('完整画质预设为 ffprobe 预留超时', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'full',
-    timeoutSecs: 15,
-    speedTimeoutSecs: 8,
-    sampleSecs: 2.5,
-    sampleSegments: 2,
+    timeoutSecs: 25,
+    speedTimeoutSecs: 10,
+    sampleSecs: 5,
+    sampleSegments: 3,
     sampleBytesKb: 8192,
     ffprobe: true,
     ffprobeTimeoutSecs: 5,
   });
   assert.equal(advice.ffprobeReserveSecs, 5);
-  assert.equal(advice.suggestedSpeedTimeoutSecs, 8);
-  assert.equal(advice.suggestedChannelTimeoutSecs, 15);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 10);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 25);
   assert.equal(advice.hasWarning, false);
+});
+
+test('完整画质均衡测速预设满足 28 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'full',
+    timeoutSecs: 28,
+    speedTimeoutSecs: 11,
+    sampleSecs: 6,
+    sampleSegments: 3,
+    sampleBytesKb: 16384,
+    ffprobe: true,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.ffprobeReserveSecs, 5);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 28);
+  assert.equal(advice.maxHlsBytesKb, 49152);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
+});
+
+test('完整画质精准测速预设满足 34 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'full',
+    timeoutSecs: 34,
+    speedTimeoutSecs: 13,
+    sampleSecs: 8,
+    sampleSegments: 3,
+    sampleBytesKb: 16384,
+    ffprobe: true,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.ffprobeReserveSecs, 5);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 13);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 34);
+  assert.equal(advice.maxHlsBytesKb, 49152);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
 });
 
 test('单频道检测时长不足时给出建议值和可缩短的采样时长', () => {
