@@ -2137,6 +2137,20 @@ button.chip.danger-text:hover:not(:disabled) {
   min-width: 0;
 }
 
+.quality-speed-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.quality-speed-recommend {
+  font-size: 11px;
+  color: var(--text2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 @container (max-width: 560px) {
   .quality-speed-table thead {
     display: none;

@@ -34,6 +34,12 @@ import { Icon } from './icons';
 import { sha256Hex } from './sha256';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import {
+  CUSTOM_RESOLUTION,
+  PRESET_RESOLUTION_VALUES,
+  RESOLUTION_OPTIONS,
+  recommendedMinSpeed,
+} from './quality-resolution.js';
+import {
   appliedLimitValues,
   formatSampleSize,
   QUALITY_LIMIT_MAX_SECS,
@@ -599,21 +605,6 @@ function asText(root: Cfg, path: string): string {
 function asBool(root: Cfg, path: string): boolean {
   return getPath(root, path) === true;
 }
-
-const RESOLUTION_PRESETS = [
-  { value: '640x360', label: '640x360（360p）' },
-  { value: '854x480', label: '854x480（480p）' },
-  { value: '1280x720', label: '1280x720（720p）' },
-  { value: '1920x1080', label: '1920x1080（1080p）' },
-  { value: '2560x1440', label: '2560x1440（1440p）' },
-  { value: '3840x2160', label: '3840x2160（4K）' },
-];
-const CUSTOM_RESOLUTION = '__custom__';
-const RESOLUTION_OPTIONS = [
-  ...RESOLUTION_PRESETS,
-  { value: CUSTOM_RESOLUTION, label: '自定义' },
-];
-const PRESET_RESOLUTION_VALUES = new Set(RESOLUTION_PRESETS.map((item) => item.value));
 
 type SpeedRow = { resolution: string; speed: string; custom: boolean };
 
@@ -2461,8 +2452,11 @@ function RulesTab({
                 </tr>
               </thead>
               <tbody>
-                {speedRows.map((row, index) => (
-                  <tr key={index}>
+                {speedRows.map((row, index) => {
+                  const recommended = recommendedMinSpeed(row.resolution);
+                  const recommendId = `quality-speed-recommend-${index}`;
+                  return (
+                    <tr key={index}>
                     <td data-label="分辨率">
                       <div className="quality-resolution-cell">
                         <Select
@@ -2506,22 +2500,34 @@ function RulesTab({
                       </div>
                     </td>
                     <td data-label="最低速率 (MiB/s)">
-                      <input
-                        aria-label={`第 ${index + 1} 行最低速率`}
-                        type="number"
-                        min={0}
-                        step={0.1}
-                        value={row.speed}
-                        placeholder="MiB/s"
-                        onChange={(event) => {
-                          const next = speedRows.map((item, itemIndex) =>
-                            itemIndex === index
-                              ? { ...item, speed: event.target.value }
-                              : item,
-                          );
-                          commitSpeedRows(next);
-                        }}
-                      />
+                      <div className="quality-speed-cell">
+                        <input
+                          aria-label={`第 ${index + 1} 行最低速率`}
+                          aria-describedby={recommended !== null ? recommendId : undefined}
+                          type="number"
+                          min={0}
+                          step={0.1}
+                          value={row.speed}
+                          placeholder="MiB/s"
+                          onChange={(event) => {
+                            const next = speedRows.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, speed: event.target.value }
+                                : item,
+                            );
+                            commitSpeedRows(next);
+                          }}
+                        />
+                        {recommended !== null ? (
+                          <span
+                            id={recommendId}
+                            className="quality-speed-recommend"
+                            title="按常见直播码率与余量估算，可按来源调整"
+                          >
+                            推荐 {recommended} MiB/s
+                          </span>
+                        ) : null}
+                      </div>
                     </td>
                     <td>
                       <button
@@ -2536,8 +2542,9 @@ function RulesTab({
                         删除
                       </button>
                     </td>
-                  </tr>
-                ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
             <button
