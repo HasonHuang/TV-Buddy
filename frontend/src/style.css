@@ -2130,6 +2130,13 @@ button.chip.danger-text:hover:not(:disabled) {
   min-width: 0;
 }
 
+.quality-resolution-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
 @container (max-width: 560px) {
   .quality-speed-table thead {
     display: none;

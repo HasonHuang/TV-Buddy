@@ -600,7 +600,22 @@ function asBool(root: Cfg, path: string): boolean {
   return getPath(root, path) === true;
 }
 
-type SpeedRow = { resolution: string; speed: string };
+const RESOLUTION_PRESETS = [
+  { value: '640x360', label: '640x360（360p）' },
+  { value: '854x480', label: '854x480（480p）' },
+  { value: '1280x720', label: '1280x720（720p）' },
+  { value: '1920x1080', label: '1920x1080（1080p）' },
+  { value: '2560x1440', label: '2560x1440（1440p）' },
+  { value: '3840x2160', label: '3840x2160（4K）' },
+];
+const CUSTOM_RESOLUTION = '__custom__';
+const RESOLUTION_OPTIONS = [
+  ...RESOLUTION_PRESETS,
+  { value: CUSTOM_RESOLUTION, label: '自定义' },
+];
+const PRESET_RESOLUTION_VALUES = new Set(RESOLUTION_PRESETS.map((item) => item.value));
+
+type SpeedRow = { resolution: string; speed: string; custom: boolean };
 
 function readSpeedRows(root: Cfg): SpeedRow[] {
   const value = getPath(root, 'quality.rules.resolution_speed_map');
@@ -608,6 +623,7 @@ function readSpeedRows(root: Cfg): SpeedRow[] {
   return Object.entries(value as Cfg).map(([resolution, speed]) => ({
     resolution,
     speed: speed === null || speed === undefined ? '' : String(speed),
+    custom: !PRESET_RESOLUTION_VALUES.has(resolution),
   }));
 }
 
@@ -2433,7 +2449,7 @@ function RulesTab({
           <Field
             label="分辨率速率要求"
             tip="按实际分辨率取不超过它的最高档。表未命中或分辨率未知时用兜底速率。"
-            hint="按实际分辨率取不超过它的最高档；未命中时用兜底速率；空行不保存"
+            hint="可选常见分辨率或自定义 WxH；未命中时用兜底速率；空行不保存"
             className="quality-field-wide"
           >
             <table className="quality-speed-table">
@@ -2448,19 +2464,46 @@ function RulesTab({
                 {speedRows.map((row, index) => (
                   <tr key={index}>
                     <td data-label="分辨率">
-                      <input
-                        aria-label={`第 ${index + 1} 行分辨率`}
-                        value={row.resolution}
-                        placeholder="1280x720"
-                        onChange={(event) => {
-                          const next = speedRows.map((item, itemIndex) =>
-                            itemIndex === index
-                              ? { ...item, resolution: event.target.value }
-                              : item,
-                          );
-                          commitSpeedRows(next);
-                        }}
-                      />
+                      <div className="quality-resolution-cell">
+                        <Select
+                          ariaLabel={`第 ${index + 1} 行分辨率`}
+                          value={row.custom ? CUSTOM_RESOLUTION : row.resolution}
+                          options={RESOLUTION_OPTIONS}
+                          placeholder="选择分辨率"
+                          onChange={(next) => {
+                            const custom = next === CUSTOM_RESOLUTION;
+                            const nextRows = speedRows.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? {
+                                    ...item,
+                                    custom,
+                                    resolution: custom ? '' : next,
+                                  }
+                                : item,
+                            );
+                            commitSpeedRows(nextRows);
+                          }}
+                        />
+                        {row.custom ? (
+                          <input
+                            aria-label={`第 ${index + 1} 行自定义分辨率`}
+                            value={row.resolution}
+                            placeholder="如 1600x900"
+                            autoFocus={row.resolution === ''}
+                            onChange={(event) => {
+                              const nextRows = speedRows.map((item, itemIndex) =>
+                                itemIndex === index
+                                  ? {
+                                      ...item,
+                                      resolution: event.target.value.replace(/[×X]/g, 'x'),
+                                    }
+                                  : item,
+                              );
+                              commitSpeedRows(nextRows);
+                            }}
+                          />
+                        ) : null}
+                      </div>
                     </td>
                     <td data-label="最低速率 (MiB/s)">
                       <input
@@ -2500,7 +2543,9 @@ function RulesTab({
             <button
               type="button"
               className="ghost"
-              onClick={() => commitSpeedRows([...speedRows, { resolution: '', speed: '1' }])}
+              onClick={() =>
+                commitSpeedRows([...speedRows, { resolution: '', speed: '1', custom: false }])
+              }
             >
               添加分辨率
             </button>
