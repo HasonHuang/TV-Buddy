@@ -1538,8 +1538,8 @@ mod tests {
         assert_eq!(
             host_cache_key(&base, &prepared).expect("Host key").as_str(),
             concat!(
-                "206c36a8", "4cc7425b", "4ff64b48", "1c5aecb7", "5e9977d9", "e011bcb0", "a9c51cfe",
-                "0254cdaa"
+                "b76b41ea", "0e28a129", "eeda67ca", "6edbdc56", "1ec99535", "b4e6f7a2", "7f2b93b9",
+                "db41fb5a"
             )
         );
     }

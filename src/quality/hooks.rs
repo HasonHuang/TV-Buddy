@@ -2082,7 +2082,7 @@ mod tests {
             if scenario == "rules" {
                 new.quality.rules.min_speed_mib = 2.5;
             } else {
-                new.quality.timeout_secs = 20;
+                new.quality.timeout_secs = 25;
             }
 
             let effects = fixture.apply(&old, &mut new, ConfigWriteMode::Edit, NOW);

@@ -187,9 +187,10 @@ fn parse_stream_inf(attrs: &str) -> (u64, Option<u16>, Option<u16>) {
     (bandwidth, width, height)
 }
 
-/// 解析媒体清单中的切片地址。跳过最后一个切片，避免取到未写完的切片。
+/// 解析媒体清单中的切片地址。保留最后 `limit` 个，包含最新切片。
 ///
-/// 只保留末尾 `limit + 1` 个地址，避免长清单占用过多内存。
+/// 播放器会立即请求最新切片。测速采样也包含它，结果才贴近播放体验。
+/// 只保留末尾 `limit` 个地址，避免长清单占用过多内存。
 pub fn parse_media_segments(body: &str, base: &str, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
@@ -206,12 +207,9 @@ pub fn parse_media_segments(body: &str, base: &str, limit: usize) -> Vec<String>
             continue;
         };
         urls.push_back(url.to_string());
-        if urls.len() > limit.saturating_add(1) {
+        if urls.len() > limit {
             urls.pop_front();
         }
-    }
-    if urls.len() > 1 {
-        urls.pop_back();
     }
     urls.into_iter().collect()
 }
@@ -1126,7 +1124,9 @@ pub async fn probe(
     drop(body);
     measurement.width = variant_width;
     measurement.height = variant_height;
-    let segments = parse_media_segments(&media_body, &media_url, limits.sample_segments);
+    let mut segments = parse_media_segments(&media_body, &media_url, limits.sample_segments);
+    // 最新切片优先。播放器会立即请求最新切片，先测它能反映首播等待。
+    segments.reverse();
     if segments.is_empty() {
         measurement.reachable = false;
         measurement.error = Some("媒体清单没有可用切片".to_string());
@@ -1469,15 +1469,80 @@ high/index.m3u8\n";
     }
 
     #[test]
-    fn media_segments_are_absolutized_and_skip_last() {
+    fn media_segments_are_absolutized_and_keep_newest() {
         let body = "#EXTM3U\n#EXTINF:4,\nseg1.ts\n#EXTINF:4,\nseg2.ts\n#EXTINF:4,\nseg3.ts\n";
         let urls = parse_media_segments(body, "http://example.com/live/index.m3u8", 2);
         assert_eq!(
             urls,
             vec![
-                "http://example.com/live/seg1.ts".to_string(),
                 "http://example.com/live/seg2.ts".to_string(),
+                "http://example.com/live/seg3.ts".to_string(),
             ]
+        );
+        let urls = parse_media_segments(body, "http://example.com/live/index.m3u8", 4);
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[2], "http://example.com/live/seg3.ts");
+    }
+
+    #[tokio::test]
+    async fn probe_samples_newest_segment_first() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = order.clone();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                if path == "/live.m3u8" {
+                    let payload =
+                        "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n#EXTINF:1,\nseg3.ts\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                } else {
+                    seen.lock().unwrap().push(path);
+                    let payload = binary_sample(4096);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                }
+            }
+        });
+        let limits = ProbeLimits {
+            sample_segments: 2,
+            ..ProbeLimits::for_test()
+        };
+        let out = probe(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/live.m3u8"),
+            &[],
+            ProbeMode::Speed,
+            None,
+            &limits,
+            &ProbeGates::unlimited(),
+        )
+        .await;
+        assert!(out.measurement.reachable, "{:?}", out.measurement.error);
+        let requested = order.lock().unwrap().clone();
+        assert_eq!(
+            requested,
+            vec!["/seg3.ts".to_string(), "/seg2.ts".to_string()]
         );
     }
 
@@ -2130,7 +2195,9 @@ high/index.m3u8\n";
                             "application/vnd.apple.mpegurl",
                             b"#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n".to_vec(),
                         ),
-                        "/real/seg1.ts" => ("200 OK", None, "video/mp2t", binary_sample(512)),
+                        "/real/seg1.ts" | "/real/seg2.ts" => {
+                            ("200 OK", None, "video/mp2t", binary_sample(512))
+                        }
                         _ => ("404 Not Found", None, "text/plain", Vec::new()),
                     };
                 let location = location
@@ -2420,7 +2487,7 @@ high/index.m3u8\n";
                 let read = socket.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]);
                 if request.starts_with("GET /live.m3u8 ") {
-                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+                    let payload = "#EXTM3U\n#EXTINF:1,\nseg1.ts\n";
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()

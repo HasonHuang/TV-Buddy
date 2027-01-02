@@ -143,43 +143,43 @@ const QUALITY_PRESETS: QualityPreset[] = [
   {
     id: 'speed',
     label: '测速筛查',
-    desc: '下载样本并测速。顺序采样 2 个切片，每段最多 2.5 秒。按速率筛选频道时使用。',
+    desc: '下载样本并测速。从最新切片开始顺序采样 3 个切片，每段最多 4 秒。按速率筛选频道时使用。',
     values: presetValues({
       'quality.probe_mode': 'speed',
-      'quality.timeout_secs': 10,
-      'quality.speed_timeout_secs': 8,
+      'quality.timeout_secs': 17,
+      'quality.speed_timeout_secs': 9,
       'quality.concurrency': 4,
       'quality.sample_bytes_kb': 8192,
-      'quality.sample_secs': 2.5,
-      'quality.sample_segments': 2,
+      'quality.sample_secs': 4,
+      'quality.sample_segments': 3,
     }),
   },
   {
     id: 'accurate-speed',
     label: '精准测速',
-    desc: '顺序采样 2 个切片，每段最多 4 秒。单段读取更长，减少首包与突发影响。适合需要准确速率的场景。',
+    desc: '从最新切片开始顺序采样 3 个切片，每段最多 5 秒。字节上限更高，单段读取更长，减少首包与突发影响。适合需要准确速率的场景。',
     values: presetValues({
       'quality.probe_mode': 'speed',
-      'quality.timeout_secs': 15,
-      'quality.speed_timeout_secs': 9,
+      'quality.timeout_secs': 20,
+      'quality.speed_timeout_secs': 10,
       'quality.concurrency': 3,
       'quality.sample_bytes_kb': 16384,
-      'quality.sample_secs': 4,
-      'quality.sample_segments': 2,
+      'quality.sample_secs': 5,
+      'quality.sample_segments': 3,
     }),
   },
   {
     id: 'full',
     label: '完整画质',
-    desc: '先测速，再用 ffprobe 识别分辨率。顺序采样 2 个切片，每段最多 2.5 秒。',
+    desc: '先测速，再用 ffprobe 识别分辨率。从最新切片开始顺序采样 3 个切片，每段最多 5 秒。',
     values: presetValues({
       'quality.probe_mode': 'full',
-      'quality.timeout_secs': 15,
-      'quality.speed_timeout_secs': 8,
+      'quality.timeout_secs': 25,
+      'quality.speed_timeout_secs': 10,
       'quality.concurrency': 3,
       'quality.sample_bytes_kb': 8192,
-      'quality.sample_secs': 2.5,
-      'quality.sample_segments': 2,
+      'quality.sample_secs': 5,
+      'quality.sample_segments': 3,
       'quality.ffprobe': true,
       'quality.probe_concurrency': 1,
       'quality.max_ffprobe_per_run': 0,
@@ -192,10 +192,10 @@ const QUALITY_PRESETS: QualityPreset[] = [
     values: presetValues({
       'quality.probe_mode': 'speed',
       'quality.timeout_secs': 10,
-      'quality.speed_timeout_secs': 7,
+      'quality.speed_timeout_secs': 10,
       'quality.concurrency': 6,
       'quality.sample_bytes_kb': 1024,
-      'quality.sample_secs': 1.5,
+      'quality.sample_secs': 5,
       'quality.sample_segments': 1,
       'quality.budget_mb_per_run': 512,
       'quality.gate_time_budget_secs': 1800,
@@ -2081,7 +2081,7 @@ function RulesTab({
           </Field>
           <Field
             label="测速采样分段"
-            tip="HLS 每次测速顺序采样的切片数。清单最后一个切片不采样。段数越多，越能平均切片之间的波动。每段都会增加一次首包等待，总耗时也随之增加。连续流不使用该值。"
+            tip="HLS 每次测速采样的切片数。采样从最新切片开始，按从新到旧顺序下载。段数越多，越能平均切片之间的波动。每段都会增加一次首包等待，总耗时也随之增加。连续流不使用该值。"
             hint="1–8；仅测速档与完整档生效"
           >
             <NumberInput
