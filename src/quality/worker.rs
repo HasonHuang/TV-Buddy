@@ -774,7 +774,21 @@ impl TaskRunner for RealTaskRunner {
                     .collect()
             })
             .unwrap_or_default();
-        let mut report = crate::quality::commit::commit_parent(&state, run_id, now).await;
+        let commit = crate::quality::commit::commit_parent_outcome(&state, run_id, now).await;
+        let mut report = commit.report;
+        if !commit.stale_sources.is_empty() {
+            if queue.retry_stale_children(run_id, &commit.stale_sources, now) {
+                for source_id in &commit.stale_sources {
+                    state.sources.set_gate_phase(source_id, "queued", now);
+                }
+                tracing::info!(
+                    run_id = %run_id,
+                    sources = ?commit.stale_sources,
+                    "检测期间源已更新，重新检查变化的源"
+                );
+            }
+            return;
+        }
         if let Some(before) = parent_before {
             report.stats.bytes = report.stats.bytes.saturating_add(before.stats.bytes);
         }
@@ -788,7 +802,14 @@ impl TaskRunner for RealTaskRunner {
             _ => false,
         };
         if finished {
-            write_parent_meta(&state, run_id, parent_kind, &report.stats, now);
+            write_parent_meta(
+                &state,
+                run_id,
+                parent_kind,
+                &report.stats,
+                report.note.as_deref(),
+                now,
+            );
         } else {
             return;
         }
@@ -810,9 +831,10 @@ fn write_parent_meta(
     run_id: &str,
     kind: Option<ParentKind>,
     stats: &TaskStats,
+    note: Option<&str>,
     now: i64,
 ) {
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "tested": stats.tested,
         "admitted": stats.admitted,
         "removed": stats.removed,
@@ -824,6 +846,11 @@ fn write_parent_meta(
         "host_reused": stats.host_reused,
         "bytes": stats.bytes,
     });
+    if let Some(note) = note {
+        if let Some(object) = summary.as_object_mut() {
+            object.insert("note".into(), serde_json::json!(note));
+        }
+    }
     match kind {
         Some(ParentKind::Periodic) => {
             let _ = state
@@ -5434,6 +5461,100 @@ http://up/new.m3u8\n";
                 ffprobe_skipped: false,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stale_source_two_source_parent_retries_and_commits_both_sources() {
+        let fixture = DetectFixture::new(two_source_detect_config());
+        seed_two_source_detect(&fixture);
+        install_prober(&fixture, Arc::new(FakeProber::new()));
+        let queue = fixture.state.quality_queue.clone();
+        let run_id = format!("run-stale-{}", uuid::Uuid::new_v4());
+        queue.register_parent(
+            periodic_parent(&run_id, crate::quality::state::RunScope::All, fixture.now),
+            two_source_slots(),
+            fixture.now,
+        );
+        let mut ready = None;
+        for _ in 0..2 {
+            let dispatched = queue.try_dispatch(fixture.now).expect("检测任务");
+            assert_eq!(dispatched.task.kind, TaskKind::Detect);
+            let report = execute_task(&fixture.state, dispatched).await;
+            assert!(report.samples.iter().all(|sample| sample.generation == 1));
+            let task_id = report.task_id.clone();
+            let generation = report.generation;
+            let finished = queue.finish(&task_id, generation, report, fixture.now);
+            if finished.parent_ready.is_some() {
+                ready = Some(finished);
+                break;
+            }
+        }
+        let outcome = ready.expect("父运行就绪");
+        assert_eq!(outcome.parent_ready.as_deref(), Some(run_id.as_str()));
+        fixture
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE quality_source_state SET generation = 2 WHERE source_id = 's2'",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE quality_pending SET generation = 2, next_due = ?1, state = 'awaiting_probe' WHERE source_id = 's2'",
+                    rusqlite::params![fixture.now + 180],
+                )?;
+                Ok(())
+            })
+            .expect("模拟检测期间同步更新 s2");
+        let runner = RealTaskRunner {
+            state: Arc::downgrade(&fixture.state),
+        };
+        runner.after_finish(&outcome, &queue).await;
+        let snapshot = queue.parent_snapshot(&run_id, fixture.now).expect("父运行");
+        assert_eq!(snapshot.state, ParentState::Active);
+        assert_eq!(fixture.meta("last_run_at"), None);
+        let s2 = snapshot
+            .children
+            .iter()
+            .find(|child| child.slot == SlotKey::Source("s2".into()))
+            .expect("s2 子任务");
+        assert_eq!(s2.state, crate::quality::queue::ChildTaskState::Pending);
+        assert_eq!(s2.retries, 1);
+        assert_eq!(snapshot.stats.tested, 1, "重跑源旧统计必须扣除");
+        assert_eq!(snapshot.stats.real_probes, 1, "重跑源旧统计必须扣除");
+        assert!(fixture.result("sync:s1:k1").is_none());
+        assert!(fixture.result("sync:s2:k2").is_none());
+        let pending_s2 = fixture
+            .state
+            .task_store
+            .pending_for_source("s2")
+            .expect("查询 s2 pending");
+        assert_eq!(pending_s2.len(), 1);
+        assert!(
+            pending_s2[0].next_due <= fixture.now,
+            "重跑前必须释放 pending 到期时间"
+        );
+
+        let dispatched = queue.try_dispatch(fixture.now).expect("重跑 s2 检测");
+        assert_eq!(dispatched.task.slot, SlotKey::Source("s2".into()));
+        let report = execute_task(&fixture.state, dispatched).await;
+        assert!(
+            report.samples.iter().all(|sample| sample.generation == 2),
+            "重跑必须读取新版本"
+        );
+        let task_id = report.task_id.clone();
+        let generation = report.generation;
+        let finished = queue.finish(&task_id, generation, report, fixture.now);
+        assert_eq!(finished.parent_ready.as_deref(), Some(run_id.as_str()));
+        runner.after_finish(&finished, &queue).await;
+        assert_eq!(
+            queue
+                .parent_snapshot(&run_id, fixture.now)
+                .expect("父运行")
+                .state,
+            ParentState::Done
+        );
+        assert!(fixture.result("sync:s1:k1").is_some());
+        assert!(fixture.result("sync:s2:k2").is_some());
+        assert!(fixture.meta("last_run_at").is_some());
     }
 
     #[tokio::test]

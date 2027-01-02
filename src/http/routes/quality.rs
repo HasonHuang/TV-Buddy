@@ -1058,6 +1058,8 @@ mod tests {
                     task_id: None,
                     state: ChildTaskState::Pending,
                     samples: Vec::new(),
+                    retries: 0,
+                    stats: TaskStats::default(),
                 },
             );
         }
@@ -1689,6 +1691,7 @@ mod tests {
                     slot: SlotKey::Source("s1".into()),
                     state: ChildTaskState::Running,
                     task_id: Some("task-1".into()),
+                    retries: 0,
                 },
                 ChildSnapshot {
                     slot: SlotKey::ManualChannel {
@@ -1697,6 +1700,7 @@ mod tests {
                     },
                     state: ChildTaskState::Done,
                     task_id: Some("task-2".into()),
+                    retries: 0,
                 },
             ],
             stats: TaskStats {

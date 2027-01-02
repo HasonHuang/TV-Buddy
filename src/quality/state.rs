@@ -589,6 +589,8 @@ mod tests {
                 task_id: Some("task-1".into()),
                 state: ChildTaskState::Running,
                 samples: Vec::new(),
+                retries: 0,
+                stats: TaskStats::default(),
             },
         );
         state.quality_queue.register_parent(
