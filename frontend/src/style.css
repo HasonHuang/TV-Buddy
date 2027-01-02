@@ -2130,6 +2130,27 @@ button.chip.danger-text:hover:not(:disabled) {
   min-width: 0;
 }
 
+.quality-resolution-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quality-speed-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.quality-speed-recommend {
+  font-size: 11px;
+  color: var(--text2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 @container (max-width: 560px) {
   .quality-speed-table thead {
     display: none;
@@ -4868,6 +4889,31 @@ button.ov-range-btn.active {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* 多选模式下组头的「全选本组频道」复选框。 */
+.group-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text2);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.group-select-all:hover {
+  color: var(--text);
+}
+
+.group-select-all input:disabled {
+  cursor: default;
+}
+
+.group-select-all:has(input:disabled) {
+  color: var(--text3);
+  cursor: default;
 }
 
 /* 频道行。 */

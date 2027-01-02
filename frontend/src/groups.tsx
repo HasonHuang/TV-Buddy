@@ -18,6 +18,7 @@ import {
   runQuality,
 } from './api';
 import { channelQualityDisplay, exemptLayerLabel } from './quality-display-core.js';
+import { deselectGroupChannels, selectGroupChannels } from './group-selection.js';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
@@ -213,6 +214,8 @@ export type ChannelsPage = {
 
 /** 每组每页 200 条频道。 */
 const CHANNEL_PAGE_SIZE = 200;
+/** 全选分组频道时使用的单页上限，与服务端 MAX_LIMIT 一致。 */
+const SELECT_ALL_PAGE_SIZE = 500;
 /** 批量改模式里「不改这一类」的选项值；空串另有含义（频道跟随分组）。 */
 const BATCH_NONE = '__none__';
 /** 展开加载的并发上限。 */
@@ -270,6 +273,71 @@ function channelQueryString(params: ChannelQuery): string {
 
 function fetchChannelPage(params: ChannelQuery): Promise<ChannelsPage> {
   return api<ChannelsPage>('GET', `/channels${channelQueryString(params)}`);
+}
+
+/** 分页读取一个分组的全部频道 id。 */
+async function fetchAllGroupChannelIds(gid: string): Promise<string[]> {
+  const ids = new Set<string>();
+  let offset = 0;
+  for (;;) {
+    const page = await fetchChannelPage({
+      gid,
+      order: 'base',
+      offset,
+      limit: SELECT_ALL_PAGE_SIZE,
+    });
+    for (const item of page.items) ids.add(item.id);
+    offset += page.items.length;
+    if (page.items.length === 0 || offset >= page.total) break;
+  }
+  return Array.from(ids);
+}
+
+/** 分组头的「全选本组频道」复选框。 */
+function GroupChannelSelectAll({
+  name,
+  total,
+  selectedCount,
+  busy,
+  disabled,
+  onChange,
+}: {
+  name: string;
+  total: number;
+  selectedCount: number;
+  busy: boolean;
+  disabled: boolean;
+  onChange: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const allSelected = total > 0 && selectedCount >= total;
+  const partial = selectedCount > 0 && !allSelected;
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = partial;
+  }, [partial]);
+  const title =
+    total <= 0
+      ? '本组没有频道'
+      : busy
+        ? '正在读取本组频道…'
+        : allSelected
+          ? `取消选择本组全部 ${total} 个频道`
+          : partial
+            ? `已选 ${Math.min(selectedCount, total)} / ${total} 个频道；点击全选本组频道`
+            : `选择本组全部 ${total} 个频道`;
+  return (
+    <label className="group-select-all" title={title}>
+      <input
+        ref={ref}
+        type="checkbox"
+        aria-label={`全选分组 ${name} 的频道`}
+        checked={allSelected}
+        disabled={disabled || total <= 0}
+        onChange={onChange}
+      />
+      <span>{busy ? '选择中…' : '全选本组频道'}</span>
+    </label>
+  );
 }
 
 
@@ -803,6 +871,17 @@ export function GroupsPage({
   const [selected, setSelected] = useState<string[]>([]);
   /** 选中的频道。分组单独记录，删除时再合并。 */
   const [selectedChannels, setSelectedChannels] = useState<{ gid: string; cid: string }[]>([]);
+  /** 正在读取全组频道并全选的分组 id。空串表示没有读取。 */
+  const [selectingAllGroup, setSelectingAllGroup] = useState('');
+  const selectAllSeqRef = useRef(0);
+  const selectingAllRef = useRef(false);
+  const selectedCountByGroup = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of selectedChannels) {
+      counts.set(item.gid, (counts.get(item.gid) ?? 0) + 1);
+    }
+    return counts;
+  }, [selectedChannels]);
   /** 已展开的分组 id。默认空数组＝全部分组收起，不写回配置。 */
   const [expanded, setExpanded] = useState<string[]>(readExpandedGroups);
   /** 查询期间临时收起的分组。不持久化。 */
@@ -1733,6 +1812,45 @@ export function GroupsPage({
   const isChannelSelected = (gid: string, cid: string) =>
     selectedChannels.some((item) => item.gid === gid && item.cid === cid);
 
+  /** 取消正在进行的「全选本组频道」读取。 */
+  const cancelSelectAllChannels = () => {
+    selectAllSeqRef.current += 1;
+    selectingAllRef.current = false;
+    setSelectingAllGroup('');
+  };
+
+  /** 全选或取消一个分组的全部频道。未加载的频道按需分页读取。 */
+  const toggleGroupChannels = async (group: GroupSummary) => {
+    const gid = group.id;
+    const total = group.channel_total;
+    if (total <= 0 || selectingAllRef.current) return;
+    const selectedCount = selectedCountByGroup.get(gid) ?? 0;
+    if (selectedCount >= total) {
+      setSelectedChannels((current) => deselectGroupChannels(current, gid));
+      return;
+    }
+    const token = ++selectAllSeqRef.current;
+    selectingAllRef.current = true;
+    setSelectingAllGroup(gid);
+    try {
+      const ids = await fetchAllGroupChannelIds(gid);
+      if (token !== selectAllSeqRef.current) return;
+      setSelectedChannels((current) => selectGroupChannels(current, gid, ids));
+    } catch (error) {
+      if (token !== selectAllSeqRef.current) return;
+      err(
+        `读取分组 ${group.name || gid} 的频道失败：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    } finally {
+      if (token === selectAllSeqRef.current) {
+        selectingAllRef.current = false;
+        setSelectingAllGroup('');
+      }
+    }
+  };
+
   /** 折叠或展开一个分组的频道列表。 */
   const toggleCollapsed = (gid: string) => {
     const toggle = (current: string[]) =>
@@ -1779,6 +1897,7 @@ export function GroupsPage({
         .filter(Boolean)
         .join('、');
       ok(`已删除 ${removed}`);
+      cancelSelectAllChannels();
       setSelected([]);
       setSelectedChannels([]);
       setMulti(false);
@@ -2137,6 +2256,7 @@ export function GroupsPage({
         .join('、');
       ok(`已修改 ${changed} 的工作模式`);
       setBatchMode(null);
+      cancelSelectAllChannels();
       setSelected([]);
       setSelectedChannels([]);
       await reloadAll();
@@ -2205,6 +2325,7 @@ export function GroupsPage({
           title={multi ? '退出批量选择模式' : '进入批量选择模式，可批量改模式、导出或删除'}
           aria-pressed={multi}
           onClick={() => {
+            cancelSelectAllChannels();
             setMulti(!multi);
             setSelected([]);
             setSelectedChannels([]);
@@ -2586,6 +2707,16 @@ export function GroupsPage({
                 ) : null}
               </div>
               <div className="ops">
+                {multi && (
+                  <GroupChannelSelectAll
+                    name={group.name || group.id}
+                    total={group.channel_total}
+                    selectedCount={selectedCountByGroup.get(group.id) ?? 0}
+                    busy={selectingAllGroup === group.id}
+                    disabled={selectingAllGroup !== ''}
+                    onChange={() => void toggleGroupChannels(group)}
+                  />
+                )}
                 {!multi && (
                   <>
                     <div className="sort-group" role="group" aria-label="调整分组顺序">
@@ -3132,6 +3263,7 @@ export function GroupsPage({
               className="chip"
               title="退出多选并清除选择"
               onClick={() => {
+                cancelSelectAllChannels();
                 setMulti(false);
                 setSelected([]);
                 setSelectedChannels([]);
