@@ -377,7 +377,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - `items` 最多 5000 项。`name` 按匹配键规则非空。`zone` 缺省为 `top`，只允许 `top` 或 `bottom`。同一分组内 `key` 唯一。
 - `key` 必须与显示名一致。生成规则：只修剪并折叠 ASCII 空格、`\t`、`\r`、`\n`，只把 ASCII `A-Z` 转小写，其他码位逐字符比较。不做 Unicode 归一化或 locale 折叠。
 - 视图只保存名称项。匹配显示名相同的全部频道。有效顺序只在播放输出与面板显示时派生。`Group.channels` 始终是基础顺序。
-- 配置、分组导出、备份、同步、EPG 与质量规划都使用基础顺序。视图不改变 `plan_hash`、EPG 同名频道归属与排除列表顺序。
+- 配置、分组导出、备份、同步、EPG 与质量规划都使用基础顺序。视图不改变 `plan_hash`、EPG 按输出 ID 去重顺序与排除列表顺序。
 - `PUT /api/panel/groups/{gid}` 省略 `sort_view` 时保留原视图；`sort_view: null` 清除视图。`POST /groups`、`PUT /groups/{gid}`、`PUT /config` 与 JSON 导入都校验 `sort_view`。非法时返回 `400`，不改配置版本。
 - `PUT /config` 先校验原始输入。加载时的 `normalize` 只作为安全网：非法视图整体丢弃，重复项保留先出现的项。修复不改基础频道数组。
 - `/groups/export` 与 `/groups/{gid}/export` 保留基础频道顺序与 `sort_view`。JSON `force` 导入按请求体重置视图。M3U `replace` 用新组重建，视图清空；`merge` 保留目标组视图，新频道追加到基础顺序末尾。
@@ -473,7 +473,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | `POST` | `/api/panel/epg/rules/preview` | Bearer | 同规则对象；返回 `lookahead_secs` 与节目单未来窗口内的命中节目（最多 48 小时） |
 | `DELETE` | `/api/panel/epg/rules/{id}` | Bearer | 删除规则与它生成的待执行任务 |
 | `POST` | `/api/panel/epg/extra` | Bearer | `{"action":"add","source_id","source_channel_id","out_id","out_name"}`；`{"action":"remove","source_id","source_channel_id"}`；批量 `items[]` |
-| `GET` | `/api/panel/epg/match-report` | Bearer | `text/plain`：`matched_count=… empty_count=… extra_count=…` + 表格 |
+| `GET` | `/api/panel/epg/match-report` | Bearer | 默认 `text/plain`：`matched_count=… empty_count=… extra_count=…` + 表格；`?format=json` 返回 `{"summary":{"matched","empty","extra"},"items":[{gid,cid,name,out_id,via,source_id,programmes}]}` |
 | `GET` | `/api/panel/epg/scripts` | Bearer | `{"python":<版本或 null>,"scripts":[{"name","size"}]}` |
 | `POST` | `/api/panel/epg/script` | Bearer | `{"name","content"}`；只接受 `.py`；`{"ok":true,"script":{…}}` |
 | `POST` | `/api/panel/epg/script-delete` | Bearer | `{"name"}`；`{"ok":true,"removed":<bool>}` |
@@ -500,8 +500,8 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | 时间窗 | 保留 `stop >= 现在 - keep_days` 且 `start <= 现在 + future_days`；`keep_yesterday = true` 时下界不晚于昨天 0 点 |
 | 输出标识 | `out_id = (tvg_id \|\| channel.id).to_ascii_lowercase()`；XMLTV 的 `channel/@id`、节目 `channel`、公开 API 与面板报告均使用小写 `out_id` |
 | 额外频道 | `extra.json` 持久化；`out_id` 为空时用源频道 ID；与输出 ID 冲突时跳过 |
-| 频道匹配 | 手工映射优先；源停用、采集失败或上游频道不存在时回退自动匹配。自动匹配顺序：`tvg_id`（大小写不敏感）→ 名称（删全部空白含 U+3000、转小写、完全相等，不做子串）；`match_by_name=false` 时只保留 `tvg_id` |
-| 冲突 | 同一源频道被多个本地频道命中 → 配置基础顺序第一个获得节目（排序视图不影响归属）；重复 `out_id` 标为 `duplicate` |
+| 频道匹配 | 手工映射优先；源停用、采集失败或上游频道不存在时回退自动匹配。自动匹配顺序：`tvg_id`（大小写不敏感）→ 名称。名称取频道「EPG 频道名称」（`tvg_name`）；未设置时按命名规则取上游原名或显示名；改名且跟随同步时用显示名。`[epg].aliases` 可将本地频道名映射为 EPG 频道名。删全部空白含 U+3000、转小写、完全相等，不做子串；`match_by_name=false` 时只保留 `tvg_id` |
+| 冲突 | 同一源频道可同时供多个本地频道使用；按输出 ID 去重，重复 `out_id` 时配置基础顺序第一个保留，其余标为 `duplicate` |
 | 输出 | `<cache>/epg/epg.xml` 与 `epg.xml.gz`；根节点 `generator-info-name="tv-buddy"`；保留 `programme` 的 `start`/`stop`/`channel` |
 | 语言 | 文本节点缺 `xml:lang` 时补 `lang="zh"`；显式语言保留 |
 | 原样保留 | `icon`、`credits` 等未建模子节点按原片段输出 |

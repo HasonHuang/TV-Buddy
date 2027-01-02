@@ -5942,43 +5942,292 @@ button.tab.active:hover:not(:disabled) {
   color: var(--text);
 }
 
-.source-url-list {
+/* --- 节目指南：列表、源、绑定与规则 --- */
+
+.epg-modal {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-width: 320px;
+  max-height: calc(100vh - 104px);
 }
 
-.source-urls {
-  margin: 12px 0;
+.epg-modal .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
-.source-url {
+.epg-modal .modal-foot {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.epg-form-section {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+
+.epg-form-section:first-of-type {
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.epg-form-section > .section-title:first-child {
+  margin-bottom: 10px;
+}
+
+.epg-form-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.epg-form-section-head .section-title {
+  margin: 0;
+}
+
+.epg-section-note {
+  margin: 0 0 10px;
+  line-height: 1.55;
+}
+
+.epg-section-heading {
+  margin: 18px 0 10px;
+}
+
+.epg-section-heading:first-child {
+  margin-top: 0;
+}
+
+/* 源编辑弹窗里的 URL 卡片。 */
+.source-url-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.source-url-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  margin-top: 8px;
+  padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   background: var(--panel-2);
+}
+
+.source-url-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.source-url-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.source-url-priority {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.source-url-priority input {
+  width: 76px;
+}
+
+.source-url-advanced {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.source-url-advanced summary {
+  color: var(--text2);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.source-url-advanced summary:hover {
+  color: var(--text);
+}
+
+.source-url-advanced .fields {
+  margin-top: 8px;
+}
+
+/* 源表格：源、地址、状态与覆盖分列显示。 */
+.epg-source-table {
+  margin-top: 0;
+}
+
+.epg-source-name-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 160px;
+}
+
+.epg-source-title {
+  min-width: 0;
+}
+
+.epg-source-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.epg-source-name strong {
+  overflow-wrap: anywhere;
+}
+
+.epg-source-id {
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.epg-source-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.epg-source-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.epg-source-secondary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ease);
+}
+
+.epg-source-row:hover .epg-source-secondary,
+.epg-source-row:focus-within .epg-source-secondary {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.epg-source-script {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  min-width: 180px;
+  color: var(--text2);
+  font-size: 12.5px;
+}
+
+.epg-source-urls {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  min-width: 240px;
+  max-width: 460px;
+}
+
+.epg-source-url {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.epg-source-priority {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+  color: var(--text2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.epg-source-url-text {
+  min-width: 0;
+}
+
+.epg-source-url-status {
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.epg-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  color: var(--text2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.epg-source-meta-cell {
+  min-width: 150px;
+}
+
+.epg-source-error-row td {
+  padding-top: 0;
+}
+
+.epg-source-error-row .msg {
+  margin-top: 0;
+}
+
+.epg-source-errors p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.epg-source-errors p + p {
+  margin-top: 4px;
+}
+
+/* 绑定弹窗里的频道列表与模式切换。 */
+.epg-mode-tabs {
+  margin-bottom: 12px;
 }
 
 .binding-list {
   max-height: 360px;
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
 }
 
 .binding-item {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   color: var(--text);
-  gap: 10px;
-  align-items: baseline;
   width: 100%;
   height: auto;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border: 0;
   border-bottom: 1px solid var(--line);
   border-radius: 0;
@@ -5990,33 +6239,237 @@ button.tab.active:hover:not(:disabled) {
   border-bottom: 0;
 }
 
-.binding-item:hover {
+.binding-item:hover:not(:disabled) {
   background: var(--panel-3);
 }
 
-.condition-node {
+.binding-item-main {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.binding-item-name,
+.binding-item-sub {
+  overflow-wrap: anywhere;
+}
+
+.binding-item-id,
+.binding-item-sub {
+  font-size: 11.5px;
+}
+
+.binding-item-action {
+  flex: none;
+  font-size: 12px;
+}
+
+/* 规则条件编辑器。 */
+.condition-node {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   background: var(--panel-2);
+}
+
+.condition-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 190px) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.condition-row .field {
+  margin-bottom: 0;
+}
+
+.condition-keywords .badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .condition-group {
-  margin-top: 4px;
-  margin-left: 14px;
-  padding-left: 10px;
-  border-left: 2px solid var(--line-strong);
+  margin-left: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
 }
 
-.rule-preview {
-  margin-top: 12px;
-  padding: 10px;
+.condition-group-head {
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+@container (max-width: 560px) {
+  .condition-row {
+    grid-template-columns: 1fr;
+  }
+
+  .condition-row .condition-add {
+    justify-self: start;
+  }
+}
+
+.condition-summary {
+  display: block;
+  max-width: 340px;
+}
+
+/* 表格行里的次要操作：悬停、聚焦或触屏时显示。 */
+.epg-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.epg-row-secondary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ease);
+}
+
+.table tbody tr:hover .epg-row-secondary,
+.table tbody tr:focus-within .epg-row-secondary,
+.epg-row-actions:hover .epg-row-secondary,
+.epg-row-actions:focus-within .epg-row-secondary {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .epg-source-secondary,
+  .epg-row-secondary {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .epg-source-secondary,
+  .epg-row-secondary {
+    transition: none;
+  }
+}
+
+/* 高级页签：统计、状态与工具小节。 */
+.epg-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.epg-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   background: var(--panel-2);
+}
+
+.epg-stat strong {
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.epg-status-error {
+  margin-top: 10px;
+}
+
+.epg-status-error p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.epg-translate-status,
+.epg-model-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+}
+
+.epg-model-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.epg-raw-details {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.epg-raw-details summary {
+  color: var(--text2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.epg-raw-pre {
+  max-height: 240px;
+  margin: 8px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.epg-cron-preview {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.epg-cron-next {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+
+.epg-tool-section {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+
+.epg-tool-section:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.epg-tool-section > .section-title {
+  margin-bottom: 10px;
+}
+
+.epg-tz-preview {
+  margin: 10px 0 0;
 }
 
 /* --- 我的订阅：地址区块、只读设备与封禁警示 --- */

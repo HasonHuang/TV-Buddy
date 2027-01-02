@@ -119,8 +119,14 @@ pub async fn mapping(
     }
 }
 
-/// `GET /api/panel/epg/match-report`——目标式文本报告。
-pub async fn match_report(PanelAuth(_): PanelAuth, State(state): State<Arc<AppState>>) -> Response {
+/// `GET /api/panel/epg/match-report`——匹配报告。
+///
+/// 默认返回目标式文本报告；`?format=json` 返回结构化数据。
+pub async fn match_report(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let rows = state
         .epg
         .match_rows
@@ -133,6 +139,31 @@ pub async fn match_report(PanelAuth(_): PanelAuth, State(state): State<Arc<AppSt
         .count();
     let empty = rows.iter().filter(|row| row.via == "none").count();
     let extra_count = epg::extras(&state).len();
+    if params.get("format").is_some_and(|format| format == "json") {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "gid": row.gid,
+                    "cid": row.cid,
+                    "name": row.name,
+                    "out_id": row.out_id,
+                    "via": row.via,
+                    "source_id": row.source_id,
+                    "programmes": row.programmes,
+                })
+            })
+            .collect();
+        return Json(json!({
+            "summary": {
+                "matched": matched,
+                "empty": empty,
+                "extra": extra_count,
+            },
+            "items": items,
+        }))
+        .into_response();
+    }
     let mut body =
         format!("matched_count={matched} empty_count={empty} extra_count={extra_count}\n");
     body.push_str("gid    cid  name                   out_id       via       src_id     pc\n");

@@ -2668,6 +2668,48 @@ async fn epg_enabled_serves_xmltv_and_filters() {
 }
 
 #[tokio::test]
+async fn epg_shared_source_programmes_for_same_name_channels() {
+    let fixture = fixture_with(true).await;
+    let mut config = (*fixture.state.snapshot()).clone();
+    {
+        let group = config.group_mut("pg").expect("分组");
+        let base = group.channels[0].clone();
+        group.channels = (1..=5)
+            .map(|index| {
+                let mut channel = base.clone();
+                channel.id = format!("c{index}");
+                channel.name = "无线新闻台".into();
+                channel.source_name = "无线新闻台".into();
+                channel.extra.remove("tvg_name");
+                channel
+            })
+            .collect();
+    }
+    config
+        .epg
+        .aliases
+        .insert("无线新闻台".into(), "媒体清单频道".into());
+    fixture.state.config.store(Arc::new(config));
+
+    let summary = epg::refresh(&fixture.state).await.expect("采集应成功");
+    assert_eq!(summary.channels, 5, "5 个同名频道都写入节目单");
+    assert_eq!(summary.programmes, 5, "每个本地频道各获得一份节目");
+
+    let body = fetch(&fixture, &fixture.sub(&fixture.token, "epg.xml"))
+        .await
+        .text()
+        .await
+        .expect("读取 EPG");
+    for id in ["c1", "c2", "c3", "c4", "c5"] {
+        assert!(
+            body.contains(&format!("<channel id=\"{id}\">")),
+            "{id} 频道存在"
+        );
+        assert!(body.contains(&format!("channel=\"{id}\"")), "{id} 有节目");
+    }
+}
+
+#[tokio::test]
 async fn sub_epg_is_scoped_to_user() {
     let fixture = fixture_with(true).await;
     epg::refresh(&fixture.state).await.expect("采集应成功");
@@ -3216,6 +3258,36 @@ async fn epg_manual_mapping_and_match_report() {
     assert!(report.contains("pg     c1"), "{report}");
     assert!(report.contains("manual"), "{report}");
     assert!(report.contains("s1"), "{report}");
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!(
+                "{}/api/panel/epg/match-report?format=json",
+                fixture.base
+            ))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("JSON 报告")
+            .text()
+            .await
+            .expect("报告正文"),
+    )
+    .expect("JSON");
+    assert_eq!(report["summary"]["matched"], 1);
+    assert_eq!(report["summary"]["empty"], 0);
+    assert_eq!(report["summary"]["extra"], 0);
+    let item = report["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["gid"] == "pg" && item["cid"] == "c1")
+        .expect("pg/c1 行");
+    assert_eq!(item["via"], "manual");
+    assert_eq!(item["source_id"], "s1");
+    assert_eq!(item["name"], "媒体清单频道");
+    assert!(item["programmes"].is_number());
 
     // 清空映射后回到自动匹配。
     assert_eq!(
