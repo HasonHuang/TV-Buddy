@@ -54,7 +54,7 @@
 | `quality::rules` | 保留并扩展 | 规则继承与判定复用。 |
 | `quality::probe` | 保留 | 继续使用流式读取与内存上限。 |
 | `quality::state` | 保留并扩展 | 运行状态、手动下线结果。 |
-| `quality::schedule` | 重写 | 改为准入引擎 + cron/小时调度。 |
+| `quality::schedule` | 重写 | 改为准入引擎 + cron、小时与每天定时调度。 |
 | `playlist::quality_hidden` | 调整 | 只处理手工频道下线；同步频道失败即移出。 |
 | `health` | 保留兼容 | 质量停用时继续按健康探测下线手工频道。 |
 | `subscription::sync_locked` | 扩展 | 应用前调用同步门控。 |

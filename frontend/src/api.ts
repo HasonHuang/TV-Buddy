@@ -393,6 +393,7 @@ export type QualityCfg = {
   schedule: string;
   interval_hours: number;
   cron: string;
+  daily_times: string[];
   timeout_secs: number;
   speed_timeout_secs: number;
   concurrency: number;

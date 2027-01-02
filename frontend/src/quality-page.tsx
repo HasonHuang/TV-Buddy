@@ -1709,16 +1709,22 @@ function RulesTab({
 
   const previewSchedule = async () => {
     if (!draft) return;
-    setBusy('preview');
+    const raw = asText(draft, 'quality.schedule');
+    const mode = raw === 'cron' || raw === 'daily' ? raw : 'interval';
+    const dailyTimes = cleanDailyTimes(asStringList(draft, 'quality.daily_times'));
     setPreviewError('');
+    if (mode === 'daily' && dailyTimes.length === 0) {
+      setPreview([]);
+      setPreviewError('每天定时至少需要一个时间点');
+      return;
+    }
+    setBusy('preview');
     try {
-      const raw = asText(draft, 'quality.schedule');
-      const mode = raw === 'cron' || raw === 'daily' ? raw : 'interval';
       const result = await previewQualitySchedule({
         mode,
         cron: asText(draft, 'quality.cron'),
         interval_hours: asNumber(draft, 'quality.interval_hours'),
-        daily_times: asStringList(draft, 'quality.daily_times'),
+        daily_times: dailyTimes,
       });
       setPreview(result.times ?? []);
     } catch (error) {
@@ -1739,10 +1745,7 @@ function RulesTab({
     }
     setBusy('save');
     try {
-      const payload =
-        rawSchedule === 'daily'
-          ? setPath(draft, 'quality.daily_times', dailyTimes)
-          : draft;
+      const payload = setPath(draft, 'quality.daily_times', dailyTimes);
       const revision = await putConfig(payload);
       const saved = { ...payload, revision };
       setDraft(saved);
@@ -2027,11 +2030,9 @@ function RulesTab({
               ]}
               onChange={(next) => {
                 update('quality.schedule', next);
-                if (
-                  next === 'daily' &&
-                  asStringList(draft, 'quality.daily_times').length === 0
-                ) {
-                  update('quality.daily_times', ['03:30']);
+                if (next === 'daily') {
+                  const times = cleanDailyTimes(asStringList(draft, 'quality.daily_times'));
+                  update('quality.daily_times', times.length > 0 ? times : ['03:30']);
                 }
                 setPreview([]);
                 setPreviewError('');
