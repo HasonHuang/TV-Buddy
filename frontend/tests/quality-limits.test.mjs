@@ -32,13 +32,13 @@ test('均衡测速预设满足 23 秒单频道检测时长', () => {
     speedTimeoutSecs: 11,
     sampleSecs: 6,
     sampleSegments: 3,
-    sampleBytesKb: 8192,
+    sampleBytesKb: 16384,
     ffprobe: false,
     ffprobeTimeoutSecs: 5,
   });
   assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
   assert.equal(advice.suggestedChannelTimeoutSecs, 23);
-  assert.equal(advice.maxHlsBytesKb, 24576);
+  assert.equal(advice.maxHlsBytesKb, 49152);
   assert.equal(advice.hasWarning, false);
   assert.equal(advice.canApply, false);
 });
@@ -85,14 +85,14 @@ test('完整画质均衡测速预设满足 28 秒单频道检测时长', () => {
     speedTimeoutSecs: 11,
     sampleSecs: 6,
     sampleSegments: 3,
-    sampleBytesKb: 8192,
+    sampleBytesKb: 16384,
     ffprobe: true,
     ffprobeTimeoutSecs: 5,
   });
   assert.equal(advice.ffprobeReserveSecs, 5);
   assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
   assert.equal(advice.suggestedChannelTimeoutSecs, 28);
-  assert.equal(advice.maxHlsBytesKb, 24576);
+  assert.equal(advice.maxHlsBytesKb, 49152);
   assert.equal(advice.hasWarning, false);
   assert.equal(advice.canApply, false);
 });
