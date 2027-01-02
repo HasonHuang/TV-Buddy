@@ -50,7 +50,7 @@
 | `[cdn]` | `enabled`、`shared_cache_hits`、`dont_cache_empty`、`empty_status`、`public_base` | 外部 CDN 侧兜底；`enabled=false`（默认）时响应头与状态码逐字节不变。切片 TTL 由 `[cache.ttl].segment_secs` 控制。见 §11 |
 | `[health]`/`[stats]` | `enabled`、`interval_secs`、`online_window_secs` | 健康与指标 |
 | `[assets]` | `map`（原始 URL → 本地 HLS 入口） | 占位/错误视频转换 |
-| `[epg]` | `enabled`、`cron`、`public_viewer_enabled`、`keep_days`、`future_days`、`keep_yesterday`、`match_by_name`、`allow_scripts`、`python_bin`、`script_timeout_secs`、`record_pad_before_secs`、`record_pad_after_secs` | 节目单采集与浏览。`enabled` 默认开启，只控制采集与浏览接口，不控制侧栏入口；`public_viewer_enabled` 兼容保留 |
+| `[epg]` | `enabled`、`cron`、`public_viewer_enabled`、`keep_days`、`future_days`、`keep_yesterday`、`match_by_name`、`aliases`、`allow_scripts`、`python_bin`、`script_timeout_secs`、`record_pad_before_secs`、`record_pad_after_secs` | 节目单采集与浏览。`enabled` 默认开启，只控制采集与浏览接口，不控制侧栏入口；`public_viewer_enabled` 兼容保留；`aliases` 是本地频道名到 EPG 频道名的映射 |
 | `epg_sources` | `id`、`name`、`kind`、`enabled`、`urls[]{url,priority,user_agent,headers}`、`refresh_secs`、`priority`、`script`、`output_files`、`timeout_secs`、`tz_shift_mins` | 面板管理。保存即生效 |
 | `epg_bindings` | `gid`、`cid`、`source_id`、`raw_channel_id`、`origin`、`upstream_display_name` | 频道绑定。`origin` 为 `auto` 或 `manual` |
 | `epg_rules` | `name`、`gid`、`cid`、`condition`、`action`、`lead_secs`、`tail_secs`、`output_dir`、`name_template`、`enabled` | 关键字规则 |

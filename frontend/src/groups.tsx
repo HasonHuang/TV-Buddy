@@ -3566,7 +3566,11 @@ export function GroupsPage({
                 }
               />
             </Field>
-            <Field label="EPG 频道名称" tip="用于匹配节目单的频道名称。留空时使用频道名称。" hint="留空则同频道名称。">
+            <Field
+              label="EPG 频道名称"
+              tip="用于匹配节目单的频道名称。名称不完全相同时，可填 EPG 里的名称作为别名，例如本地「无线新闻台」填「无线新闻」。"
+              hint="留空则同频道名称。"
+            >
               <input
                 value={channelForm.form.tvgName}
                 onChange={(event) =>

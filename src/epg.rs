@@ -880,9 +880,9 @@ async fn collect(
         };
         let result = match_source(&targets, document, &mappings, &source.id, config);
         let upstream_channels = result.channels;
-        let mut source_programmes = result.source_programmes;
-        // 归属只算实际会被写入的候选。被跳过的候选不能占着上游频道。
-        let (accepted, owners) = effective_candidates(
+        let source_programmes = result.source_programmes;
+        // 只保留实际会写入的候选。被跳过的候选不能占用输出 ID。
+        let accepted = effective_candidates(
             &result.candidates,
             &targets,
             &manual_source,
@@ -891,7 +891,6 @@ async fn collect(
         );
         for candidate in accepted {
             let target = &targets[candidate.target];
-            let owns_channel = owners.get(&candidate.channel_id) == Some(&candidate.target);
             let upstream = upstream_channels
                 .iter()
                 .find(|channel| channel.id == candidate.channel_id);
@@ -899,19 +898,13 @@ async fn collect(
                 .and_then(|channel| channel.names.first())
                 .map(|(_, name)| name.clone())
                 .unwrap_or_default();
+            let items = source_programmes.get(&candidate.channel_id);
             let row = &mut rows[candidate.target];
             row.via = candidate.via.clone();
             row.source_id = source.id.clone();
             row.raw_channel_id = candidate.channel_id.clone();
             row.upstream_display_name = display_name;
-            row.programmes = if owns_channel {
-                source_programmes
-                    .get(&candidate.channel_id)
-                    .map(Vec::len)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            row.programmes = items.map(Vec::len).unwrap_or(0);
             seen.insert(target.out_id.clone());
             viewer_meta.insert(
                 target.out_id.clone(),
@@ -928,13 +921,11 @@ async fn collect(
                     .map(|channel| channel.raw_children.clone())
                     .unwrap_or_default(),
             });
-            if owns_channel {
-                if let Some(items) = source_programmes.remove(&candidate.channel_id) {
-                    programmes.extend(items.into_iter().map(|mut programme| {
-                        programme.channel = target.out_id.clone();
-                        programme
-                    }));
-                }
+            if let Some(items) = items {
+                programmes.extend(items.iter().cloned().map(|mut programme| {
+                    programme.channel = target.out_id.clone();
+                    programme
+                }));
             }
         }
     }
@@ -1099,11 +1090,31 @@ struct Candidate {
 }
 
 fn channel_targets(config: &Config) -> Vec<Target> {
+    // 别名按归一化后的本地名称匹配；值同样归一化，再用于 EPG 名称查询。
+    let aliases: HashMap<String, String> = config
+        .epg
+        .aliases
+        .iter()
+        .filter_map(|(from, to)| {
+            let from = normalize_name(from);
+            let to = normalize_name(to);
+            (!from.is_empty() && !to.is_empty()).then_some((from, to))
+        })
+        .collect();
     let mut targets = Vec::new();
     for group in &config.groups {
         for channel in &group.channels {
             let tvg_id = tvg_id_of(channel);
             let match_name = match_name_of(channel);
+            let normalized = [
+                match_name.as_str(),
+                channel.name.as_str(),
+                channel.source_name.as_str(),
+            ]
+            .iter()
+            .map(|name| normalize_name(name))
+            .find_map(|name| aliases.get(&name).cloned())
+            .unwrap_or_else(|| normalize_name(&match_name));
             targets.push(Target {
                 gid: group.id.clone(),
                 cid: channel.id.clone(),
@@ -1112,7 +1123,7 @@ fn channel_targets(config: &Config) -> Vec<Target> {
                 group_name: group.name.clone(),
                 out_id: channel_out_id(channel),
                 tvg_id: tvg_id.map(|value| value.to_lowercase()),
-                normalized: normalize_name(&match_name),
+                normalized,
             });
         }
     }
@@ -1168,9 +1179,6 @@ fn duplicate_out_ids(targets: &[Target], out_id: &str) -> bool {
 struct MatchResult {
     channels: Vec<Channel>,
     candidates: Vec<Candidate>,
-    /// 只在测试与诊断中使用；写盘归属由 `effective_candidates` 决定。
-    #[allow(dead_code)]
-    owners: HashMap<String, usize>,
     source_programmes: HashMap<String, Vec<Programme>>,
 }
 
@@ -1241,14 +1249,8 @@ fn match_source(
             });
         }
     }
-    let mut owners: HashMap<String, usize> = HashMap::new();
-    for candidate in &candidates {
-        // 多个本地频道绑定同一个源频道时，节目只归频道顺序中的第一个。
-        // 这样导出的节目表只有一份，播放器的 tvg-id 相同也不会重复。
-        owners
-            .entry(candidate.channel_id.clone())
-            .or_insert(candidate.target);
-    }
+    // 多个本地频道可以共用同一个源频道。是否重复输出由各频道的输出 ID 决定，
+    // 在 `effective_candidates` 中按输出 ID 去重。
     let mut source_programmes: HashMap<String, Vec<Programme>> = HashMap::new();
     for programme in programmes {
         source_programmes
@@ -1259,7 +1261,6 @@ fn match_source(
     MatchResult {
         channels,
         candidates,
-        owners,
         source_programmes,
     }
 }
@@ -1293,20 +1294,21 @@ fn resolvable_manual_sources(
     manual
 }
 
-/// 过滤本源的候选，并按上游频道分配节目归属。
+/// 过滤本源的候选。
 ///
 /// 跳过两类候选：
 /// - 目标频道的手工绑定指向另一个可用源；
-/// - 输出频道已被前面的源占用。
+/// - 输出 ID 已被前面的源或本源的另一个候选占用。
 ///
-/// 归属只算通过过滤的候选。被跳过的候选不能占着上游频道却不输出节目。
+/// 同一个源频道可以供多个本地频道使用。只要本地频道的输出 ID 不同，就都保留。
+/// 被跳过的候选不占用源频道节目。
 fn effective_candidates<'a>(
     candidates: &'a [Candidate],
     targets: &[Target],
     manual_source: &HashMap<usize, String>,
     source_id: &str,
     seen: &HashSet<String>,
-) -> (Vec<&'a Candidate>, HashMap<String, usize>) {
+) -> Vec<&'a Candidate> {
     let mut accepted = Vec::new();
     let mut local_claimed: HashSet<String> = HashSet::new();
     for candidate in candidates {
@@ -1323,13 +1325,7 @@ fn effective_candidates<'a>(
         }
         accepted.push(candidate);
     }
-    let mut owners = HashMap::new();
-    for candidate in &accepted {
-        owners
-            .entry(candidate.channel_id.clone())
-            .or_insert(candidate.target);
-    }
-    (accepted, owners)
+    accepted
 }
 
 /// 源是否使用全局 cron 采集。
@@ -3799,7 +3795,7 @@ mod tests {
     }
 
     #[test]
-    fn match_source_prefers_tvg_then_name_and_first_owner_wins() {
+    fn match_source_prefers_tvg_then_name_and_allows_shared_source() {
         let mut config = Config::default();
         let mut group = crate::config::model::Group {
             id: "g".into(),
@@ -3846,11 +3842,101 @@ mod tests {
         assert_eq!(result.candidates[1].via, "name");
         assert_eq!(result.candidates[3].via, "name", "tvg_id 未命中时回退名称");
         assert_eq!(
-            result.owners["cctv1"], 0,
-            "配置顺序最靠前的同名频道获得节目"
+            result
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.channel_id == "cctv1")
+                .count(),
+            3,
+            "多个本地频道都可指向同一个源频道"
         );
         assert_eq!(result.source_programmes["cctv1"].len(), 2);
         assert_eq!(result.source_programmes["cctv3"].len(), 1);
+    }
+
+    #[test]
+    fn tvg_name_alias_matches_same_name_channels() {
+        let mut config = Config::default();
+        let mut group = crate::config::model::Group {
+            id: "g".into(),
+            ..crate::config::model::Group::default()
+        };
+        group.channels = (1..=5)
+            .map(|index| {
+                let mut channel = crate::config::model::Channel {
+                    id: format!("c{index}"),
+                    name: "无线新闻台".into(),
+                    source_name: "无线新闻台".into(),
+                    ..crate::config::model::Channel::default()
+                };
+                channel.extra.insert(
+                    "tvg_name".into(),
+                    serde_json::Value::String("无线新闻".into()),
+                );
+                channel
+            })
+            .collect();
+        config.groups.push(group);
+        let targets = channel_targets(&config);
+        assert!(targets.iter().all(|target| target.normalized == "无线新闻"));
+        let document = parse(
+            r#"<tv><channel id="wx"><display-name>无线新闻</display-name></channel>
+<programme start="20261020080000 +0000" stop="20261020090000 +0000" channel="wx"><title>A</title></programme></tv>"#,
+        )
+        .expect("解析");
+        let result = match_source(&targets, document, &HashMap::new(), "s1", &config);
+        assert_eq!(result.candidates.len(), 5, "5 个同名频道都通过别名命中");
+        assert!(result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.channel_id == "wx" && candidate.via == "name"));
+        let accepted = effective_candidates(
+            &result.candidates,
+            &targets,
+            &HashMap::new(),
+            "s1",
+            &HashSet::new(),
+        );
+        assert_eq!(accepted.len(), 5, "输出 ID 不同，5 个频道都可共享节目");
+    }
+
+    #[test]
+    fn epg_alias_matches_subscription_channels_without_editing_channel() {
+        let mut config = Config::default();
+        config
+            .epg
+            .aliases
+            .insert("无线新闻台".into(), "无线新闻".into());
+        let mut group = crate::config::model::Group {
+            id: "g".into(),
+            ..crate::config::model::Group::default()
+        };
+        group.channels = (1..=5)
+            .map(|index| crate::config::model::Channel {
+                id: format!("c{index}"),
+                name: "无线新闻台".into(),
+                source_name: "无线新闻台".into(),
+                ..crate::config::model::Channel::default()
+            })
+            .collect();
+        config.groups.push(group);
+        let targets = channel_targets(&config);
+        assert!(targets.iter().all(|target| target.normalized == "无线新闻"));
+        let document = parse(
+            r#"<tv><channel id="wx"><display-name>无线新闻</display-name></channel>
+<programme start="20261020080000 +0000" stop="20261020090000 +0000" channel="wx"><title>A</title></programme></tv>"#,
+        )
+        .expect("解析");
+        let result = match_source(&targets, document, &HashMap::new(), "s1", &config);
+        assert_eq!(
+            result.candidates.len(),
+            5,
+            "订阅频道不改字段也能通过别名命中"
+        );
+        assert!(result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.channel_id == "wx" && candidate.via == "name"));
     }
 
     fn target(gid: &str, cid: &str, name: &str, out_id: &str) -> Target {
@@ -3926,13 +4012,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_candidates_assigns_owner_after_filtering() {
-        let targets = vec![target("g", "a", "A", "a"), target("g", "b", "B", "b")];
+    fn effective_candidates_shares_source_for_distinct_out_ids() {
+        let targets = vec![
+            target("g", "a", "A", "a"),
+            target("g", "b", "B", "b"),
+            target("g", "c", "C", "b"),
+        ];
         let candidates = vec![
             Candidate {
                 target: 0,
                 channel_id: "X".into(),
-                via: "tvg-id".into(),
+                via: "name".into(),
                 manual: false,
             },
             Candidate {
@@ -3941,15 +4031,33 @@ mod tests {
                 via: "name".into(),
                 manual: false,
             },
+            Candidate {
+                target: 2,
+                channel_id: "X".into(),
+                via: "name".into(),
+                manual: false,
+            },
         ];
+        let accepted = effective_candidates(
+            &candidates,
+            &targets,
+            &HashMap::new(),
+            "s1",
+            &HashSet::new(),
+        );
+        let ids: Vec<usize> = accepted.iter().map(|candidate| candidate.target).collect();
+        assert_eq!(
+            ids,
+            vec![0, 1],
+            "同一源频道可给不同输出 ID 使用，重复输出 ID 只保留第一个"
+        );
+
         let mut manual_source = HashMap::new();
         manual_source.insert(0, "other".to_string());
-        let seen = HashSet::new();
-        let (accepted, owners) =
-            effective_candidates(&candidates, &targets, &manual_source, "s1", &seen);
-        assert_eq!(accepted.len(), 1);
-        assert_eq!(accepted[0].target, 1);
-        assert_eq!(owners.get("X"), Some(&1), "被跳过的候选不占用上游频道");
+        let accepted =
+            effective_candidates(&candidates, &targets, &manual_source, "s1", &HashSet::new());
+        let ids: Vec<usize> = accepted.iter().map(|candidate| candidate.target).collect();
+        assert_eq!(ids, vec![1], "被手工绑定到其他源的候选跳过");
     }
 
     #[test]

@@ -2668,6 +2668,48 @@ async fn epg_enabled_serves_xmltv_and_filters() {
 }
 
 #[tokio::test]
+async fn epg_shared_source_programmes_for_same_name_channels() {
+    let fixture = fixture_with(true).await;
+    let mut config = (*fixture.state.snapshot()).clone();
+    {
+        let group = config.group_mut("pg").expect("分组");
+        let base = group.channels[0].clone();
+        group.channels = (1..=5)
+            .map(|index| {
+                let mut channel = base.clone();
+                channel.id = format!("c{index}");
+                channel.name = "无线新闻台".into();
+                channel.source_name = "无线新闻台".into();
+                channel.extra.remove("tvg_name");
+                channel
+            })
+            .collect();
+    }
+    config
+        .epg
+        .aliases
+        .insert("无线新闻台".into(), "媒体清单频道".into());
+    fixture.state.config.store(Arc::new(config));
+
+    let summary = epg::refresh(&fixture.state).await.expect("采集应成功");
+    assert_eq!(summary.channels, 5, "5 个同名频道都写入节目单");
+    assert_eq!(summary.programmes, 5, "每个本地频道各获得一份节目");
+
+    let body = fetch(&fixture, &fixture.sub(&fixture.token, "epg.xml"))
+        .await
+        .text()
+        .await
+        .expect("读取 EPG");
+    for id in ["c1", "c2", "c3", "c4", "c5"] {
+        assert!(
+            body.contains(&format!("<channel id=\"{id}\">")),
+            "{id} 频道存在"
+        );
+        assert!(body.contains(&format!("channel=\"{id}\"")), "{id} 有节目");
+    }
+}
+
+#[tokio::test]
 async fn sub_epg_is_scoped_to_user() {
     let fixture = fixture_with(true).await;
     epg::refresh(&fixture.state).await.expect("采集应成功");

@@ -1514,6 +1514,9 @@ pub struct EpgCfg {
     pub script_timeout_secs: u64,
     pub record_pad_before_secs: u64,
     pub record_pad_after_secs: u64,
+    /// 本地频道名到 EPG 频道名的别名映射。用于订阅频道等不能改频道字段的场景。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -1533,6 +1536,7 @@ impl Default for EpgCfg {
             script_timeout_secs: 300,
             record_pad_before_secs: 60,
             record_pad_after_secs: 180,
+            aliases: BTreeMap::new(),
             extra: Extra::new(),
         }
     }

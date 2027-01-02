@@ -1795,6 +1795,7 @@ export function EpgPanelPage() {
               <ScriptManagerCard kind="epg" />
 
               <h3 className="section-title epg-section-heading">匹配与报告</h3>
+              <EpgAliasesCard onChanged={() => void load()} />
               <EpgMatchReportCard />
               <EpgMatchToolsCard onPick={(pick) => setMapping(pick)} />
               <EpgViewerCard />
@@ -1994,6 +1995,111 @@ export function EpgPanelPage() {
         </>
       )}
     </>
+  );
+}
+
+/** EPG 名称别名：`[epg].aliases`。订阅频道不改字段也能自动匹配。 */
+function EpgAliasesCard({ onChanged }: { onChanged: () => void }) {
+  const [text, setText] = useState('');
+  const [saved, setSaved] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const config = await api<{ epg?: { aliases?: Record<string, string> } }>(
+        'GET',
+        '/config',
+      );
+      const next = Object.entries(config.epg?.aliases ?? {})
+        .map(([from, to]) => `${from} = ${to}`)
+        .join('\n');
+      setText(next);
+      setSaved(next);
+      setError('');
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const save = async () => {
+    setBusy(true);
+    setNote('');
+    setError('');
+    try {
+      const aliases: Record<string, string> = {};
+      for (const rawLine of text.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const match = line.match(/^(.*?)(?:=|→)(.*)$/);
+        const from = match?.[1].trim() ?? '';
+        const to = match?.[2].trim() ?? '';
+        if (!match || !from || !to) {
+          throw new Error(`无法解析这一行：${line}。请用「本地频道名 = EPG 频道名」。`);
+        }
+        aliases[from] = to;
+      }
+      const config = await api<Record<string, unknown>>('GET', '/config');
+      const epg = (config.epg ?? {}) as Record<string, unknown>;
+      await putConfig({ ...config, epg: { ...epg, aliases } });
+      setSaved(text);
+      try {
+        await api('POST', '/epg/regenerate');
+        setNote('匹配别名已保存，节目单已重新生成');
+      } catch (regenErr) {
+        setError(`别名已保存，但重新生成失败：${errorText(regenErr)}`);
+      }
+      onChanged();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      title="匹配别名"
+      tip="本地频道名和 EPG 频道名不一致时，用别名自动匹配。"
+      note="每行一条：本地频道名 = EPG 频道名。订阅源频道不需要改频道字段。"
+      actions={
+        <button
+          onClick={() => void save()}
+          disabled={busy || text === saved}
+          title="保存别名并重新生成节目单"
+        >
+          {busy ? '保存中…' : '保存别名'}
+        </button>
+      }
+    >
+      <Field
+        label="别名列表"
+        tip="左侧是本地频道名，右侧是 EPG 里的频道名称。以 # 开头的行会忽略。"
+      >
+        <textarea
+          className="mono"
+          rows={4}
+          placeholder={'无线新闻台 = 无线新闻'}
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+        />
+      </Field>
+      {note && (
+        <div className="msg ok" role="status">
+          {note}
+        </div>
+      )}
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+    </Card>
   );
 }
 
