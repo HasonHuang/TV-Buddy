@@ -21,6 +21,7 @@ import { channelQualityDisplay, exemptLayerLabel } from './quality-display-core.
 import { deselectGroupChannels, selectGroupChannels } from './group-selection.js';
 import { headersToText, parseHeaders } from './headers';
 import { Icon } from './icons';
+import { M3uImportModal } from './m3u-import';
 import { channelModeOptions, modeCode, modeOptions, modeTip } from './modes';
 import { QualityBadges } from './quality';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
@@ -850,7 +851,6 @@ export function GroupsPage({
   >(null);
   const [importing, setImporting] = useState<{ kind: 'json' | 'm3u'; force: boolean } | null>(null);
   const [importText, setImportText] = useState('');
-  const [m3uMode, setM3uMode] = useState<'append' | 'merge' | 'replace'>('append');
   /** 正在发起单频道质量校验的 `gid/cid`。 */
   const [checkingQuality, setCheckingQuality] = useState('');
   /** 正在读取最新质量开关以打开校验确认框的 `gid/cid`。 */
@@ -1719,43 +1719,30 @@ export function GroupsPage({
   };
 
   const submitImport = async () => {
-    if (!importing) return;
-    const { kind, force } = importing;
+    if (!importing || importing.kind !== 'json') return;
+    const { force } = importing;
     try {
-      if (kind === 'm3u') {
-        const result = await api<{
-          parsed_channels: number;
-          added_groups: number;
-          merged_channels: number;
-          replaced_groups: number;
-          skipped_groups: number;
-        }>('POST', '/groups/import/m3u', { text: importText, mode: m3uMode });
-        ok(
-          `已解析 ${result.parsed_channels} 个频道：新增 ${result.added_groups} 组、合并 ${result.merged_channels} 个频道、替换 ${result.replaced_groups} 组、跳过 ${result.skipped_groups} 组`,
-        );
-      } else {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(importText);
-        } catch {
-          err('JSON 解析失败，请检查格式');
-          return;
-        }
-        if (!Array.isArray(parsed)) {
-          err('JSON 必须是分组数组');
-          return;
-        }
-        const result = await api<{ imported: number; skipped: number }>(
-          'POST',
-          force ? '/groups/import/force' : '/groups/import',
-          parsed,
-        );
-        ok(
-          force
-            ? `已覆盖导入 ${result.imported} 个分组`
-            : `已导入 ${result.imported} 个分组，跳过 ${result.skipped} 个同 ID`,
-        );
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(importText);
+      } catch {
+        err('JSON 解析失败，请检查格式');
+        return;
       }
+      if (!Array.isArray(parsed)) {
+        err('JSON 必须是分组数组');
+        return;
+      }
+      const result = await api<{ imported: number; skipped: number }>(
+        'POST',
+        force ? '/groups/import/force' : '/groups/import',
+        parsed,
+      );
+      ok(
+        force
+          ? `已覆盖导入 ${result.imported} 个分组`
+          : `已导入 ${result.imported} 个分组，跳过 ${result.skipped} 个同 ID`,
+      );
       setImporting(null);
       setImportText('');
       await reloadAll();
@@ -2295,7 +2282,6 @@ export function GroupsPage({
           title="从 M3U 文本导入分组与频道"
           onClick={() => {
             setImporting({ kind: 'm3u', force: false });
-            setImportText('');
           }}
         >
           <Icon name="upload" size={14} />
@@ -2486,7 +2472,6 @@ export function GroupsPage({
                       className="ghost"
                       onClick={() => {
                         setImporting({ kind: 'm3u', force: false });
-                        setImportText('');
                       }}
                     >
                       <Icon name="upload" size={14} />
@@ -3901,11 +3886,17 @@ export function GroupsPage({
         />
       )}
 
-      {importing && (
+      {importing?.kind === 'm3u' && (
+        <M3uImportModal
+          existingGroups={groups}
+          onClose={() => setImporting(null)}
+          onImported={() => reloadAll()}
+        />
+      )}
+
+      {importing?.kind === 'json' && (
         <Modal
-          title={
-            importing.kind === 'm3u' ? 'M3U 导入' : importing.force ? 'JSON 覆盖导入' : 'JSON 导入'
-          }
+          title={importing.force ? 'JSON 覆盖导入' : 'JSON 导入'}
           onClose={() => setImporting(null)}
           footer={
             <>
@@ -3922,43 +3913,18 @@ export function GroupsPage({
             </>
           }
         >
-          {importing.kind === 'm3u' ? (
-            <Field
-              label="同名分组处理"
-              tip="选择导入内容遇到同名分组时怎么做。"
-            >
-              <Select
-                ariaLabel="M3U 导入模式"
-                value={m3uMode}
-                options={[
-                  { value: 'append', label: '跳过同名分组', desc: '只导入新分组。' },
-                  { value: 'merge', label: '补齐同名分组', desc: '保留原频道，只加入缺少的。' },
-                  { value: 'replace', label: '替换同名分组', desc: '整组换成导入的内容。' },
-                ]}
-                onChange={(next) =>
-                  setM3uMode(next as 'append' | 'merge' | 'replace')
-                }
-                width={260}
-              />
-            </Field>
-          ) : (
-            <p className="muted">
-              {importing.force
-                ? '按分组 ID 覆盖：已有的分组整体替换，其余新增。'
-                : '按分组 ID 追加：已有的分组跳过，其余新增。'}
-            </p>
-          )}
+          <p className="muted">
+            {importing.force
+              ? '按分组 ID 覆盖：已有的分组整体替换，其余新增。'
+              : '按分组 ID 追加：已有的分组跳过，其余新增。'}
+          </p>
           <Field
-            label={importing.kind === 'm3u' ? 'M3U 文本' : '分组 JSON 数组'}
+            label="分组 JSON 数组"
             tip="导入会新增或覆盖分组。重复的频道 ID 按所选方式处理。"
           >
             <textarea
               style={{ minHeight: 300 }}
-              placeholder={
-                importing.kind === 'm3u'
-                  ? '#EXTM3U\n#EXTINF:-1 tvg-id="cctv1" group-title="央视",CCTV-1\nhttp://…'
-                  : '[{ "id": "cctv", "name": "央视", "mode": "proxy", "channels": [] }]'
-              }
+              placeholder='[{ "id": "cctv", "name": "央视", "mode": "proxy", "channels": [] }]'
               value={importText}
               onChange={(event) => setImportText(event.target.value)}
             />
