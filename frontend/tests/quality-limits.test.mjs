@@ -78,6 +78,25 @@ test('完整画质预设为 ffprobe 预留超时', () => {
   assert.equal(advice.hasWarning, false);
 });
 
+test('完整画质均衡测速预设满足 28 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'full',
+    timeoutSecs: 28,
+    speedTimeoutSecs: 11,
+    sampleSecs: 6,
+    sampleSegments: 3,
+    sampleBytesKb: 8192,
+    ffprobe: true,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.ffprobeReserveSecs, 5);
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 28);
+  assert.equal(advice.maxHlsBytesKb, 24576);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
+});
+
 test('完整画质精准测速预设满足 34 秒单频道检测时长', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'full',

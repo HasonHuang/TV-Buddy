@@ -200,6 +200,23 @@ const QUALITY_PRESETS: QualityPreset[] = [
     }),
   },
   {
+    id: 'full-balanced-speed',
+    label: '完整画质均衡测速',
+    desc: '先均衡测速，再用 ffprobe 识别分辨率。从最新切片开始顺序采样 3 个切片，每段最多 6 秒。兼顾检测时长、测速准确度与分辨率识别。',
+    values: presetValues({
+      'quality.probe_mode': 'full',
+      'quality.timeout_secs': 28,
+      'quality.speed_timeout_secs': 11,
+      'quality.concurrency': 3,
+      'quality.sample_bytes_kb': 8192,
+      'quality.sample_secs': 6,
+      'quality.sample_segments': 3,
+      'quality.ffprobe': true,
+      'quality.probe_concurrency': 1,
+      'quality.max_ffprobe_per_run': 0,
+    }),
+  },
+  {
     id: 'full-accurate-speed',
     label: '完整画质精准测速',
     desc: '先精准测速，再用 ffprobe 识别分辨率。从最新切片开始顺序采样 3 个切片，每段最多 8 秒。适合需要准确速率与分辨率的场景。',
