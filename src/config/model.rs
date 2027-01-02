@@ -238,6 +238,8 @@ impl Config {
         self.playlist.sync_daily_times =
             normalize_daily_times(std::mem::take(&mut self.playlist.sync_daily_times));
         strip_legacy(&mut self.playlist.extra, &["sync_daily_at"]);
+        self.quality.daily_times =
+            normalize_daily_times(std::mem::take(&mut self.quality.daily_times));
     }
 
     /// 管理员全量保存配置时，把真正改过的频道模式标成手工。
@@ -1062,8 +1064,11 @@ pub struct QualityCfg {
     pub enabled: bool,
     /// `reachability` / `playlist` / `speed` / `full`。
     pub probe_mode: String,
-    /// `interval` 或 `cron`。
+    /// `interval`、`cron` 或 `daily`。
     pub schedule: String,
+    /// 每天固定时间点，`HH:MM`，服务器本地时区。按时间升序。
+    #[serde(default = "default_global_daily_times")]
+    pub daily_times: Vec<String>,
     /// 周期小时数。1–8760。
     pub interval_hours: u64,
     /// 5 段 cron 表达式。
@@ -1123,6 +1128,7 @@ impl Default for QualityCfg {
             enabled: false,
             probe_mode: "reachability".into(),
             schedule: "interval".into(),
+            daily_times: default_global_daily_times(),
             interval_hours: 6,
             cron: "0 */6 * * *".into(),
             guard_enabled: true,
@@ -3152,6 +3158,27 @@ mod tests {
         assert_eq!(quality.result_retention_days, 7);
         assert_eq!(quality.gate_time_budget_secs, 0, "默认不限制单轮时限");
         assert_eq!(quality.budget_mb_per_run, 0, "默认不限制单轮流量");
+    }
+
+    #[test]
+    fn quality_daily_times_default_and_normalize() {
+        let quality = QualityCfg::default();
+        assert_eq!(quality.daily_times, vec!["03:30".to_string()]);
+
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "quality": {
+                "schedule": "daily",
+                "daily_times": ["18:00", " 03:30 ", "", "18:00"]
+            }
+        }))
+        .expect("解析");
+        config.normalize();
+        assert_eq!(config.quality.daily_times, vec!["03:30", "18:00"]);
+
+        let missing: Config =
+            serde_json::from_value(serde_json::json!({ "quality": { "schedule": "daily" } }))
+                .expect("解析");
+        assert_eq!(missing.quality.daily_times, vec!["03:30".to_string()]);
     }
 
     #[test]

@@ -996,6 +996,9 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - 类型：number。
 - 口径与 exemptions 一致。
 - 只计显式免检频道。
+- `schedule` 含 `mode`（`interval` / `cron` / `daily`）、`interval_hours`、`cron`、`daily_times`、`next_run_at`。
+
+`POST /api/panel/quality/schedule/preview` 接受 `mode: "daily"` 与 `daily_times`，返回未来 3 次运行时间。`daily_times` 为 1–24 个 `HH:MM`。
 
 ### 7.4 `POST /api/panel/quality/run`
 

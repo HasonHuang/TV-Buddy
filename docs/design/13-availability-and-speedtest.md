@@ -279,6 +279,7 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
     "enabled": false,
     "probe_mode": "reachability",
     "schedule": "interval",
+    "daily_times": ["03:30"],
     "interval_hours": 6,
     "cron": "0 */6 * * *",
     "timeout_secs": 20,
@@ -325,7 +326,8 @@ iptv-api 在生成结果清单时做校验。本项目的输出是代理入口�
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | 校验总开关。关闭时不做周期探测、不隐藏、不触发源副作用。 |
 | `probe_mode` | string | `reachability` | 探测档位：`reachability` / `playlist` / `speed` / `full`。 |
-| `schedule` | string | `interval` | `interval` 或 `cron`。 |
+| `schedule` | string | `interval` | `interval`、`cron` 或 `daily`。 |
+| `daily_times` | Vec\<String\> | `["03:30"]` | 每天时间点，`HH:MM`，服务器本地时区。1–24 个；保存时排序去重。 |
 | `interval_hours` | u64 | `6` | 周期小时数。范围 1–8760。 |
 | `cron` | string | `0 */6 * * *` | 5 段 cron 表达式。 |
 | `timeout_secs` | u64 | `20` | 单频道总超时。所有请求、读取、许可等待与 `ffprobe` 共用。 |

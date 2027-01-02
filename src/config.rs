@@ -135,8 +135,18 @@ fn validate_quality(quality: &crate::config::model::QualityCfg) -> anyhow::Resul
     ) {
         bail!("quality.probe_mode 不支持 {}", quality.probe_mode);
     }
-    if !matches!(quality.schedule.as_str(), "interval" | "cron") {
-        bail!("quality.schedule 只能是 interval 或 cron");
+    if !matches!(quality.schedule.as_str(), "interval" | "cron" | "daily") {
+        bail!("quality.schedule 只能是 interval、cron 或 daily");
+    }
+    if quality.schedule == "daily" {
+        if quality.daily_times.is_empty() {
+            bail!("quality.daily_times 至少需要一个 HH:MM");
+        }
+        if !valid_daily_times(&quality.daily_times) {
+            bail!("quality.daily_times 必须是 HH:MM，且最多 24 个");
+        }
+    } else if !quality.daily_times.is_empty() && !valid_daily_times(&quality.daily_times) {
+        bail!("quality.daily_times 必须是 HH:MM，且最多 24 个");
     }
     if !(1..=8760).contains(&quality.interval_hours) {
         bail!("quality.interval_hours 必须在 1–8760 之间");
@@ -922,6 +932,24 @@ mod tests {
         config.playlist.sources[0].schedule = "daily".into();
         let error = validate(&config).expect_err("源级与全局都没有时间时应拒绝");
         assert!(error.to_string().contains("每天时间"), "{error}");
+    }
+
+    #[test]
+    fn daily_quality_schedule_requires_valid_times() {
+        let mut config = Config::default();
+        config.quality.schedule = "daily".into();
+        config.quality.daily_times.clear();
+        let error = validate(&config).expect_err("每天定时没有时间点应拒绝");
+        assert!(error.to_string().contains("daily_times"), "{error}");
+
+        config.quality.daily_times = vec!["3:30".into()];
+        assert!(validate(&config).is_err(), "非法时间格式应拒绝");
+
+        config.quality.daily_times = vec!["03:30".into(), "18:00".into()];
+        validate(&config).expect("多个合法时间点应通过");
+
+        config.quality.schedule = "interval".into();
+        validate(&config).expect("非每天定时模式也接受已设置的每天时间");
     }
 
     #[test]

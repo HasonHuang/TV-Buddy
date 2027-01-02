@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   channelQualityDisplay,
   exemptLayerLabel,
+  qualityScheduleText,
 } from '../src/quality-display-core.js';
 
 const effective = (data, extra = {}) => ({
@@ -85,6 +86,26 @@ test('显式必检在全局状态未知时仍显示必检', () => {
   const existing = channelQualityDisplay(false, 'on', null, null);
   assert.equal(existing.badge, '必检');
   assert.match(existing.summary, /状态未知/);
+});
+
+test('质量调度文案覆盖间隔、cron 与每天时间', () => {
+  assert.equal(
+    qualityScheduleText({ mode: 'interval', interval_hours: 6, daily_times: [] }),
+    '每 6 小时',
+  );
+  assert.equal(
+    qualityScheduleText({ mode: 'cron', cron: '0 */6 * * *', daily_times: [] }),
+    'cron 0 */6 * * *',
+  );
+  assert.equal(
+    qualityScheduleText({ mode: 'daily', daily_times: ['03:30', '18:00'] }),
+    '每天 03:30、18:00',
+  );
+  assert.equal(
+    qualityScheduleText({ mode: 'daily', daily_times: ['03:30', '12:00', '18:00'] }),
+    '每天 03:30 等 3 个时间点',
+  );
+  assert.equal(qualityScheduleText({ mode: 'daily', daily_times: [] }), '每天定时');
 });
 
 test('免检层展示名不再包含手工失败隐藏', () => {

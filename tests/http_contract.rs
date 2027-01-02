@@ -11545,6 +11545,7 @@ async fn quality_api_returns_status_results_sources_and_effective_rules() {
         .unwrap();
     assert_eq!(status["enabled"], true);
     assert_eq!(status["schedule"]["mode"], "interval");
+    assert_eq!(status["schedule"]["daily_times"], json!(["03:30"]));
     assert_eq!(status["counts"]["admitted"], 1);
     assert_eq!(status["counts"]["probe_errors_7d"], 0);
     assert_eq!(status["counts"]["sources"], 1);
@@ -12012,6 +12013,41 @@ async fn quality_run_api_reports_measure_only_and_rejects_bad_input() {
         .await
         .expect("坏 cron");
     assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
+
+    let daily_preview: serde_json::Value = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/quality/schedule/preview",
+            fixture.base
+        ))
+        .header("authorization", auth.clone())
+        .header("content-type", "application/json")
+        .body(r#"{"mode":"daily","daily_times":["18:00","03:30"]}"#)
+        .send()
+        .await
+        .expect("每天时间预览")
+        .text()
+        .await
+        .map(|text| serde_json::from_str(&text).expect("解析每天时间预览"))
+        .unwrap();
+    let daily_times = daily_preview["times"].as_array().expect("未来时间");
+    assert_eq!(daily_times.len(), 3);
+    assert!(daily_times[0].as_i64() < daily_times[1].as_i64());
+    assert!(daily_times[1].as_i64() < daily_times[2].as_i64());
+
+    let bad_daily = fixture
+        .client
+        .post(format!(
+            "{}/api/panel/quality/schedule/preview",
+            fixture.base
+        ))
+        .header("authorization", auth.clone())
+        .header("content-type", "application/json")
+        .body(r#"{"mode":"daily","daily_times":[]}"#)
+        .send()
+        .await
+        .expect("空每天时间");
+    assert_eq!(bad_daily.status(), StatusCode::BAD_REQUEST);
 
     let started: serde_json::Value = fixture
         .client

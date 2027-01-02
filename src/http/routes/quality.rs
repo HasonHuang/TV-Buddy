@@ -411,6 +411,7 @@ fn status_json(state: &AppState, ready: bool) -> Value {
             "mode": config.quality.schedule,
             "interval_hours": config.quality.interval_hours,
             "cron": config.quality.cron,
+            "daily_times": config.quality.daily_times,
             "next_run_at": next_run_at,
         },
         "counts": {
@@ -904,6 +905,7 @@ struct SchedulePreviewRequest {
     mode: String,
     interval_hours: u64,
     cron: String,
+    daily_times: Vec<String>,
 }
 
 impl SchedulePreviewRequest {
@@ -913,8 +915,8 @@ impl SchedulePreviewRequest {
             .and_then(Value::as_str)
             .unwrap_or("interval")
             .to_string();
-        if mode != "interval" && mode != "cron" {
-            return Err(ApiError::bad_request("mode 只能是 interval 或 cron"));
+        if mode != "interval" && mode != "cron" && mode != "daily" {
+            return Err(ApiError::bad_request("mode 只能是 interval、cron 或 daily"));
         }
         let interval_hours = body
             .get("interval_hours")
@@ -928,10 +930,30 @@ impl SchedulePreviewRequest {
         if mode == "cron" && crate::cron::parse_cron(&cron).is_err() {
             return Err(ApiError::bad_request("cron 不是有效的 5 段表达式"));
         }
+        let daily_times = match body.get("daily_times") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut times = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err(ApiError::bad_request("daily_times 只能包含字符串"));
+                    };
+                    times.push(text.trim().to_string());
+                }
+                times
+            }
+            Some(_) => return Err(ApiError::bad_request("daily_times 必须是数组")),
+        };
+        if mode == "daily" && !crate::config::valid_daily_times(&daily_times) {
+            return Err(ApiError::bad_request(
+                "daily_times 必须是 HH:MM，且 1–24 个",
+            ));
+        }
         Ok(Self {
             mode,
             interval_hours,
             cron,
+            daily_times,
         })
     }
 }
@@ -946,13 +968,27 @@ pub async fn schedule_preview(
     let config = state.snapshot();
     let now = crate::schedule::now_epoch();
     let offset = config.server.timezone_offset_hours as i64;
-    let times = if request.mode == "cron" {
-        crate::cron::cron_preview(&request.cron, now, offset, 3)
-            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
-    } else {
-        (1..=3)
+    let times = match request.mode.as_str() {
+        "cron" => crate::cron::cron_preview(&request.cron, now, offset, 3)
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?,
+        "daily" => {
+            let minutes = crate::quality::schedule::daily_minutes(&request.daily_times);
+            let mut out = Vec::with_capacity(3);
+            let mut cursor = now.max(0) as u64;
+            for _ in 0..3 {
+                let next = crate::subscription::next_daily_after(
+                    cursor,
+                    config.server.timezone_offset_hours,
+                    &minutes,
+                );
+                out.push(next as i64);
+                cursor = next;
+            }
+            out
+        }
+        _ => (1..=3)
             .map(|index| now + (request.interval_hours * index) as i64 * 3_600)
-            .collect()
+            .collect(),
     };
     Ok(Json(json!({ "times": times })))
 }
@@ -1130,6 +1166,38 @@ mod tests {
     fn schedule_preview_rejects_bad_cron() {
         let body = serde_json::json!({ "mode": "cron", "cron": "bad" });
         assert!(SchedulePreviewRequest::from_json(&body).is_err());
+    }
+
+    #[test]
+    fn schedule_preview_accepts_daily_times() {
+        let body = serde_json::json!({ "mode": "daily", "daily_times": ["03:30", "18:00"] });
+        let request = SchedulePreviewRequest::from_json(&body).expect("parse");
+        assert_eq!(request.mode, "daily");
+        assert_eq!(request.daily_times, vec!["03:30", "18:00"]);
+    }
+
+    #[test]
+    fn schedule_preview_rejects_bad_daily_times() {
+        let empty = serde_json::json!({ "mode": "daily", "daily_times": [] });
+        assert!(SchedulePreviewRequest::from_json(&empty).is_err());
+        let missing = serde_json::json!({ "mode": "daily" });
+        assert!(SchedulePreviewRequest::from_json(&missing).is_err());
+        let bad = serde_json::json!({ "mode": "daily", "daily_times": ["3:30"] });
+        assert!(SchedulePreviewRequest::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn status_exposes_daily_schedule_times() {
+        let mut config = quality_config();
+        config.quality.schedule = "daily".into();
+        config.quality.daily_times = vec!["03:30".into(), "18:00".into()];
+        let fixture = RouteFixture::new(config);
+        let body = status_json(&fixture.state, false);
+        assert_eq!(body["schedule"]["mode"], "daily");
+        assert_eq!(
+            body["schedule"]["daily_times"],
+            serde_json::json!(["03:30", "18:00"])
+        );
     }
 
     #[test]
