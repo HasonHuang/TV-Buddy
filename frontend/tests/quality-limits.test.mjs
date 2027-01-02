@@ -7,37 +7,37 @@ import {
   qualityLimitAdvice,
 } from '../src/quality-limits.js';
 
-test('测速筛查预设满足 17 秒单频道检测时长', () => {
-  const advice = qualityLimitAdvice({
-    probeMode: 'speed',
-    timeoutSecs: 17,
-    speedTimeoutSecs: 9,
-    sampleSecs: 4,
-    sampleSegments: 3,
-    sampleBytesKb: 8192,
-    ffprobe: false,
-    ffprobeTimeoutSecs: 5,
-  });
-  assert.equal(advice.suggestedSpeedTimeoutSecs, 9);
-  assert.equal(advice.suggestedChannelTimeoutSecs, 17);
-  assert.equal(advice.maxHlsBytesKb, 24576);
-  assert.equal(advice.hasWarning, false);
-  assert.equal(advice.canApply, false);
-});
-
-test('精准测速预设满足 20 秒单频道检测时长', () => {
+test('测速筛查预设满足 20 秒单频道检测时长', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'speed',
     timeoutSecs: 20,
     speedTimeoutSecs: 10,
     sampleSecs: 5,
     sampleSegments: 3,
-    sampleBytesKb: 16384,
+    sampleBytesKb: 8192,
     ffprobe: false,
     ffprobeTimeoutSecs: 5,
   });
   assert.equal(advice.suggestedSpeedTimeoutSecs, 10);
   assert.equal(advice.suggestedChannelTimeoutSecs, 20);
+  assert.equal(advice.maxHlsBytesKb, 24576);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
+});
+
+test('精准测速预设满足 29 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'speed',
+    timeoutSecs: 29,
+    speedTimeoutSecs: 13,
+    sampleSecs: 8,
+    sampleSegments: 3,
+    sampleBytesKb: 16384,
+    ffprobe: false,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 13);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 29);
   assert.equal(advice.maxHlsBytesKb, 49152);
   assert.equal(advice.hasWarning, false);
   assert.equal(advice.canApply, false);
