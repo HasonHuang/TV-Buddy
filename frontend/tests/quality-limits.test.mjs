@@ -25,6 +25,24 @@ test('测速筛查预设满足 20 秒单频道检测时长', () => {
   assert.equal(advice.canApply, false);
 });
 
+test('均衡测速预设满足 23 秒单频道检测时长', () => {
+  const advice = qualityLimitAdvice({
+    probeMode: 'speed',
+    timeoutSecs: 23,
+    speedTimeoutSecs: 11,
+    sampleSecs: 6,
+    sampleSegments: 3,
+    sampleBytesKb: 8192,
+    ffprobe: false,
+    ffprobeTimeoutSecs: 5,
+  });
+  assert.equal(advice.suggestedSpeedTimeoutSecs, 11);
+  assert.equal(advice.suggestedChannelTimeoutSecs, 23);
+  assert.equal(advice.maxHlsBytesKb, 24576);
+  assert.equal(advice.hasWarning, false);
+  assert.equal(advice.canApply, false);
+});
+
 test('精准测速预设满足 29 秒单频道检测时长', () => {
   const advice = qualityLimitAdvice({
     probeMode: 'speed',

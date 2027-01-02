@@ -155,6 +155,20 @@ const QUALITY_PRESETS: QualityPreset[] = [
     }),
   },
   {
+    id: 'balanced-speed',
+    label: '均衡测速',
+    desc: '从最新切片开始顺序采样 3 个切片，每段最多 6 秒。平衡检测时长与测速准确度，适合日常定时检测。',
+    values: presetValues({
+      'quality.probe_mode': 'speed',
+      'quality.timeout_secs': 23,
+      'quality.speed_timeout_secs': 11,
+      'quality.concurrency': 4,
+      'quality.sample_bytes_kb': 8192,
+      'quality.sample_secs': 6,
+      'quality.sample_segments': 3,
+    }),
+  },
+  {
     id: 'accurate-speed',
     label: '精准测速',
     desc: '从最新切片开始顺序采样 3 个切片，每段最多 8 秒。字节上限更高，单段读取更长，减少首包与突发影响。适合需要准确速率的场景。',
