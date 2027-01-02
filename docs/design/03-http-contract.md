@@ -458,7 +458,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | `POST` | `/api/panel/epg/rules/preview` | Bearer | 同规则对象；返回 `lookahead_secs` 与节目单未来窗口内的命中节目（最多 48 小时） |
 | `DELETE` | `/api/panel/epg/rules/{id}` | Bearer | 删除规则与它生成的待执行任务 |
 | `POST` | `/api/panel/epg/extra` | Bearer | `{"action":"add","source_id","source_channel_id","out_id","out_name"}`；`{"action":"remove","source_id","source_channel_id"}`；批量 `items[]` |
-| `GET` | `/api/panel/epg/match-report` | Bearer | `text/plain`：`matched_count=… empty_count=… extra_count=…` + 表格 |
+| `GET` | `/api/panel/epg/match-report` | Bearer | 默认 `text/plain`：`matched_count=… empty_count=… extra_count=…` + 表格；`?format=json` 返回 `{"summary":{"matched","empty","extra"},"items":[{gid,cid,name,out_id,via,source_id,programmes}]}` |
 | `GET` | `/api/panel/epg/scripts` | Bearer | `{"python":<版本或 null>,"scripts":[{"name","size"}]}` |
 | `POST` | `/api/panel/epg/script` | Bearer | `{"name","content"}`；只接受 `.py`；`{"ok":true,"script":{…}}` |
 | `POST` | `/api/panel/epg/script-delete` | Bearer | `{"name"}`；`{"ok":true,"removed":<bool>}` |

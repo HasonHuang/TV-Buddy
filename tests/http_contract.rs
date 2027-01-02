@@ -3217,6 +3217,36 @@ async fn epg_manual_mapping_and_match_report() {
     assert!(report.contains("manual"), "{report}");
     assert!(report.contains("s1"), "{report}");
 
+    let report: serde_json::Value = serde_json::from_str(
+        &fixture
+            .client
+            .get(format!(
+                "{}/api/panel/epg/match-report?format=json",
+                fixture.base
+            ))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .expect("JSON 报告")
+            .text()
+            .await
+            .expect("报告正文"),
+    )
+    .expect("JSON");
+    assert_eq!(report["summary"]["matched"], 1);
+    assert_eq!(report["summary"]["empty"], 0);
+    assert_eq!(report["summary"]["extra"], 0);
+    let item = report["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["gid"] == "pg" && item["cid"] == "c1")
+        .expect("pg/c1 行");
+    assert_eq!(item["via"], "manual");
+    assert_eq!(item["source_id"], "s1");
+    assert_eq!(item["name"], "媒体清单频道");
+    assert!(item["programmes"].is_number());
+
     // 清空映射后回到自动匹配。
     assert_eq!(
         post(

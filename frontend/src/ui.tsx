@@ -11,6 +11,7 @@ import {
 import { createPortal } from 'react-dom';
 
 import { Icon, type IconName } from './icons';
+import { pageWindow, PAGE_SIZES } from './pager-core.js';
 import { currentTheme, toggleTheme, watchSystemTheme, type Theme } from './theme';
 
 /** 明暗主题开关。
@@ -1324,4 +1325,115 @@ export function useToast() {
   ) : null;
 
   return { node, ok, err };
+}
+
+/** 列表分页状态：每页条数、当前页与当前页行。 */
+export function usePagedList<T>(
+  items: T[],
+  options: { initialSize?: number; resetKey?: string | number | boolean | null } = {},
+) {
+  const { initialSize = 50, resetKey = null } = options;
+  const [state, setState] = useState({ page: 0, pageSize: initialSize, resetKey });
+  let active = state;
+  // 筛选条件变化时，在本次渲染就回到第 1 页，避免先闪出旧页数据。
+  if (state.resetKey !== resetKey) {
+    active = { ...state, page: 0, resetKey };
+    setState(active);
+  }
+  const view = pageWindow(items.length, active.page, active.pageSize);
+  // 列表变短后当前页可能越界，收到最后一页。
+  if (view.page !== active.page) {
+    active = { ...active, page: view.page };
+    setState(active);
+  }
+  const setPage = useCallback((next: number) => {
+    setState((current) => ({ ...current, page: next }));
+  }, []);
+  const setPageSize = useCallback((next: number) => {
+    setState((current) => ({ ...current, pageSize: next, page: 0 }));
+  }, []);
+
+  return {
+    page: view.page,
+    pages: view.pages,
+    pageSize: active.pageSize,
+    setPage,
+    setPageSize,
+    rows: items.slice(view.start, view.end),
+    total: items.length,
+    start: view.start,
+    end: view.end,
+  };
+}
+
+/** 列表分页条。超过一页时显示；否则不占空间。 */
+export function ListPager({
+  total,
+  page,
+  pageSize,
+  onPage,
+  onPageSize,
+  summary,
+  pageSizes = PAGE_SIZES,
+}: {
+  total: number;
+  page: number;
+  pageSize: number;
+  onPage: (page: number) => void;
+  onPageSize: (size: number) => void;
+  summary?: React.ReactNode;
+  pageSizes?: number[];
+}) {
+  const view = pageWindow(total, page, pageSize);
+  const smallest = Math.min(...pageSizes);
+  // 列表很短且已用最小每页条数时不占空间。否则保留分页条，让用户能改回较小条数。
+  if (total === 0 || (total <= pageSize && pageSize <= smallest)) return null;
+  const showNav = view.pages > 1;
+  const from = total === 0 ? 0 : view.start + 1;
+  return (
+    <div className="table-pager">
+      <span className="muted">{summary ?? `共 ${total} 条`}</span>
+      <div className="pager-actions" role="group" aria-label="分页">
+        {showNav && (
+          <span className="muted pager-range">
+            第 {view.page + 1} / {view.pages} 页 · {from}–{view.end}
+          </span>
+        )}
+        {showNav && (
+          <button
+            className="ghost"
+            disabled={view.page === 0}
+            onClick={() => onPage(view.page - 1)}
+            aria-label="上一页"
+          >
+            上一页
+          </button>
+        )}
+        {showNav && (
+          <button
+            className="ghost"
+            disabled={view.page >= view.pages - 1}
+            onClick={() => onPage(view.page + 1)}
+            aria-label="下一页"
+          >
+            下一页
+          </button>
+        )}
+        <span className="pager-size">
+          <span className="muted">每页</span>
+          <Select
+            aria-label="每页条数"
+            value={String(pageSize)}
+            options={pageSizes.map((size) => ({
+              value: String(size),
+              label: `${size} 条`,
+            }))}
+            onChange={(next) => onPageSize(Number(next))}
+            compact
+            width={88}
+          />
+        </span>
+      </div>
+    </div>
+  );
 }

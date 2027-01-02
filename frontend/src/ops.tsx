@@ -4,13 +4,33 @@
  * 接口：`/api/panel/security/*`、`/api/panel/logs`、`/api/panel/{backup,restore}`。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { api, apiText, getToken, putConfig } from './api';
-import { EpgBindingsTab, EpgRulesTab, EpgSourcesTab } from './epg';
+import { api, getToken, putConfig } from './api';
+import {
+  EpgBindingsTab,
+  EpgRulesTab,
+  EpgSourcesTab,
+  matchViaLabel,
+  type BindingRow,
+  type Source,
+} from './epg';
 import { Icon } from './icons';
 import { ScriptManagerCard } from './scripts';
-import { Badge, Confirm, Field, Loading, NumberBox, PageHead, Select, Tip } from './ui';
+import {
+  Badge,
+  Card,
+  Confirm,
+  Empty,
+  Field,
+  ListPager,
+  Loading,
+  NumberBox,
+  PageHead,
+  Select,
+  Tip,
+  usePagedList,
+} from './ui';
 
 type IpEntry = {
   ip: string;
@@ -1123,10 +1143,15 @@ function EpgTranslateCard({ onChanged }: { onChanged: () => void }) {
 
   if (!config) {
     return (
-      <div className="card">
-        <h2>节目单翻译</h2>
-        {error ? <div className="msg err">{error}</div> : <Loading compact text="读取翻译配置…" />}
-      </div>
+      <Card title="节目单翻译" note="把节目名称和简介翻译成目标语言。">
+        {error ? (
+          <div className="msg err" role="alert">
+            {error}
+          </div>
+        ) : (
+          <Loading compact text="读取翻译配置…" />
+        )}
+      </Card>
     );
   }
 
@@ -1231,18 +1256,12 @@ function EpgTranslateCard({ onChanged }: { onChanged: () => void }) {
   };
 
   return (
-    <div className="card">
-      <div className="row between">
-        <div>
-          <h2>
-            节目单翻译
-            <Tip text="译文会写进节目单。保存后用于下一次翻译。" />
-          </h2>
-          <p className="muted">
-            把节目名称和简介翻译成目标语言。译文会写进节目单。
-          </p>
-        </div>
-        <div className="row">
+    <Card
+      title="节目单翻译"
+      tip="译文会写进节目单。保存后用于下一次翻译。"
+      note="把节目名称和简介翻译成目标语言。译文会写进节目单。"
+      actions={
+        <>
           <button
             className="ghost"
             title="用已保存的配置探测 MTranServer"
@@ -1266,94 +1285,105 @@ function EpgTranslateCard({ onChanged }: { onChanged: () => void }) {
           >
             {busy ? '处理中…' : '保存翻译设置'}
           </button>
-        </div>
+        </>
+      }
+    >
+      <div className="epg-translate-status">
+        <Badge tone={status?.enabled ? 'ok' : 'muted'}>
+          {status?.enabled ? '已启用' : '未启用'}
+        </Badge>
+        <span className="muted">
+          引擎 {status?.engine ?? '—'} · 目标 {status?.targets?.join(' / ') || '—'} · 缓存{' '}
+          {status?.cache ?? 0} 条
+        </span>
       </div>
 
-      <div className="fields">
-        <Field label="启用" tip="开启后翻译节目信息。">
-          <Select
-            ariaLabel="启用"
-            value={translate.enabled === true ? 'on' : 'off'}
-            options={[
-              { value: 'off', label: '关闭' },
-              { value: 'on', label: '开启' },
-            ]}
-            onChange={(next) => setKey('enabled', next === 'on')}
-          />
-        </Field>
-        <Field label="翻译服务" tip="选择用哪个服务翻译。">
-          <Select
-            ariaLabel="翻译服务"
-            value={text('engine') || 'mtran'}
-            options={[
-              { value: 'mtran', label: 'MTranServer', desc: '在本机或局域网自建。' },
-              { value: 'google', label: 'Google', desc: '使用 Google 的在线翻译。' },
-            ]}
-            onChange={(next) => setKey('engine', next)}
-          />
-        </Field>
-        <label className="field">
-          <span>MTranServer 地址</span>
-          <input
-            placeholder="http://127.0.0.1:8989"
-            value={text('mtran_url')}
-            onChange={(event) => setKey('mtran_url', event.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>访问令牌（可选）</span>
-          <input
-            value={text('mtran_token')}
-            onChange={(event) => setKey('mtran_token', event.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>每次翻译条数</span>
-          <NumberBox
-            min={1}
-            max={500}
-            value={num('mtran_batch')}
-            onChange={(next) => setKey('mtran_batch', Number(next) || 0)}
-          />
-        </label>
-        <label className="field">
-          <span>每轮最多翻译条数</span>
-          <NumberBox
-            min={0}
-            value={num('mtran_max_per_round')}
-            onChange={(next) => setKey('mtran_max_per_round', Number(next) || 0)}
-          />
-        </label>
-      </div>
-      <div className="fields">
-        <label className="field">
-          <span>源语言</span>
-          <input
-            value={text('mtran_source') || 'auto'}
-            onChange={(event) => setKey('mtran_source', event.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>目标语言（每行一个）</span>
-          <textarea
-            rows={3}
-            placeholder="zh-cn"
-            value={targets}
-            onChange={(event) => setTargets(event.target.value)}
-          />
-        </label>
-        <Field label="译文位置" tip="译文放在节目名上方还是下方">
-          <Select
-            ariaLabel="译文位置"
-            value={translate.translation_first === true ? 'first' : 'second'}
-            options={[
-              { value: 'first', label: '译文在上（原文在下）' },
-              { value: 'second', label: '原文在上' },
-            ]}
-            onChange={(next) => setKey('translation_first', next === 'first')}
-          />
-        </Field>
-      </div>
+      <section className="epg-form-section">
+        <h4 className="section-title">服务</h4>
+        <div className="fields">
+          <Field label="启用" tip="开启后翻译节目信息。">
+            <Select
+              aria-label="启用翻译"
+              value={translate.enabled === true ? 'on' : 'off'}
+              options={[
+                { value: 'off', label: '关闭' },
+                { value: 'on', label: '开启' },
+              ]}
+              onChange={(next) => setKey('enabled', next === 'on')}
+            />
+          </Field>
+          <Field label="翻译服务" tip="选择用哪个服务翻译。">
+            <Select
+              aria-label="翻译服务"
+              value={text('engine') || 'mtran'}
+              options={[
+                { value: 'mtran', label: 'MTranServer', desc: '在本机或局域网自建。' },
+                { value: 'google', label: 'Google', desc: '使用 Google 的在线翻译。' },
+              ]}
+              onChange={(next) => setKey('engine', next)}
+            />
+          </Field>
+          <Field label="MTranServer 地址" tip="本机或局域网自建服务的地址。">
+            <input
+              placeholder="http://127.0.0.1:8989"
+              value={text('mtran_url')}
+              onChange={(event) => setKey('mtran_url', event.target.value)}
+            />
+          </Field>
+          <Field label="访问令牌（可选）" tip="MTranServer 需要鉴权时填写。">
+            <input
+              value={text('mtran_token')}
+              onChange={(event) => setKey('mtran_token', event.target.value)}
+            />
+          </Field>
+          <Field label="每次翻译条数" tip="每批发送的节目条数。">
+            <NumberBox
+              min={1}
+              max={500}
+              value={num('mtran_batch')}
+              onChange={(next) => setKey('mtran_batch', Number(next) || 0)}
+            />
+          </Field>
+          <Field label="每轮最多翻译条数" tip="0 表示不限制。">
+            <NumberBox
+              min={0}
+              value={num('mtran_max_per_round')}
+              onChange={(next) => setKey('mtran_max_per_round', Number(next) || 0)}
+            />
+          </Field>
+        </div>
+      </section>
+
+      <section className="epg-form-section">
+        <h4 className="section-title">语言与输出</h4>
+        <div className="fields">
+          <Field label="源语言" tip="自动检测时填 auto。">
+            <input
+              value={text('mtran_source') || 'auto'}
+              onChange={(event) => setKey('mtran_source', event.target.value)}
+            />
+          </Field>
+          <Field label="目标语言（每行一个）" tip="每行写一个语言代码。">
+            <textarea
+              rows={3}
+              placeholder="zh-cn"
+              value={targets}
+              onChange={(event) => setTargets(event.target.value)}
+            />
+          </Field>
+          <Field label="译文位置" tip="译文放在节目名上方还是下方。">
+            <Select
+              aria-label="译文位置"
+              value={translate.translation_first === true ? 'first' : 'second'}
+              options={[
+                { value: 'first', label: '译文在上（原文在下）' },
+                { value: 'second', label: '原文在上' },
+              ]}
+              onChange={(next) => setKey('translation_first', next === 'first')}
+            />
+          </Field>
+        </div>
+      </section>
 
       <div className="row">
         <button
@@ -1364,19 +1394,23 @@ function EpgTranslateCard({ onChanged }: { onChanged: () => void }) {
         >
           立即翻译
         </button>
-        <span className="muted">
-          状态：{status?.enabled ? '已启用' : '未启用'}；引擎 {status?.engine ?? '—'}；
-          目标 {status?.targets?.join('/') || '—'}；缓存 {status?.cache ?? 0} 条
-        </span>
+        <span className="muted">立即翻译使用已保存的设置。</span>
       </div>
 
-      {note && <div className="msg ok">{note}</div>}
-      {error && <div className="msg err">{error}</div>}
-    </div>
+      {note && (
+        <div className="msg ok" role="status">
+          {note}
+        </div>
+      )}
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+    </Card>
   );
 }
 
-/** 采集节奏：`[epg].cron` + `cron-preview` 校验（A5 的下半部分）。 */
 function EpgCronCard({ onChanged }: { onChanged: () => void }) {
   const [expr, setExpr] = useState('');
   const [saved, setSaved] = useState('');
@@ -1442,24 +1476,30 @@ function EpgCronCard({ onChanged }: { onChanged: () => void }) {
   };
 
   return (
-    <div className="card">
-      <h2>采集节奏</h2>
-      <p className="muted">
-        cron 表达式（5 段：分 时 日 月 周），按{' '}
+    <Card
+      title="采集节奏"
+      tip="采集节奏决定自动更新的频率。手动「立即采集」不受影响。"
+      note="改动写入配置，但 [epg] 段只在启动时读取，需重启后重新排程。"
+    >
+      <p className="muted epg-section-note">
+        cron 表达式使用 5 段：分 时 日 月 周。按{' '}
         <code className="mono">[server].timezone_offset_hours</code> 解释。默认{' '}
-        <code className="mono">0 */4 * * *</code>。<code className="mono">[epg]</code>{' '}
-        段在启动时读取，改动需重启才生效。
+        <code className="mono">0 */4 * * *</code>。
       </p>
-      <div className="row">
+      <Field
+        label="cron 表达式"
+        tip="5 段 cron：分 时 日 月 周。改动后需重启才重新排程。"
+      >
         <input
           className="mono"
           aria-label="cron 表达式"
-          title="5 段 cron：分 时 日 月 周。改动后需重启才重新排程"
-          style={{ flex: 2 }}
           value={expr}
           onChange={(event) => setExpr(event.target.value)}
         />
+      </Field>
+      <div className="row">
         <button
+          type="button"
           className="ghost"
           title="校验表达式并显示接下来的执行时间"
           onClick={() => void preview()}
@@ -1467,26 +1507,37 @@ function EpgCronCard({ onChanged }: { onChanged: () => void }) {
           预览
         </button>
         <button
+          type="button"
           title="保存采集节奏；[epg] 段需重启后生效"
           disabled={busy || expr.trim() === saved}
           onClick={() => void save()}
         >
           {busy ? '保存中…' : '保存'}
         </button>
-        <Tip text="采集节奏决定自动更新的频率。手动「立即采集」不受影响。" />
       </div>
       {next.length > 0 && (
-        <ul className="muted">
-          {next.map((item) => (
-            <li key={item} className="mono">
-              {item}
-            </li>
-          ))}
-        </ul>
+        <div className="epg-cron-preview">
+          <span className="muted">接下来的触发时间</span>
+          <ul className="epg-cron-next">
+            {next.map((item) => (
+              <li key={item} className="mono">
+                {item}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
-      {note && <div className="msg ok">{note}</div>}
-      {error && <div className="msg err">{error}</div>}
-    </div>
+      {note && (
+        <div className="msg ok" role="status">
+          {note}
+        </div>
+      )}
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -1623,6 +1674,9 @@ export function EpgPanelPage() {
   const last = status?.last_success
     ? new Date(status.last_success * 1000).toLocaleString()
     : '—';
+  const mappingEntries = useMemo(() => Object.entries(data.mappings), [data.mappings]);
+  const mappingPages = usePagedList(mappingEntries);
+  const extraPages = usePagedList(data.extra);
 
   return (
     <>
@@ -1663,245 +1717,346 @@ export function EpgPanelPage() {
           {busy ? '采集中…' : '立即采集'}
         </button>
       </PageHead>
+      {message && (
+        <div className="msg ok" role="status">
+          {message}
+        </div>
+      )}
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
       {loading ? (
         <Loading text="读取节目指南状态…" />
       ) : (
         <>
-      <div className="tabs" role="tablist">
-        {(
-          [
-            ['bindings', '频道绑定'],
-            ['sources', 'EPG 源'],
-            ['rules', '关键字规则'],
-            ['advanced', '高级'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            role="tab"
-            aria-selected={tab === id}
-            className={tab === id ? 'tab active' : 'tab'}
-            onClick={() => setTab(id)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {tab === 'bindings' && <EpgBindingsTab />}
-      {tab === 'sources' && <EpgSourcesTab />}
-      {tab === 'rules' && <EpgRulesTab />}
-      {tab === 'advanced' && (
-        <>
-      <div className="card">
-        <h2>节目单状态</h2>
-        <dl>
-          <dt>节目源</dt>
-          <dd>{status?.sources ?? 0} 个</dd>
-          <dt>频道 / 节目</dt>
-          <dd>
-            {status?.channels ?? 0} / {status?.programmes ?? 0}
-          </dd>
-          <dt>保留</dt>
-          <dd>
-            已过 {status?.keep_days ?? 0} 天、未来 {status?.future_days ?? 0} 天
-          </dd>
-          <dt>最近成功</dt>
-          <dd>{last}</dd>
-          <dt>最近错误</dt>
-          <dd className="mono ellipsis">{status?.last_error ?? '—'}</dd>
-        </dl>
-        {message && <div className="msg ok">{message}</div>}
-        {error && <div className="msg err">{error}</div>}
-      </div>
-      <EpgCronCard onChanged={() => void load()} />
-      <EpgTranslateCard onChanged={() => void load()} />
-      <EpgModelsCard />
-      <ScriptManagerCard kind="epg" />
-      <EpgMatchReportCard />
-      <EpgViewerCard />
-      <div className="card">
-        <h2>频道对应关系</h2>
-        <div className="fields">
-          <Field label="本地分组" tip="要匹配的本地分组。填分组 ID。">
-            <input
-              placeholder="gid"
-              value={mapping.gid}
-              onChange={(event) => setMapping({ ...mapping, gid: event.target.value })}
-            />
-          </Field>
-          <Field label="本地频道" tip="要匹配的本地频道。填频道 ID。">
-            <input
-              placeholder="cid"
-              value={mapping.cid}
-              onChange={(event) => setMapping({ ...mapping, cid: event.target.value })}
-            />
-          </Field>
-          <Field label="节目源" tip="节目源的标识。在节目源设置里查看。">
-            <input
-              placeholder="source_id"
-              value={mapping.source_id}
-              onChange={(event) => setMapping({ ...mapping, source_id: event.target.value })}
-            />
-          </Field>
-          <Field label="源频道" tip="节目源里的频道标识。">
-            <input
-              placeholder="source_channel_id"
-              value={mapping.source_channel_id}
-              onChange={(event) =>
-                setMapping({ ...mapping, source_channel_id: event.target.value })
-              }
-            />
-          </Field>
-        </div>
-        <div className="row">
-          <button title="保存这条频道与节目源的对应关系" onClick={() => void saveMapping()}>
-            保存对应关系
-          </button>
-          <Tip text="对应关系决定本地频道显示哪个节目源的节目单。" />
-        </div>
-        <div className="table-wrap">
-        <table className="table">
-          <thead>
-            <tr>
-              <th>频道</th>
-              <th>源</th>
-              <th>源频道</th>
-              <th>源名称</th>
-              <th className="right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {Object.entries(data.mappings).map(([key, item]) => (
-              <tr key={key}>
-                <td className="mono">{key}</td>
-                <td className="mono">{item.source_id}</td>
-                <td className="mono">{item.source_channel_id}</td>
-                <td>{item.source_display_name || item.source_name || '—'}</td>
-                <td className="right">
-                  <button
-                    className="icon-btn"
-                    title="删除这条对应关系"
-                    onClick={() => void removeMapping(key)}
-                  >
-                    清除
-                  </button>
-                </td>
-              </tr>
+          <div className="tabs" role="tablist">
+            {(
+              [
+                ['bindings', '频道绑定'],
+                ['sources', 'EPG 源'],
+                ['rules', '关键字规则'],
+                ['advanced', '高级'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                role="tab"
+                aria-selected={tab === id}
+                className={tab === id ? 'tab active' : 'tab'}
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </button>
             ))}
-            {Object.keys(data.mappings).length === 0 && (
-              <tr>
-                <td colSpan={5} className="muted">
-                  暂无对应关系。
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-        </div>
-      </div>
+          </div>
+          {tab === 'bindings' && <EpgBindingsTab />}
+          {tab === 'sources' && <EpgSourcesTab />}
+          {tab === 'rules' && <EpgRulesTab />}
+          {tab === 'advanced' && (
+            <>
+              <h3 className="section-title epg-section-heading">采集与运行</h3>
+              <Card title="节目单状态" note="采集结果与节目单覆盖范围。">
+                <div className="epg-stat-grid">
+                  <div className="epg-stat">
+                    <span className="muted">节目源</span>
+                    <strong>{status?.sources ?? 0} 个</strong>
+                  </div>
+                  <div className="epg-stat">
+                    <span className="muted">频道</span>
+                    <strong>{status?.channels ?? 0}</strong>
+                  </div>
+                  <div className="epg-stat">
+                    <span className="muted">节目</span>
+                    <strong>{status?.programmes ?? 0}</strong>
+                  </div>
+                  <div className="epg-stat">
+                    <span className="muted">保留</span>
+                    <strong>
+                      已过 {status?.keep_days ?? 0} 天 · 未来 {status?.future_days ?? 0} 天
+                    </strong>
+                  </div>
+                  <div className="epg-stat">
+                    <span className="muted">最近成功</span>
+                    <strong>{last}</strong>
+                  </div>
+                </div>
+                {status?.last_error && (
+                  <div className="msg err epg-status-error" role="alert">
+                    <span className="muted">最近错误</span>
+                    <p className="mono">{status.last_error}</p>
+                  </div>
+                )}
+              </Card>
+              <EpgCronCard onChanged={() => void load()} />
+              <EpgTranslateCard onChanged={() => void load()} />
+              <EpgModelsCard />
+              <ScriptManagerCard kind="epg" />
 
-      <EpgMatchToolsCard onPick={(pick) => setMapping(pick)} />
+              <h3 className="section-title epg-section-heading">匹配与报告</h3>
+              <EpgMatchReportCard />
+              <EpgMatchToolsCard onPick={(pick) => setMapping(pick)} />
+              <EpgViewerCard />
 
-      <div className="card">
-        <h2>额外频道</h2>
-        <div className="fields">
-          <Field label="节目源" tip="节目源的标识。在节目源设置里查看。">
-            <input
-              placeholder="source_id"
-              value={extra.source_id}
-              onChange={(event) => setExtra({ ...extra, source_id: event.target.value })}
-            />
-          </Field>
-          <Field label="源频道" tip="节目源里的频道标识。">
-            <input
-              placeholder="source_channel_id"
-              value={extra.source_channel_id}
-              onChange={(event) => setExtra({ ...extra, source_channel_id: event.target.value })}
-            />
-          </Field>
-          <Field label="输出 ID" tip="留空时使用源频道 ID。">
-            <input
-              placeholder="out_id（可空）"
-              value={extra.out_id}
-              onChange={(event) => setExtra({ ...extra, out_id: event.target.value })}
-            />
-          </Field>
-          <Field label="输出名称" tip="留空时使用源频道名称。">
-            <input
-              placeholder="out_name（可空）"
-              value={extra.out_name}
-              onChange={(event) => setExtra({ ...extra, out_name: event.target.value })}
-            />
-          </Field>
-        </div>
-        <div className="row">
-          <button
-            title="把源频道加入节目单，不需要本地频道"
-            onClick={() => void addExtra()}
-          >
-            添加额外频道
-          </button>
-          <Tip text="额外频道只出现在公开节目单里，不生成播放地址。" />
-        </div>
-        <div className="table-wrap">
-        <table className="table">
-          <thead>
-            <tr>
-              <th>源</th>
-              <th>源频道</th>
-              <th>输出 ID</th>
-              <th>输出名称</th>
-              <th className="right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.extra.map((item) => (
-              <tr key={`${item.source_id}/${item.source_channel_id}`}>
-                <td className="mono">{item.source_id}</td>
-                <td className="mono">{item.source_channel_id}</td>
-                <td className="mono">{item.out_id || '—'}</td>
-                <td>{item.out_name || '—'}</td>
-                <td className="right">
+              <h3 className="section-title epg-section-heading">对应关系</h3>
+              <Card
+                title="频道对应关系"
+                tip="对应关系决定本地频道显示哪个节目源的节目单。通常优先使用「频道绑定」页签。"
+                note="自动匹配失败时，可在这里手填源标识与源频道标识。"
+              >
+                <div className="fields">
+                  <Field label="本地分组" tip="要匹配的本地分组。填分组 ID。">
+                    <input
+                      placeholder="gid"
+                      value={mapping.gid}
+                      onChange={(event) => setMapping({ ...mapping, gid: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="本地频道" tip="要匹配的本地频道。填频道 ID。">
+                    <input
+                      placeholder="cid"
+                      value={mapping.cid}
+                      onChange={(event) => setMapping({ ...mapping, cid: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="节目源" tip="节目源的标识。在节目源设置里查看。">
+                    <input
+                      placeholder="source_id"
+                      value={mapping.source_id}
+                      onChange={(event) =>
+                        setMapping({ ...mapping, source_id: event.target.value })
+                      }
+                    />
+                  </Field>
+                  <Field label="源频道" tip="节目源里的频道标识。">
+                    <input
+                      placeholder="source_channel_id"
+                      value={mapping.source_channel_id}
+                      onChange={(event) =>
+                        setMapping({ ...mapping, source_channel_id: event.target.value })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="row">
                   <button
-                    className="icon-btn"
-                    title="从节目单移除这个额外频道"
-                    onClick={() => void removeExtra(item)}
+                    title="保存这条频道与节目源的对应关系"
+                    onClick={() => void saveMapping()}
                   >
-                    删除
+                    保存对应关系
                   </button>
-                </td>
-              </tr>
-            ))}
-            {data.extra.length === 0 && (
-              <tr>
-                <td colSpan={5} className="muted">
-                  暂无额外频道。
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-        </div>
-      </div>
-        </>
-      )}
+                </div>
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>频道</th>
+                        <th>源</th>
+                        <th>源频道</th>
+                        <th>源名称</th>
+                        <th className="right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mappingPages.rows.map(([key, item]) => (
+                        <tr key={key}>
+                          <td className="mono">{key}</td>
+                          <td className="mono">{item.source_id}</td>
+                          <td className="mono">{item.source_channel_id}</td>
+                          <td>{item.source_display_name || item.source_name || '—'}</td>
+                          <td className="right">
+                            <button
+                              className="ghost danger-text"
+                              title="删除这条对应关系"
+                              onClick={() => void removeMapping(key)}
+                            >
+                              清除
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {mappingPages.rows.length === 0 && (
+                        <tr>
+                          <td colSpan={5}>
+                            <Empty text="暂无对应关系。" />
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <ListPager
+                  total={mappingEntries.length}
+                  page={mappingPages.page}
+                  pageSize={mappingPages.pageSize}
+                  onPage={mappingPages.setPage}
+                  onPageSize={mappingPages.setPageSize}
+                  summary={`共 ${mappingEntries.length} 条对应关系`}
+                />
+              </Card>
+
+              <Card
+                title="额外频道"
+                tip="额外频道只出现在公开节目单里，不生成播放地址。"
+                note="不需要本地频道，也能把源频道加入公开节目单。"
+              >
+                <div className="fields">
+                  <Field label="节目源" tip="节目源的标识。在节目源设置里查看。">
+                    <input
+                      placeholder="source_id"
+                      value={extra.source_id}
+                      onChange={(event) => setExtra({ ...extra, source_id: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="源频道" tip="节目源里的频道标识。">
+                    <input
+                      placeholder="source_channel_id"
+                      value={extra.source_channel_id}
+                      onChange={(event) =>
+                        setExtra({ ...extra, source_channel_id: event.target.value })
+                      }
+                    />
+                  </Field>
+                  <Field label="输出 ID" tip="留空时使用源频道 ID。">
+                    <input
+                      placeholder="out_id（可空）"
+                      value={extra.out_id}
+                      onChange={(event) => setExtra({ ...extra, out_id: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="输出名称" tip="留空时使用源频道名称。">
+                    <input
+                      placeholder="out_name（可空）"
+                      value={extra.out_name}
+                      onChange={(event) => setExtra({ ...extra, out_name: event.target.value })}
+                    />
+                  </Field>
+                </div>
+                <div className="row">
+                  <button
+                    title="把源频道加入节目单，不需要本地频道"
+                    onClick={() => void addExtra()}
+                  >
+                    添加额外频道
+                  </button>
+                </div>
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>源</th>
+                        <th>源频道</th>
+                        <th>输出 ID</th>
+                        <th>输出名称</th>
+                        <th className="right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {extraPages.rows.map((item) => (
+                        <tr key={`${item.source_id}/${item.source_channel_id}`}>
+                          <td className="mono">{item.source_id}</td>
+                          <td className="mono">{item.source_channel_id}</td>
+                          <td className="mono">{item.out_id || '—'}</td>
+                          <td>{item.out_name || '—'}</td>
+                          <td className="right">
+                            <button
+                              className="ghost danger-text"
+                              title="从节目单移除这个额外频道"
+                              onClick={() => void removeExtra(item)}
+                            >
+                              删除
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {extraPages.rows.length === 0 && (
+                        <tr>
+                          <td colSpan={5}>
+                            <Empty text="暂无额外频道。" />
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <ListPager
+                  total={data.extra.length}
+                  page={extraPages.page}
+                  pageSize={extraPages.pageSize}
+                  onPage={extraPages.setPage}
+                  onPageSize={extraPages.setPageSize}
+                  summary={`共 ${data.extra.length} 个额外频道`}
+                />
+              </Card>
+            </>
+          )}
         </>
       )}
     </>
   );
 }
 
-/** 匹配报告：目标是 `text/plain` 表格，这里原样显示。 */
+type MatchReportItem = {
+  gid: string;
+  cid: string;
+  name: string;
+  out_id: string;
+  via: string;
+  source_id: string;
+  programmes: number;
+};
+
+type MatchReportData = {
+  summary: { matched: number; empty: number; extra: number };
+  items: MatchReportItem[];
+};
+
+type SuggestionItem = {
+  source_id: string;
+  source_channel_id: string;
+  source_name: string;
+  display_name: string;
+  score: number;
+};
+
+type SourceChannelItem = {
+  id: string;
+  display_names: string[];
+  source_id: string;
+  source_name: string;
+};
+
+type ViewerChannel = {
+  id: string;
+  name: string;
+  source_name: string;
+  programme_count: number;
+};
+
+function matchViaTone(via: string): string {
+  if (via === 'none' || via === 'duplicate') return 'warn';
+  if (via === 'manual') return 'ok';
+  return 'info';
+}
+
+/** 匹配报告：读取结构化结果，支持搜索、筛选与分页。 */
 function EpgMatchReportCard() {
-  const [text, setText] = useState('');
+  const [data, setData] = useState<MatchReportData | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
+  const [via, setVia] = useState('all');
 
   const load = useCallback(async () => {
+    setLoading(true);
     try {
-      setText(await apiText('GET', '/epg/match-report'));
+      setData(await api<MatchReportData>('GET', '/epg/match-report?format=json'));
       setError('');
     } catch (err) {
       setError(errorText(err));
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -1909,23 +2064,163 @@ function EpgMatchReportCard() {
     void load();
   }, [load]);
 
+  const items = data?.items ?? [];
+  const viaOptions = useMemo(() => {
+    const known = ['manual', 'tvg-id', 'name', 'id', 'duplicate', 'none'];
+    const unknown = Array.from(new Set(items.map((item) => item.via))).filter(
+      (value) => !known.includes(value),
+    );
+    return [
+      { value: 'all', label: '全部方式' },
+      ...[...known, ...unknown].map((value) => ({ value, label: matchViaLabel(value) })),
+    ];
+  }, [items]);
+
+  const filtered = useMemo(() => {
+    const text = query.trim().toLowerCase();
+    return items.filter((item) => {
+      if (via !== 'all' && item.via !== via) return false;
+      if (!text) return true;
+      return `${item.name} ${item.out_id} ${item.source_id} ${item.gid} ${item.cid}`
+        .toLowerCase()
+        .includes(text);
+    });
+  }, [items, query, via]);
+  const paged = usePagedList(filtered, { resetKey: `${query}\u0000${via}` });
+  const hasFilter = query.trim() !== '' || via !== 'all';
+
+  const clearFilters = () => {
+    setQuery('');
+    setVia('all');
+  };
+
   return (
-    <div className="card">
-      <div className="row between">
-        <h2>匹配报告</h2>
-        <button className="ghost" onClick={() => void load()}>
-          刷新
+    <Card
+      title="匹配报告"
+      tip="显示本地频道与节目源的匹配结果。"
+      note={
+        data
+          ? `已匹配 ${data.summary.matched} · 空 ${data.summary.empty} · 额外 ${data.summary.extra}`
+          : error
+            ? '读取失败'
+            : '读取中…'
+      }
+      actions={
+        <button className="ghost" disabled={loading} onClick={() => void load()}>
+          {loading ? '读取中…' : '刷新'}
         </button>
-      </div>
-      <p className="muted">显示本地频道与节目源的匹配结果。</p>
-      <pre
-        className="mono"
-        style={{ whiteSpace: 'pre-wrap', maxHeight: 360, overflow: 'auto' }}
-      >
-        {text || '—'}
-      </pre>
-      {error && <div className="msg err">{error}</div>}
-    </div>
+      }
+    >
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+      {loading && !data ? (
+        <Loading compact text="读取匹配报告…" />
+      ) : data ? (
+        <>
+          {data && (
+            <div className="epg-stat-grid">
+              <div className="epg-stat">
+                <span className="muted">已匹配</span>
+                <strong>{data.summary.matched}</strong>
+              </div>
+              <div className="epg-stat">
+                <span className="muted">空</span>
+                <strong>{data.summary.empty}</strong>
+              </div>
+              <div className="epg-stat">
+                <span className="muted">额外</span>
+                <strong>{data.summary.extra}</strong>
+              </div>
+            </div>
+          )}
+          <div className="filter-bar">
+            <input
+              className="search"
+              aria-label="搜索匹配报告"
+              placeholder="搜索频道、输出 ID 或节目源"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <Select
+              aria-label="匹配方式"
+              value={via}
+              options={viaOptions}
+              onChange={setVia}
+              width={130}
+            />
+            <span className="muted filter-count">共 {filtered.length} 条</span>
+            {hasFilter && (
+              <button type="button" className="ghost" onClick={clearFilters}>
+                清除筛选
+              </button>
+            )}
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>频道</th>
+                  <th>输出 ID</th>
+                  <th>匹配方式</th>
+                  <th>节目源</th>
+                  <th>节目</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paged.rows.map((item) => (
+                  <tr key={`${item.gid}/${item.cid}`}>
+                    <td>
+                      <strong>{item.name}</strong>
+                      <div className="muted mono">
+                        {item.gid}/{item.cid}
+                      </div>
+                    </td>
+                    <td className="mono">{item.out_id || '—'}</td>
+                    <td>
+                      <Badge tone={matchViaTone(item.via)}>{matchViaLabel(item.via)}</Badge>
+                    </td>
+                    <td className="mono">{item.source_id || '—'}</td>
+                    <td>{item.programmes}</td>
+                  </tr>
+                ))}
+                {paged.rows.length === 0 && (
+                  <tr>
+                    <td colSpan={5}>
+                      <Empty
+                        text={
+                          hasFilter
+                            ? '没有匹配的记录。'
+                            : '还没有匹配报告。先采集节目源。'
+                        }
+                        icon="search"
+                        action={
+                          hasFilter ? (
+                            <button type="button" className="ghost" onClick={clearFilters}>
+                              清除筛选
+                            </button>
+                          ) : undefined
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <ListPager
+            total={filtered.length}
+            page={paged.page}
+            pageSize={paged.pageSize}
+            onPage={paged.setPage}
+            onPageSize={paged.setPageSize}
+            summary={`共 ${filtered.length} 条`}
+          />
+        </>
+      ) : null}
+    </Card>
   );
 }
 
@@ -1937,6 +2232,8 @@ function EpgModelsCard() {
     models: [],
   });
   const [probe, setProbe] = useState('');
+  const [probeOpen, setProbeOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
@@ -1959,44 +2256,72 @@ function EpgModelsCard() {
 
   const run = async () => {
     setProbe('');
+    setProbeOpen(false);
     setError('');
+    setBusy(true);
     try {
       const result = await api<unknown>('POST', '/epg/translate/probe');
       setProbe(JSON.stringify(result, null, 2));
+      setProbeOpen(true);
     } catch (err) {
       setError(errorText(err));
+    } finally {
+      setBusy(false);
     }
   };
 
+  const engineLabel =
+    models.engine === 'mtran'
+      ? 'MTranServer'
+      : models.engine === 'google'
+        ? 'Google'
+        : '未配置';
+
   return (
-    <div className="card">
-      <div className="row between">
-        <h2>翻译服务状态</h2>
-        <button className="ghost" onClick={() => void run()}>
-          测试翻译服务
+    <Card
+      title="翻译服务状态"
+      note="读取当前翻译配置，并可探测服务是否可用。"
+      actions={
+        <button
+          className="ghost"
+          onClick={() => void run()}
+          disabled={busy}
+          title="向翻译服务发送一次测试请求"
+        >
+          {busy ? '测试中…' : '测试翻译服务'}
         </button>
+      }
+    >
+      <div className="epg-model-status">
+        <span className="epg-model-item">
+          <span className="muted">启用</span>
+          <Badge tone={models.enabled ? 'ok' : 'muted'}>{models.enabled ? '是' : '否'}</Badge>
+        </span>
+        <span className="epg-model-item">
+          <span className="muted">服务</span>
+          <strong>{engineLabel}</strong>
+        </span>
+        <span className="epg-model-item">
+          <span className="muted">目标语言</span>
+          <span className="mono">{models.models.join(', ') || '—'}</span>
+        </span>
       </div>
-      <dl>
-        <dt>启用</dt>
-        <dd>{models.enabled ? '是' : '否'}</dd>
-        <dt>服务</dt>
-        <dd className="mono">
-          {models.engine === 'mtran'
-            ? 'MTranServer'
-            : models.engine === 'google'
-              ? 'Google'
-              : '未配置'}
-        </dd>
-        <dt>目标语言</dt>
-        <dd className="mono">{models.models.join(', ') || '—'}</dd>
-      </dl>
       {probe && (
-        <pre className="mono" style={{ whiteSpace: 'pre-wrap' }}>
-          {probe}
-        </pre>
+        <details
+          className="epg-raw-details"
+          open={probeOpen}
+          onToggle={(event) => setProbeOpen(event.currentTarget.open)}
+        >
+          <summary>探测结果</summary>
+          <pre className="mono epg-raw-pre">{probe}</pre>
+        </details>
       )}
-      {error && <div className="msg err">{error}</div>}
-    </div>
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -2011,245 +2336,445 @@ function EpgMatchToolsCard({
 }: {
   onPick: (pick: { gid: string; cid: string; source_id: string; source_channel_id: string }) => void;
 }) {
-  const [gid, setGid] = useState('');
-  const [cid, setCid] = useState('');
+  const [bindings, setBindings] = useState<BindingRow[]>([]);
+  const [sources, setSources] = useState<Source[]>([]);
+  const [channelKey, setChannelKey] = useState('');
   const [sourceId, setSourceId] = useState('__all__');
   const [query, setQuery] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
+  const [sourceItems, setSourceItems] = useState<SourceChannelItem[]>([]);
+  const [sourceTotal, setSourceTotal] = useState(0);
+  const [sourceLoading, setSourceLoading] = useState(true);
+  const [sourceError, setSourceError] = useState('');
+  const [suggestions, setSuggestions] = useState<SuggestionItem[] | null>(null);
+  const [suggestToken, setSuggestToken] = useState(0);
+  const [tzSourceId, setTzSourceId] = useState('');
   const [shift, setShift] = useState('0');
-  const [suggestions, setSuggestions] = useState<
-    {
-      source_id: string;
-      source_channel_id: string;
-      source_name: string;
-      display_name: string;
-      score: number;
-    }[]
-  >([]);
-  const [items, setItems] = useState<
-    { id: string; display_names: string[]; source_id: string; source_name: string }[]
-  >([]);
-  const [total, setTotal] = useState(0);
   const [preview, setPreview] = useState<{ raw: string; current: string; shifted: string } | null>(
     null,
   );
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState<'suggest' | 'tz' | null>(null);
+  const [metaLoading, setMetaLoading] = useState(true);
+  const suggestSeq = useRef(0);
+  const tzSeq = useRef(0);
+
+  const loadMeta = useCallback(async () => {
+    setMetaLoading(true);
+    try {
+      const [bindingData, sourceList] = await Promise.all([
+        api<{ items: BindingRow[] }>('GET', '/epg/bindings'),
+        api<Source[]>('GET', '/epg/sources'),
+      ]);
+      setBindings(bindingData.items ?? []);
+      setSources(sourceList);
+      setTzSourceId((current) => current || sourceList[0]?.id || '');
+      setError('');
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setMetaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMeta();
+  }, [loadMeta]);
+
+  useEffect(() => {
+    if (!sourceId) return;
+    let alive = true;
+    setSourceLoading(true);
+    setSourceError('');
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        q: query,
+        limit: String(pageSize),
+        offset: String(offset),
+      });
+      api<{ items: SourceChannelItem[]; total: number }>(
+        'GET',
+        `/epg/source-channels/${encodeURIComponent(sourceId)}?${params.toString()}`,
+      )
+        .then((data) => {
+          if (!alive) return;
+          const nextItems = data.items ?? [];
+          setSourceItems(nextItems);
+          setSourceTotal(data.total ?? 0);
+          setSourceError('');
+          if (nextItems.length === 0 && offset > 0) setOffset(0);
+        })
+        .catch((err) => {
+          if (alive) setSourceError(errorText(err));
+        })
+        .finally(() => {
+          if (alive) setSourceLoading(false);
+        });
+    }, 250);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [sourceId, query, offset, pageSize]);
+
+  const channel = channelKey ? (JSON.parse(channelKey) as [string, string]) : null;
+  const channelOptions = useMemo(
+    () =>
+      bindings.map((row) => ({
+        value: JSON.stringify([row.gid, row.cid]),
+        label: `${row.name}（${row.group_name}）`,
+        desc: row.origin === 'none' ? '未绑定 EPG' : row.source_name,
+      })),
+    [bindings],
+  );
+  const sourceOptions = useMemo(
+    () => [
+      { value: '__all__', label: '全部源' },
+      ...sources.map((source) => ({ value: source.id, label: source.name })),
+    ],
+    [sources],
+  );
+  const tzSourceOptions = useMemo(
+    () => sources.map((source) => ({ value: source.id, label: source.name })),
+    [sources],
+  );
+  const suggestionPages = usePagedList(suggestions ?? [], {
+    initialSize: 10,
+    resetKey: suggestToken,
+  });
 
   const runSuggest = async () => {
+    if (!channel) return;
+    const seq = ++suggestSeq.current;
     setMessage('');
     setError('');
+    setBusy('suggest');
     try {
-      const data = await api<{
-        suggestions: {
-          source_id: string;
-          source_channel_id: string;
-          source_name: string;
-          display_name: string;
-          score: number;
-        }[];
-      }>('GET', `/epg/suggest/${encodeURIComponent(gid)}/${encodeURIComponent(cid)}`);
-      setSuggestions(data.suggestions ?? []);
-      setMessage(`找到 ${(data.suggestions ?? []).length} 条建议`);
+      const data = await api<{ suggestions: SuggestionItem[] }>(
+        'GET',
+        `/epg/suggest/${encodeURIComponent(channel[0])}/${encodeURIComponent(channel[1])}`,
+      );
+      if (seq !== suggestSeq.current) return;
+      const next = data.suggestions ?? [];
+      setSuggestions(next);
+      setSuggestToken((current) => current + 1);
+      setMessage(`找到 ${next.length} 条建议`);
     } catch (err) {
-      setError(errorText(err));
-    }
-  };
-
-  const runSource = async () => {
-    setMessage('');
-    setError('');
-    try {
-      const params = new URLSearchParams({ q: query, limit: '60' });
-      const data = await api<{
-        items: { id: string; display_names: string[]; source_id: string; source_name: string }[];
-        total: number;
-      }>('GET', `/epg/source-channels/${encodeURIComponent(sourceId)}?${params.toString()}`);
-      setItems(data.items ?? []);
-      setTotal(data.total ?? 0);
-      setMessage(`共 ${data.total ?? 0} 个源频道`);
-    } catch (err) {
-      setError(errorText(err));
+      if (seq === suggestSeq.current) setError(errorText(err));
+    } finally {
+      if (seq === suggestSeq.current) {
+        setBusy((current) => (current === 'suggest' ? null : current));
+      }
     }
   };
 
   const runTz = async () => {
+    if (!tzSourceId) {
+      setError('请先选择节目源。');
+      return;
+    }
+    const seq = ++tzSeq.current;
     setMessage('');
     setError('');
+    setBusy('tz');
     try {
       const data = await api<{
         ok: boolean;
         items?: { raw: string; current: string; shifted: string }[];
         error?: string;
-      }>('GET', `/epg/tz-preview/${encodeURIComponent(sourceId)}?shift=${Number(shift) || 0}`);
+      }>(
+        'GET',
+        `/epg/tz-preview/${encodeURIComponent(tzSourceId)}?shift=${Number(shift) || 0}`,
+      );
+      if (seq !== tzSeq.current) return;
       if (!data.ok) {
         setError(data.error ?? '预览失败');
         return;
       }
       setPreview((data.items ?? [])[0] ?? null);
     } catch (err) {
-      setError(errorText(err));
+      if (seq === tzSeq.current) setError(errorText(err));
+    } finally {
+      if (seq === tzSeq.current) {
+        setBusy((current) => (current === 'tz' ? null : current));
+      }
     }
   };
 
   return (
-    <div className="card">
-      <h2>匹配工具</h2>
-      <div className="fields">
-        <Field label="本地分组" tip="要匹配的本地分组。填分组 ID。">
-          <input
-            placeholder="gid"
-            value={gid}
-            onChange={(event) => setGid(event.target.value)}
-          />
-        </Field>
-        <Field label="本地频道" tip="要匹配的本地频道。填频道 ID。">
-          <input
-            placeholder="cid"
-            value={cid}
-            onChange={(event) => setCid(event.target.value)}
-          />
-        </Field>
-      </div>
-      <div className="row">
+    <Card
+      title="匹配工具"
+      tip="按名称找候选、浏览源频道、预览时区偏移。"
+      note="匹配建议可直接填入下方的频道对应关系表单。"
+      actions={
         <button
           className="ghost"
-          title="按名称相似度查找可用的节目源频道"
-          onClick={() => void runSuggest()}
-          disabled={gid.trim() === '' || cid.trim() === ''}
+          onClick={() => void loadMeta()}
+          disabled={metaLoading}
+          title="重新读取本地频道与节目源选项"
         >
-          匹配建议
+          {metaLoading ? '读取中…' : '重新读取选项'}
         </button>
-      </div>
-      {suggestions.length > 0 && (
-        <div className="table-wrap" style={{ marginTop: 8 }}>
-        <table className="table" style={{ marginTop: 0 }}>
-          <thead>
-            <tr>
-              <th>源</th>
-              <th>源频道</th>
-              <th>名称</th>
-              <th className="right">相似度</th>
-              <th className="right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {suggestions.map((item) => (
-              <tr key={`${item.source_id}/${item.source_channel_id}/${item.display_name}`}>
-                <td className="mono">{item.source_name || item.source_id}</td>
-                <td className="mono">{item.source_channel_id}</td>
-                <td>{item.display_name}</td>
-                <td className="right">{item.score}</td>
-                <td className="right">
-                  <button
-                    className="icon-btn"
-                    title="把这条建议填入对应关系表单"
-                    onClick={() =>
-                      onPick({
-                        gid: gid.trim(),
-                        cid: cid.trim(),
-                        source_id: item.source_id,
-                        source_channel_id: item.source_channel_id,
-                      })
-                    }
-                  >
-                    填入对应关系
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      }
+    >
+      <section className="epg-tool-section">
+        <h4 className="section-title">匹配建议</h4>
+        <div className="fields">
+          <Field label="本地频道" tip="按这个频道的名称查找可用源频道。">
+            <Select
+              aria-label="本地频道"
+              value={channelKey}
+              options={channelOptions}
+              onChange={(value) => {
+                suggestSeq.current += 1;
+                setBusy((current) => (current === 'suggest' ? null : current));
+                setChannelKey(value);
+                setSuggestions(null);
+                setMessage('');
+                setError('');
+              }}
+              placeholder="选择本地频道"
+              searchable
+              searchPlaceholder="搜索频道"
+            />
+          </Field>
+        </div>
+        <div className="row">
+          <button
+            className="ghost"
+            title="按名称相似度查找可用的节目源频道"
+            onClick={() => void runSuggest()}
+            disabled={!channelKey || busy !== null}
+          >
+            查找匹配建议
+          </button>
+        </div>
+        {suggestions !== null &&
+          (suggestions.length > 0 ? (
+            <>
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>源</th>
+                      <th>源频道</th>
+                      <th>名称</th>
+                      <th className="right">相似度</th>
+                      <th className="right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {suggestionPages.rows.map((item) => (
+                      <tr key={`${item.source_id}/${item.source_channel_id}/${item.display_name}`}>
+                        <td className="mono">{item.source_name || item.source_id}</td>
+                        <td className="mono">{item.source_channel_id}</td>
+                        <td>{item.display_name}</td>
+                        <td className="right mono">{item.score}</td>
+                        <td className="right">
+                          <button
+                            className="ghost"
+                            title="把这条建议填入频道对应关系表单"
+                            onClick={() => {
+                              if (!channel) return;
+                              onPick({
+                                gid: channel[0],
+                                cid: channel[1],
+                                source_id: item.source_id,
+                                source_channel_id: item.source_channel_id,
+                              });
+                              setMessage('已填入下方「频道对应关系」表单。');
+                            }}
+                          >
+                            填入对应关系
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <ListPager
+                total={suggestions.length}
+                page={suggestionPages.page}
+                pageSize={suggestionPages.pageSize}
+                onPage={suggestionPages.setPage}
+                onPageSize={suggestionPages.setPageSize}
+                summary={`共 ${suggestions.length} 条建议`}
+                pageSizes={[10, 20, 50]}
+              />
+            </>
+          ) : (
+            <Empty text="没有找到相似的源频道。" icon="search" />
+          ))}
+      </section>
+
+      <section className="epg-tool-section">
+        <h4 className="section-title">浏览源频道</h4>
+        <div className="filter-bar">
+          <Select
+            aria-label="节目源"
+            value={sourceId}
+            options={sourceOptions}
+            onChange={(value) => {
+              setSourceId(value);
+              setOffset(0);
+              setSourceItems([]);
+              setSourceTotal(0);
+              setSourceError('');
+            }}
+            width={180}
+          />
+          <input
+            className="search"
+            aria-label="搜索源频道"
+            placeholder="搜索源频道名称或 ID"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setOffset(0);
+              setSourceError('');
+            }}
+          />
+          <span className="muted filter-count">
+            {sourceLoading ? '加载中…' : `共 ${sourceTotal} 个频道`}
+          </span>
+        </div>
+        {sourceError && (
+          <div className="msg err" role="alert">
+            {sourceError}
+          </div>
+        )}
+        {sourceLoading && sourceItems.length === 0 ? (
+          <Loading compact text="读取源频道…" />
+        ) : (
+          <>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>源</th>
+                    <th>源频道</th>
+                    <th>名称</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sourceItems.map((item) => (
+                    <tr key={`${item.source_id}/${item.id}`}>
+                      <td>{item.source_name || item.source_id}</td>
+                      <td className="mono">{item.id}</td>
+                      <td>{item.display_names.join(' / ') || '—'}</td>
+                    </tr>
+                  ))}
+                  {sourceItems.length === 0 && (
+                    <tr>
+                      <td colSpan={3}>
+                        <Empty text="没有匹配的源频道。" icon="search" />
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <ListPager
+              total={sourceTotal}
+              page={Math.floor(offset / pageSize)}
+              pageSize={pageSize}
+              onPage={(next) => setOffset(next * pageSize)}
+              onPageSize={(next) => {
+                setPageSize(next);
+                setOffset(0);
+              }}
+              summary={`共 ${sourceTotal} 个源频道`}
+            />
+          </>
+        )}
+      </section>
+
+      <section className="epg-tool-section">
+        <h4 className="section-title">时区预览</h4>
+        <div className="fields">
+          <Field label="节目源" tip="读取这个源的第一条节目作为示例。">
+            <Select
+              aria-label="预览节目源"
+              value={tzSourceId}
+              options={tzSourceOptions}
+              onChange={(value) => {
+                tzSeq.current += 1;
+                setBusy((current) => (current === 'tz' ? null : current));
+                setTzSourceId(value);
+                setPreview(null);
+              }}
+              placeholder="选择节目源"
+            />
+          </Field>
+          <Field label="时区偏移（分钟）" tip="正数向后移，负数向前移。">
+            <input
+              type="number"
+              value={shift}
+              onChange={(event) => {
+                tzSeq.current += 1;
+                setBusy((current) => (current === 'tz' ? null : current));
+                setShift(event.target.value);
+                setPreview(null);
+              }}
+            />
+          </Field>
+        </div>
+        <div className="row">
+          <button
+            className="ghost"
+            title="按偏移量预览节目时间"
+            onClick={() => void runTz()}
+            disabled={!tzSourceId || busy !== null}
+          >
+            时区预览
+          </button>
+        </div>
+        {preview && (
+          <dl className="epg-tz-preview">
+            <dt>原文</dt>
+            <dd className="mono">{preview.raw}</dd>
+            <dt>本机</dt>
+            <dd className="mono">{preview.current}</dd>
+            <dt>偏移后</dt>
+            <dd className="mono">{preview.shifted}</dd>
+          </dl>
+        )}
+      </section>
+
+      {message && (
+        <div className="msg ok" role="status">
+          {message}
         </div>
       )}
-
-      <div className="fields" style={{ marginTop: 12 }}>
-        <Field label="节目源" tip="填节目源 ID。留空或填 __all__ 表示全部。">
-          <input
-            placeholder="source_id（__all__ = 全部）"
-            value={sourceId}
-            onChange={(event) => setSourceId(event.target.value)}
-          />
-        </Field>
-        <Field label="搜索词" tip="按频道名过滤源频道。">
-          <input
-            placeholder="搜索词"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </Field>
-      </div>
-      <div className="row">
-        <button
-          className="ghost"
-          title="列出节目源中的频道"
-          onClick={() => void runSource()}
-        >
-          浏览源频道
-        </button>
-      </div>
-      {items.length > 0 && (
-        <>
-          <p className="muted">共 {total} 个，显示前 {items.length} 个。</p>
-          <ul>
-            {items.map((item) => (
-              <li key={`${item.source_id}/${item.id}`} className="mono">
-                {item.source_name}/{item.id} — {item.display_names.join(' / ') || '—'}
-              </li>
-            ))}
-          </ul>
-        </>
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
       )}
-
-      <div className="fields" style={{ marginTop: 12 }}>
-        <Field label="时区偏移" tip="正数向后移，负数向前移，单位是分钟。">
-          <input
-            placeholder="偏移分钟"
-            value={shift}
-            onChange={(event) => setShift(event.target.value)}
-          />
-        </Field>
-      </div>
-      <div className="row">
-        <button
-          className="ghost"
-          title="按偏移量预览节目时间"
-          onClick={() => void runTz()}
-        >
-          时区预览
-        </button>
-      </div>
-      {preview && (
-        <dl>
-          <dt>原文</dt>
-          <dd className="mono">{preview.raw}</dd>
-          <dt>本机</dt>
-          <dd className="mono">{preview.current}</dd>
-          <dt>偏移后</dt>
-          <dd className="mono">{preview.shifted}</dd>
-        </dl>
-      )}
-      {message && <div className="msg ok">{message}</div>}
-      {error && <div className="msg err">{error}</div>}
-    </div>
+    </Card>
   );
 }
 
 /** 公开查看器频道集合：`GET /epg/viewer-channels`。 */
 function EpgViewerCard() {
-  const [channels, setChannels] = useState<
-    { id: string; name: string; source_name: string; programme_count: number }[]
-  >([]);
+  const [channels, setChannels] = useState<ViewerChannel[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
 
   const load = useCallback(async () => {
+    setLoading(true);
     try {
-      const data = await api<{
-        channels: { id: string; name: string; source_name: string; programme_count: number }[];
-      }>('GET', '/epg/viewer-channels');
+      const data = await api<{ channels: ViewerChannel[] }>('GET', '/epg/viewer-channels');
       setChannels(data.channels ?? []);
       setError('');
     } catch (err) {
       setError(errorText(err));
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -2257,30 +2782,104 @@ function EpgViewerCard() {
     void load();
   }, [load]);
 
+  const filtered = useMemo(() => {
+    const text = query.trim().toLowerCase();
+    if (!text) return channels;
+    return channels.filter((channel) =>
+      `${channel.id} ${channel.name} ${channel.source_name}`.toLowerCase().includes(text),
+    );
+  }, [channels, query]);
+  const paged = usePagedList(filtered, { resetKey: query });
+
   return (
-    <div className="card">
-      <div className="row between">
-        <h2>公开节目单频道</h2>
-        <button className="ghost" onClick={() => void load()}>
-          刷新
+    <Card
+      title="公开节目单频道"
+      tip="公开页面会显示这些频道。"
+      note={`共 ${channels.length} 个频道。这些频道会写入用户订阅的 EPG。`}
+      actions={
+        <button className="ghost" disabled={loading} onClick={() => void load()}>
+          {loading ? '读取中…' : '刷新'}
         </button>
-      </div>
-      <p className="muted">
-        共 {channels.length} 个频道。公开页面见 <code>/epg</code>。
-      </p>
-      <ul>
-        {channels.slice(0, 50).map((channel) => (
-          <li key={channel.id}>
-            <span className="mono">{channel.id}</span> {channel.name}
-            <span className="muted">
-              {' '}
-              · {channel.source_name || '—'} · {channel.programme_count} 条节目
-            </span>
-          </li>
-        ))}
-      </ul>
-      {error && <div className="msg err">{error}</div>}
-    </div>
+      }
+    >
+      {error && (
+        <div className="msg err" role="alert">
+          {error}
+        </div>
+      )}
+      {loading && channels.length === 0 ? (
+        <Loading compact text="读取公开频道…" />
+      ) : (
+        <>
+          <div className="filter-bar">
+            <input
+              className="search"
+              aria-label="搜索公开频道"
+              placeholder="搜索频道或节目源"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <span className="muted filter-count">共 {filtered.length} 个频道</span>
+            {query.trim() !== '' && (
+              <button type="button" className="ghost" onClick={() => setQuery('')}>
+                清除筛选
+              </button>
+            )}
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>频道 ID</th>
+                  <th>名称</th>
+                  <th>节目源</th>
+                  <th>节目</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paged.rows.map((channel) => (
+                  <tr key={channel.id}>
+                    <td className="mono">{channel.id}</td>
+                    <td>{channel.name}</td>
+                    <td>{channel.source_name || '—'}</td>
+                    <td>{channel.programme_count}</td>
+                  </tr>
+                ))}
+                {paged.rows.length === 0 && (
+                  <tr>
+                    <td colSpan={4}>
+                      <Empty
+                        text={query.trim() !== '' ? '没有匹配的频道。' : '还没有公开节目单频道。'}
+                        icon="search"
+                        action={
+                          query.trim() !== '' ? (
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() => setQuery('')}
+                            >
+                              清除筛选
+                            </button>
+                          ) : undefined
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <ListPager
+            total={filtered.length}
+            page={paged.page}
+            pageSize={paged.pageSize}
+            onPage={paged.setPage}
+            onPageSize={paged.setPageSize}
+            summary={`共 ${filtered.length} 个频道`}
+          />
+        </>
+      )}
+    </Card>
   );
 }
 
