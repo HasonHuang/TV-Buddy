@@ -14151,3 +14151,310 @@ async fn group_match_settings_cascade_and_preview_contract() {
     let cleared: serde_json::Value = response_json(get_playlist().await.expect("读取")).await;
     assert_eq!(cleared["group_matches"], serde_json::json!([]));
 }
+
+#[tokio::test]
+async fn same_name_rules_limit_and_order_subscription_output() {
+    let extra = r#"{
+        "quality": { "enabled": true, "probe_mode": "speed", "max_channels_per_run": 10 }
+    }"#;
+    let fixture = fixture_with_extra(extra).await;
+    let session = login(&fixture).await;
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups",
+        Some(json!({
+            "id": "sn",
+            "name": "同名组",
+            "mode": "proxy",
+            "access": "public",
+            "channels": [
+                { "id": "a1", "name": "CCTV-1", "url": "http://upstream/sn-a1.m3u8" },
+                { "id": "b", "name": "CCTV-2", "url": "http://upstream/sn-b.m3u8" },
+                { "id": "a2", "name": "cctv-1 ", "url": "http://upstream/sn-a2.m3u8" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let seed = |cid: &str, url: &str, speed: u32, width: u16, height: u16| {
+        fixture
+            .state
+            .quality_store
+            .upsert(&tv_buddy::quality::store::QualityResult {
+                key: format!("channel:sn/{cid}"),
+                scope: "manual".into(),
+                gid: "sn".into(),
+                cid: cid.into(),
+                name: "CCTV-1".into(),
+                url: url.into(),
+                url_hash: tv_buddy::quality::admission::url_hash_hex(url),
+                action: "kept".into(),
+                reason: "pass".into(),
+                ok: true,
+                speed_kib: Some(speed),
+                width: Some(width),
+                height: Some(height),
+                checked_at: 10,
+                measured_at: 10,
+                updated_at_ms: 10,
+                ..Default::default()
+            })
+            .expect("写质量结果");
+    };
+    seed("a1", "http://upstream/sn-a1.m3u8", 1000, 1280, 720);
+    seed("a2", "http://upstream/sn-a2.m3u8", 5000, 1920, 1080);
+
+    let before = config_revision(&fixture, &session).await;
+    for bad in [
+        json!({"order": "fast", "limit": 1}),
+        json!({"order": "base", "limit": 10001}),
+        json!({"order": "base", "overrides": [
+            {"key": "wrong", "name": "CCTV-1", "limit": 1}
+        ]}),
+        json!({"order": "base", "overrides": [
+            {"key": "cctv-1", "name": "CCTV-1"}
+        ]}),
+        json!({"order": "base", "unknown_field": true}),
+    ] {
+        let (status, _) = panel_call(
+            &fixture,
+            &session,
+            reqwest::Method::PUT,
+            "/api/panel/groups/sn/same-name",
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(config_revision(&fixture, &session).await, before);
+
+    let policy = json!({
+        "order": "speed",
+        "limit": 1,
+        "overrides": [
+            { "key": "cctv-2", "name": "CCTV-2", "limit": 0 },
+            { "key": "gone", "name": "Gone", "order": "speed" }
+        ]
+    });
+    let (status, saved) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sn/same-name",
+        Some(policy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["same_name"]["order"], "speed");
+    assert_eq!(saved["same_name"]["overrides"].as_array().unwrap().len(), 2);
+
+    let (status, stored) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/sn/same-name",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["same_name"]["limit"], 1);
+    assert_eq!(stored["same_name"]["overrides"][0]["limit"], 0);
+
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/groups",
+        Some(json!({
+            "id": "sn-bad",
+            "name": "坏规则组",
+            "same_name": {"order": "fast"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 分组局部更新校验失败仍返回 400。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sn",
+        Some(json!({ "mode": "不存在的模式" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 分组局部更新未带同名规则时保留已有规则。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sn",
+        Some(json!({ "name": "同名组改名" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, stored) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/sn/same-name",
+        None,
+    )
+    .await;
+    assert_eq!(stored["same_name"]["order"], "speed");
+    assert_eq!(
+        stored["same_name"]["overrides"].as_array().unwrap().len(),
+        2
+    );
+    let (status, exported) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/sn/export",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(exported["same_name"]["limit"], 1);
+    assert_eq!(
+        exported["same_name"]["overrides"].as_array().unwrap().len(),
+        2
+    );
+
+    let (_, groups) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups",
+        None,
+    )
+    .await;
+    let sn = groups["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "sn")
+        .expect("分组摘要");
+    assert!(sn.get("same_name").is_none(), "列表不内嵌完整规则");
+    assert_eq!(sn["same_name_summary"]["configured"], true);
+    assert_eq!(sn["same_name_summary"]["order"], "speed");
+    assert_eq!(sn["same_name_summary"]["limit"], 1);
+    assert_eq!(sn["same_name_summary"]["unmatched_overrides"], 1);
+
+    let group_playlist = |suffix: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let response = fetch(fixture, &fixture.sub(&fixture.token, suffix)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response.text().await.expect("读订阅")
+        }
+    };
+    let body = group_playlist("sn/playlist.m3u").await;
+    let a2 = body.find("/sn/a2.").expect("a2 输出");
+    let b = body.find("/sn/b.").expect("b 输出");
+    assert!(a2 < b, "测速快的副本排在前面：\n{body}");
+    assert!(!body.contains("/sn/a1."), "超过上限的副本被裁掉：\n{body}");
+
+    let full = group_playlist("playlist.m3u").await;
+    let a2_full = full.find("/sn/a2.").expect("整份订阅包含 a2");
+    let b_full = full.find("/sn/b.").expect("整份订阅包含 b");
+    assert!(a2_full < b_full);
+    assert!(!full.contains("/sn/a1."));
+
+    let (status, output) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        "/api/panel/groups/sn/output",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(output["included_total"], 2);
+    assert_eq!(output["excluded_total"], 1);
+    assert_eq!(output["included"][0]["channel_id"], "a2");
+    assert_eq!(output["included"][0]["position"], 1);
+    assert_eq!(output["included"][0]["same_name"]["rank"], 1);
+    assert_eq!(output["included"][1]["channel_id"], "b");
+    assert_eq!(output["excluded"][0]["channel_id"], "a1");
+    assert_eq!(output["excluded"][0]["reason"], "same_name_limit");
+    assert_eq!(output["excluded"][0]["same_name"]["rank"], 2);
+    assert_eq!(output["excluded"][0]["same_name"]["candidates"], 2);
+    let text = output.to_string();
+    assert!(!text.contains("http://upstream/sn-"), "预览不返回播放地址");
+    assert!(!text.contains(fixture.token.as_str()), "预览不返回令牌");
+
+    // 受限用户先按可见性过滤，再排名与计数；被更好的副本不可见不会占额度。
+    let (status, created) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::POST,
+        "/api/panel/users",
+        Some(json!({
+            "username": "sn-viewer",
+            "password": "viewer-pass",
+            "role": "user",
+            "allowed_group_ids": ["sn"],
+            "channel_filter_enabled": true,
+            "allowed_channel_ids": ["sn/a1", "sn/b"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_id = created["user"]["id"].as_str().expect("用户 id").to_string();
+    let (status, restricted) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::GET,
+        &format!("/api/panel/groups/sn/output?user_id={viewer_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restricted["included_total"], 2);
+    assert_eq!(restricted["included"][0]["channel_id"], "a1");
+    assert_eq!(restricted["excluded_total"], 1);
+    assert_eq!(restricted["excluded"][0]["channel_id"], "a2");
+    assert_eq!(restricted["excluded"][0]["reason"], "channel_not_visible");
+
+    // 覆盖项把上限改为不限：两个同名副本都输出。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::PUT,
+        "/api/panel/groups/sn/same-name",
+        Some(json!({
+            "order": "resolution",
+            "limit": 0,
+            "overrides": [{ "key": "cctv-1", "name": "CCTV-1", "limit": 0 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = group_playlist("sn/playlist.m3u").await;
+    let a2 = body.find("/sn/a2.").expect("a2 输出");
+    let a1 = body.find("/sn/a1.").expect("a1 输出");
+    assert!(a2 < a1, "分辨率高的副本在前：\n{body}");
+
+    // 清除规则：恢复原顺序与全部副本。
+    let (status, _) = panel_call(
+        &fixture,
+        &session,
+        reqwest::Method::DELETE,
+        "/api/panel/groups/sn/same-name",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = group_playlist("sn/playlist.m3u").await;
+    let a1 = body.find("/sn/a1.").expect("a1 输出");
+    let b = body.find("/sn/b.").expect("b 输出");
+    let a2 = body.find("/sn/a2.").expect("a2 输出");
+    assert!(a1 < b && b < a2, "恢复基础顺序：\n{body}");
+}

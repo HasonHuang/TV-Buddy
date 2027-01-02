@@ -6,6 +6,7 @@ pub mod cdn;
 pub mod channels;
 pub mod dash;
 pub mod epg;
+pub mod group_output;
 pub mod groups;
 pub mod logo;
 pub mod media;

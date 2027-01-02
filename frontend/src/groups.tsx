@@ -28,6 +28,8 @@ import { ScriptManagerModal } from './scripts';
 import { ChannelPreviewModal } from './player/ChannelPreviewModal';
 import { PreviewButton, type PreviewRequest } from './player/PreviewButton';
 import { SortViewDialog } from './sort-view';
+import { SubscriptionOutputDialog } from './subscription-output';
+import { sameNameBadge } from './sameNameCore.js';
 import {
   Badge,
   Card,
@@ -178,6 +180,14 @@ export type GroupSummary = {
     remainder_channels: number;
     total_channels: number;
     unmatched_items: number;
+  };
+  same_name_summary?: {
+    configured: boolean;
+    order: string;
+    limit: number;
+    override_count: number;
+    matched_overrides: number;
+    unmatched_overrides: number;
   };
   mode_summary: {
     explicit: number;
@@ -751,6 +761,7 @@ export function GroupsPage({
     isNew: boolean;
   } | null>(null);
   const [sortViewGroup, setSortViewGroup] = useState<Group | null>(null);
+  const [outputGroup, setOutputGroup] = useState<GroupSummary | null>(null);
   /** 正在读取排序视图所需完整频道时的分组 id。 */
   const [loadingSortView, setLoadingSortView] = useState('');
   /** 正在读取频道详情时的 `gid/cid`。 */
@@ -2584,6 +2595,16 @@ export function GroupsPage({
                     <Badge tone="warn">视图未匹配 {viewSummary.unmatched_items} 项</Badge>
                   </HoverTip>
                 ) : null}
+                {sameNameBadge(group.same_name_summary) !== '' ? (
+                  <HoverTip text="同名副本在订阅里的顺序和数量由「订阅输出」中的同名规则决定。点「订阅输出」查看或修改。">
+                    <Badge tone="info">{sameNameBadge(group.same_name_summary)}</Badge>
+                  </HoverTip>
+                ) : null}
+                {(group.same_name_summary?.unmatched_overrides ?? 0) > 0 ? (
+                  <HoverTip text="同名规则有名称项在当前分组没有匹配频道；点「订阅输出」查看。">
+                    <Badge tone="warn">同名规则未匹配 {group.same_name_summary?.unmatched_overrides} 项</Badge>
+                  </HoverTip>
+                ) : null}
               </div>
               <div className="ops">
                 {!multi && (
@@ -2656,6 +2677,14 @@ export function GroupsPage({
                     >
                       <Icon name="grip" size={12} />
                       {loadingSortView === group.id ? '读取中…' : '排序视图'}
+                    </button>
+                    <button
+                      className="chip"
+                      title="设置同名规则，查看每个用户实际收到的订阅频道"
+                      aria-label={`订阅输出 ${group.name || group.id}`}
+                      onClick={() => setOutputGroup(group)}
+                    >
+                      订阅输出
                     </button>
                     {group.source_id && (
                       <button
@@ -3962,6 +3991,21 @@ export function GroupsPage({
             else err(`${message}，但列表刷新失败，请手动刷新`);
           }}
           onError={(message) => err(message)}
+          onDirtyChange={onDirtyChange}
+        />
+      )}
+
+      {outputGroup && (
+        <SubscriptionOutputDialog
+          key={outputGroup.id}
+          group={outputGroup}
+          sourceNames={sourceNames}
+          onClose={() => setOutputGroup(null)}
+          onSaved={async (message) => {
+            const reloaded = await reloadAll(true);
+            if (reloaded) ok(message);
+            else err(`${message}，但列表刷新失败，请手动刷新`);
+          }}
           onDirtyChange={onDirtyChange}
         />
       )}

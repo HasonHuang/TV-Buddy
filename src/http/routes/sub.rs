@@ -55,15 +55,22 @@ pub async fn playlist(
 
     let config = state.snapshot();
     let base = base_url(&headers);
-    let local = playlist::render_user(
+    let requests = crate::output::metric_requests_user(
         &config,
         &user,
-        &base,
-        &token,
         Some(&state.health),
         Some(&state.quality),
     );
-    let extra = aggregate_sources(&state, &config, &user).await;
+    let (metrics, _) = crate::output::load_metrics(state.conn.clone(), requests).await;
+    let plans = crate::output::plan_user(
+        &config,
+        &user,
+        Some(&state.health),
+        Some(&state.quality),
+        &metrics,
+    );
+    let local = playlist::render_user_plans(&config, &base, &token, &plans);
+    let extra = aggregate_sources(&state, &config, &user, &plans).await;
     let body = playlist::compose(local, extra, &config.playlist.merge_position);
     (
         [
@@ -97,7 +104,20 @@ pub async fn group_playlist(
 
     let config = state.snapshot();
     let base = base_url(&headers);
-    let Some(body) = playlist::render_user_group(
+    let requests = config
+        .group(&gid)
+        .map(|group| {
+            crate::output::metric_requests_group(
+                &config,
+                group,
+                &user,
+                Some(&state.health),
+                Some(&state.quality),
+            )
+        })
+        .unwrap_or_default();
+    let (metrics, _) = crate::output::load_metrics(state.conn.clone(), requests).await;
+    let Some(body) = playlist::render_user_group_prepared(
         &config,
         &user,
         &base,
@@ -105,6 +125,7 @@ pub async fn group_playlist(
         Some(&state.health),
         Some(&state.quality),
         &gid,
+        &metrics,
     ) else {
         return missing();
     };
@@ -148,9 +169,20 @@ async fn aggregate_sources(
     state: &Arc<AppState>,
     config: &crate::config::Config,
     user: &User,
+    plans: &[crate::output::GroupPlan<'_>],
 ) -> String {
     let mut extra = String::new();
     // 只把该用户可见的本地地址放进去重集合。
+    // 仅因同名上限被裁掉的频道不再压掉聚合源里的同 URL 条目。
+    let capped: HashSet<(&str, &str)> = plans
+        .iter()
+        .flat_map(|plan| {
+            plan.excluded.iter().filter_map(move |entry| {
+                (entry.reason == crate::output::ExcludeReason::SameNameLimit)
+                    .then_some((plan.group.id.as_str(), entry.channel.id.as_str()))
+            })
+        })
+        .collect();
     let mut seen: HashSet<String> = HashSet::new();
     let output = crate::naming::OutputIndex::new(config);
     for group in &config.groups {
@@ -159,6 +191,9 @@ async fn aggregate_sources(
         }
         for channel in &group.channels {
             if !user.can_see_channel(&group.id, &channel.id) {
+                continue;
+            }
+            if capped.contains(&(group.id.as_str(), channel.id.as_str())) {
                 continue;
             }
             let url = channel.url.trim();

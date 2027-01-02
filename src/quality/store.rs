@@ -190,19 +190,26 @@ impl QualityStore {
         if keys.is_empty() {
             return Ok(out);
         }
-        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
-        let mut statement = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM quality_results WHERE key = ?1"
-        ))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut unique: Vec<&str> = Vec::with_capacity(keys.len());
         for key in keys {
-            if out.contains_key(key) {
-                continue;
+            if seen.insert(key.as_str()) {
+                unique.push(key.as_str());
             }
-            if let Some(item) = statement
-                .query_row(params![key], row_to_result)
-                .optional()?
-            {
-                out.insert(key.clone(), item);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        for chunk in unique.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("SELECT {COLUMNS} FROM quality_results WHERE key IN ({placeholders})");
+            let mut statement = conn.prepare(&sql)?;
+            let rows =
+                statement.query_map(params_from_iter(chunk.iter().copied()), row_to_result)?;
+            for row in rows {
+                let item = row?;
+                out.insert(item.key.clone(), item);
             }
         }
         Ok(out)
@@ -725,6 +732,20 @@ mod tests {
             ..QualityFilter::default()
         };
         assert_eq!(store.list(&filter).unwrap().0, 1, "搜索应匹配频道 id");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn get_many_reads_across_query_chunks() {
+        let (store, dir) = store();
+        let keys: Vec<String> = (0..401).map(|index| format!("sync:s1:{index}")).collect();
+        for (index, key) in keys.iter().enumerate() {
+            let mut item = sample(key, "admitted", index as i64 + 1);
+            item.source_key = index.to_string();
+            store.upsert(&item).unwrap();
+        }
+        let rows = store.get_many(&keys).unwrap();
+        assert_eq!(rows.len(), 401);
         let _ = std::fs::remove_dir_all(dir);
     }
 
