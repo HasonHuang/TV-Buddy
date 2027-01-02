@@ -93,11 +93,7 @@ impl ProbeView {
 
 /// 结果表里的稳定键。与质量引擎写入的结果键同形。
 fn result_key(gid: &str, channel: &Channel) -> String {
-    if channel.source_id.is_empty() {
-        format!("channel:{gid}/{}", channel.id)
-    } else {
-        format!("sync:{}:{}", channel.source_id, channel.source_key)
-    }
+    crate::quality::metrics::result_key(gid, channel)
 }
 
 fn extra_nonempty(channel: &Channel, key: &str) -> bool {
@@ -268,7 +264,12 @@ fn group_summary_json(
     let mut value = serde_json::to_value(group).unwrap_or_else(|_| Value::Object(Map::new()));
     if let Some(object) = value.as_object_mut() {
         object.remove("channels");
+        object.remove("same_name");
         object.insert("channel_total".into(), json!(group.channels.len()));
+        object.insert(
+            "same_name_summary".into(),
+            json!(crate::same_name::summary(group)),
+        );
         object.insert(
             "quality_summary".into(),
             quality_summary_json(config, group, results),

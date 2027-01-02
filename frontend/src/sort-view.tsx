@@ -824,7 +824,7 @@ export function SortViewDialog({
           ) : null}
         </div>
         <p className="hint sort-view-desc">
-          视图只调整列出的名称。同名频道一起移动；未列出的频道保持基础顺序，排在置顶项之后、置底项之前。保存后只修改视图，不改写频道的基础顺序。
+          视图只调整列出的名称。同名频道一起移动；未列出的频道保持基础顺序，排在置顶项之后、置底项之前。同名副本在订阅里的顺序和数量由「订阅输出」中的同名规则决定。保存后只修改视图，不改写频道的基础顺序。
         </p>
         <div className="sort-view-grid">
           <div className="sort-view-editor">

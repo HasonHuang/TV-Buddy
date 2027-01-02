@@ -11,6 +11,7 @@ pub mod gate;
 pub mod hooks;
 pub mod identity;
 pub mod manual;
+pub mod metrics;
 pub mod probe;
 pub mod queue;
 pub mod rules;

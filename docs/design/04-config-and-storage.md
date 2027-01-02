@@ -183,6 +183,39 @@
 - `Config::validate` 拒绝非法视图。写入接口在 `state.mutate` 前校验并返回 `400`。
 - `Config::normalize` 只修复加载的存储数据：空视图清为 `None`；项数超限、区不合法、名称为空或过长、键与名称不一致时丢弃整个视图；重复键保留先出现的项。修复不改基础频道数组。
 
+### 1.3.3 分组同名规则
+
+`Group.same_name` 是可选对象：
+
+```json
+{
+  "same_name": {
+    "order": "speed",
+    "limit": 2,
+    "overrides": [
+      { "key": "cctv-1", "name": "CCTV-1", "order": "resolution" },
+      { "key": "cctv-5", "name": "CCTV-5", "limit": 0 }
+    ]
+  }
+}
+```
+
+| 字段 | 默认 | 规则 |
+| --- | --- | --- |
+| `order` | `base` | `base`、`speed` 或 `resolution`。`speed` 按有效测速降序；`resolution` 按有效宽 × 高降序。 |
+| `limit` | `0` | 每个同名频道最多进入订阅的数量；0 表示不限，最大 10000。 |
+| `overrides` | 空 | 最多 5000 项。按 `key` 匹配，`name` 只用于显示；`key` 必须等于 `name` 的匹配键。 |
+| `overrides[].order` | 继承默认 | 显式指定 `base`、`speed` 或 `resolution`。 |
+| `overrides[].limit` | 继承默认 | 显式 `0` 表示覆盖为不限。每项至少设置排序或上限中的一项。 |
+
+匹配键与排序视图相同：只折叠 ASCII 空白与大小写。空名称不参与同名分组。
+
+- 所有写路径在归一前校验；非法字段返回 400。加载归一按字段修复：未知排序回落默认/继承，超限上限收敛到 10000，空键补键，重复键保留首个，无显式字段的覆盖项丢弃，未匹配项保留。默认空规则归一为 `null`。
+- 规则不写回 `Group.channels`。只在订阅输出与「实际输出」中派生；管理列表、排序视图预览、导出与质量规划使用基础数组。规则不进入质量规划投影，不改变 `plan_hash`。
+- 输出时先完成现有过滤，再按 `quality_results` 中最新且地址匹配的测速或分辨率排序同名候选，写回候选槽位，最后按上限裁剪。无测量、探测失败、地址变化、质量检测关闭或免检的频道按无测量排后。
+- 分组导出保留规则；同步更新保留规则；M3U `merge` 保留，`replace` 重建并清空（与 `sort_view` 一致）。
+- `GET /api/panel/groups` 不返回原始 `same_name`，只返回 `same_name_summary`；完整规则由 `GET /api/panel/groups/{gid}/same-name` 读取。
+
 ### 1.4 归一与并发
 
 - `Config::normalize()` 在加载、保存、`save_config`、`mutate` 前运行。

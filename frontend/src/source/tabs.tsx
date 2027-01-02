@@ -9,12 +9,15 @@ export function Tabs<T extends string>({
   value,
   onChange,
   idPrefix,
+  label = '订阅源编辑分区',
 }: {
   tabs: TabItem<T>[];
   value: T;
   onChange: (next: T) => void;
   /** 与外部 tabpanel 的 id 前缀。例如 `source-tab` 对应 `source-tab-panel-<id>`。 */
   idPrefix?: string;
+  /** tablist 的可读名称。 */
+  label?: string;
 }) {
   const autoId = useId().replace(/:/g, '');
   const prefix = idPrefix ?? `tabs-${autoId}`;
@@ -32,7 +35,7 @@ export function Tabs<T extends string>({
   };
 
   return (
-    <div className="tabs" role="tablist" aria-label="订阅源编辑分区">
+    <div className="tabs" role="tablist" aria-label={label}>
       {tabs.map((tab, index) => {
         const active = tab.id === value;
         return (

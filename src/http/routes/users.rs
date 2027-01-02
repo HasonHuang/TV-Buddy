@@ -438,13 +438,21 @@ pub async fn me(
     let token = ensure_web_token(&state, &user)?;
     let config = state.snapshot();
     let base = crate::http::ext::base_url(&headers);
-    let groups: Vec<Value> = crate::playlist::user_view(
+    let requests = crate::output::metric_requests_user(
+        &config,
+        &user,
+        Some(&state.health),
+        Some(&state.quality),
+    );
+    let (metrics, _) = crate::output::load_metrics(state.conn.clone(), requests).await;
+    let groups: Vec<Value> = crate::playlist::user_view_prepared(
         &config,
         &user,
         &base,
         &token,
         Some(&state.health),
         Some(&state.quality),
+        &metrics,
     )
     .iter()
     .map(|group| {

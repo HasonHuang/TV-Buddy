@@ -364,6 +364,16 @@ fn panel_api_routes() -> Router<Arc<AppState>> {
             put(routes::groups::set_sort_view).delete(routes::groups::delete_sort_view),
         )
         .route(
+            "/groups/:gid/same-name",
+            get(routes::groups::get_same_name)
+                .put(routes::groups::set_same_name)
+                .delete(routes::groups::delete_same_name),
+        )
+        .route(
+            "/groups/:gid/output",
+            get(routes::group_output::output_view),
+        )
+        .route(
             "/groups/:gid/channels",
             post(routes::groups::create_channel),
         )

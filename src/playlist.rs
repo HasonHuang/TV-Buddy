@@ -16,11 +16,9 @@ use crate::{
     },
     health::Health,
     naming::{RefParts, Resolver},
+    output::{self, GroupPlan},
     paths,
-    quality::{
-        rules::Reason,
-        state::{url_hash, QualityState},
-    },
+    quality::{metrics::MetricSnapshot, state::QualityState},
     subs::{filter_decision, FilterItem, GroupRules},
 };
 
@@ -38,16 +36,39 @@ pub fn render_user(
     health: Option<&Health>,
     quality: Option<&QualityState>,
 ) -> String {
+    let metrics = MetricSnapshot::default();
+    render_user_prepared(config, user, base, token, health, quality, &metrics)
+}
+
+/// 用准备好的测量快照渲染用户订阅。
+#[allow(clippy::too_many_arguments)]
+pub fn render_user_prepared(
+    config: &Config,
+    user: &crate::users::User,
+    base: &str,
+    token: &str,
+    health: Option<&Health>,
+    quality: Option<&QualityState>,
+    metrics: &MetricSnapshot,
+) -> String {
+    let plans = output::plan_user(config, user, health, quality, metrics);
+    render_user_plans(config, base, token, &plans)
+}
+
+/// 用已裁决的分组计划渲染用户订阅。
+pub fn render_user_plans(
+    config: &Config,
+    base: &str,
+    token: &str,
+    plans: &[GroupPlan<'_>],
+) -> String {
     let epg_path = paths::sub(&format!("/{token}/epg.xml.gz"));
     let mut body = header(config, base, &epg_path);
-    let output = crate::naming::OutputIndex::new(config);
-    for group in &config.groups {
-        if group.access == "archived" || !user.can_see_group(&group.id) {
+    for plan in plans {
+        if plan.archived || !plan.group_visible || plan.included.is_empty() {
             continue;
         }
-        push_group(
-            &mut body, config, user, group, base, token, health, quality, &output,
-        );
+        push_group(&mut body, plan.group, plan, base, token);
     }
     body
 }
@@ -65,80 +86,40 @@ pub fn render_user_group(
     quality: Option<&QualityState>,
     gid: &str,
 ) -> Option<String> {
-    let group = config.groups.iter().find(|group| group.id == gid)?;
-    if group.access == "archived" || !user.can_see_group(&group.id) {
-        return None;
-    }
-    let epg_path = paths::sub(&format!("/{token}/epg.xml.gz"));
-    let mut body = header(config, base, &epg_path);
-    let output = crate::naming::OutputIndex::new(config);
-    push_group(
-        &mut body, config, user, group, base, token, health, quality, &output,
-    );
-    Some(body)
+    let metrics = MetricSnapshot::default();
+    render_user_group_prepared(config, user, base, token, health, quality, gid, &metrics)
 }
 
-/// 把分组内用户可见且未下线的频道追加到清单。
-// 处理器签名由路由参数决定。
+/// 用准备好的测量快照渲染单个分组订阅。
 #[allow(clippy::too_many_arguments)]
-fn push_group(
-    body: &mut String,
+pub fn render_user_group_prepared(
     config: &Config,
     user: &crate::users::User,
-    group: &Group,
     base: &str,
     token: &str,
     health: Option<&Health>,
     quality: Option<&QualityState>,
-    output: &crate::naming::OutputIndex<'_>,
-) {
-    for channel in crate::sort_view::ordered_channels(group) {
-        if !user.can_see_channel(&group.id, &channel.id) {
-            continue;
-        }
-        if output.hidden(channel)
-            || offline(config, health, group, channel)
-            || manual_hidden(config, quality, group, channel)
-        {
-            continue;
-        }
-        push_entry(body, group, channel, base, token);
+    gid: &str,
+    metrics: &MetricSnapshot,
+) -> Option<String> {
+    let group = config.groups.iter().find(|group| group.id == gid)?;
+    if group.access == "archived" || !user.can_see_group(&group.id) {
+        return None;
     }
+    let plan = output::plan_group(config, group, user, health, quality, metrics);
+    let epg_path = paths::sub(&format!("/{token}/epg.xml.gz"));
+    let mut body = header(config, base, &epg_path);
+    if !plan.included.is_empty() {
+        push_group(&mut body, group, &plan, base, token);
+    }
+    Some(body)
 }
 
-/// 手工频道是否因质量结果而不进订阅。
-///
-/// 同步频道失败时已由准入移出分组，这里只做防御性哈希检查。
-/// 手工频道必须当前允许隐藏、结果失败且地址未变。`retain` 与 `action` 不参与判定。
-pub(crate) fn manual_hidden(
-    config: &Config,
-    quality: Option<&QualityState>,
-    group: &Group,
-    channel: &Channel,
-) -> bool {
-    if !crate::quality::rules::manual_hide_allowed(config, group, channel) {
-        return false;
+/// 把分组计划中进入订阅的频道追加到清单。
+fn push_group(body: &mut String, group: &Group, plan: &GroupPlan<'_>, base: &str, token: &str) {
+    for entry in &plan.included {
+        push_entry(body, group, entry.channel, base, token);
     }
-    let Some(entry) = quality.and_then(|quality| quality.get(&group.id, &channel.id)) else {
-        return false;
-    };
-    if entry.url_hash != url_hash(&channel.url) {
-        return false;
-    }
-    if entry.ok() {
-        return false;
-    }
-    !matches!(entry.reason, Reason::ProbeError | Reason::Unknown)
-}
-
-fn offline(config: &Config, health: Option<&Health>, group: &Group, channel: &Channel) -> bool {
-    // 质量启用时只读质量结果。两条路径不得同时生效。
-    if config.quality.enabled || !config.health.enabled {
-        return false;
-    }
-    // 与 `Config::offline_on_fail_for` 同序：频道级优先，缺省继承分组级。
-    let enabled = channel.offline_on_fail.unwrap_or(group.offline_on_fail);
-    enabled && health.is_some_and(|health| health.failed(&group.id, &channel.id))
 }
 
 /// 一个用户可见的频道，供面板「我的订阅」页展示。
@@ -171,32 +152,45 @@ pub fn user_view(
     health: Option<&Health>,
     quality: Option<&QualityState>,
 ) -> Vec<UserGroup> {
+    let metrics = MetricSnapshot::default();
+    user_view_prepared(config, user, base, token, health, quality, &metrics)
+}
+
+/// 用准备好的测量快照生成「我的订阅」视图。
+#[allow(clippy::too_many_arguments)]
+pub fn user_view_prepared(
+    config: &Config,
+    user: &crate::users::User,
+    base: &str,
+    token: &str,
+    health: Option<&Health>,
+    quality: Option<&QualityState>,
+    metrics: &MetricSnapshot,
+) -> Vec<UserGroup> {
+    let plans = output::plan_user(config, user, health, quality, metrics);
+    user_view_plans(base, token, &plans)
+}
+
+/// 用已裁决的分组计划生成「我的订阅」视图。
+pub fn user_view_plans(base: &str, token: &str, plans: &[GroupPlan<'_>]) -> Vec<UserGroup> {
     let mut groups = Vec::new();
-    let output = crate::naming::OutputIndex::new(config);
-    for group in &config.groups {
-        if group.access == "archived" || !user.can_see_group(&group.id) {
+    for plan in plans {
+        if plan.archived || !plan.group_visible {
             continue;
         }
-        let mut channels = Vec::new();
-        for channel in crate::sort_view::ordered_channels(group) {
-            if !user.can_see_channel(&group.id, &channel.id) {
-                continue;
-            }
-            if output.hidden(channel)
-                || offline(config, health, group, channel)
-                || manual_hidden(config, quality, group, channel)
-            {
-                continue;
-            }
-            channels.push(UserChannel {
-                id: channel.id.clone(),
-                name: channel.name.clone(),
-                url: entry_url(group, channel, base, token),
-            });
-        }
+        let channels: Vec<UserChannel> = plan
+            .included
+            .iter()
+            .map(|entry| UserChannel {
+                id: entry.channel.id.clone(),
+                name: entry.channel.name.clone(),
+                url: entry_url(plan.group, entry.channel, base, token),
+            })
+            .collect();
         if channels.is_empty() {
             continue;
         }
+        let group = plan.group;
         groups.push(UserGroup {
             id: group.id.clone(),
             name: if group.name.is_empty() {

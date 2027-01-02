@@ -13,7 +13,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    config::model::{Channel, Config, Group, SortView},
+    config::model::{Channel, Config, Group, SameNamePolicy, SortView},
     http::{error::ApiError, ext::PanelAuth},
     m3u,
     state::AppState,
@@ -54,6 +54,30 @@ fn validate_sort_view(group: &Group) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 校验并归一写入的同名规则。默认空规则清为 `None`。
+fn canonical_same_name(group: &mut Group) -> Result<(), ApiError> {
+    let Some(mut policy) = group.same_name.take() else {
+        return Ok(());
+    };
+    if policy.order.is_empty() {
+        policy.order = "base".into();
+    }
+    crate::same_name::validate(&policy).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    if !policy.is_empty() {
+        group.same_name = Some(policy);
+    }
+    Ok(())
+}
+
+fn canonical_policy(policy: SameNamePolicy) -> Result<Option<SameNamePolicy>, ApiError> {
+    let mut group = Group {
+        same_name: Some(policy),
+        ..Group::default()
+    };
+    canonical_same_name(&mut group)?;
+    Ok(group.same_name)
+}
+
 /// 事务闭包内找不到分组时返回该错误，避免失败请求写入配置或递增版本。
 #[derive(Debug)]
 struct GroupMissing;
@@ -66,11 +90,41 @@ impl std::fmt::Display for GroupMissing {
 
 impl std::error::Error for GroupMissing {}
 
+/// 分组更新请求在校验或解析时失败。映射回原来的 4xx 响应。
+#[derive(Debug)]
+struct GroupPatchInvalid(ApiError);
+
+impl std::fmt::Display for GroupPatchInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid group patch")
+    }
+}
+
+impl std::error::Error for GroupPatchInvalid {}
+
+fn patch_error(err: ApiError) -> anyhow::Error {
+    anyhow::Error::new(GroupPatchInvalid(err))
+}
+
+struct GroupUpdateEffects {
+    offline_changed: bool,
+    quality_changed: bool,
+    group_playback_changed: bool,
+    group_probe_changed: bool,
+    old_channels: Vec<Channel>,
+    new_channels: Vec<Channel>,
+}
+
 fn map_group_mutation(err: anyhow::Error) -> ApiError {
-    if err.downcast_ref::<GroupMissing>().is_some() {
-        ApiError::not_found("Group not found")
-    } else {
-        ApiError::internal(format!("{err:#}"))
+    match err.downcast::<GroupPatchInvalid>() {
+        Ok(invalid) => invalid.0,
+        Err(err) => {
+            if err.downcast_ref::<GroupMissing>().is_some() {
+                ApiError::not_found("Group not found")
+            } else {
+                ApiError::internal(format!("{err:#}"))
+            }
+        }
     }
 }
 
@@ -176,6 +230,7 @@ pub async fn create_group(
     validate_group_mode(&group)?;
     validate_group_channels(&group)?;
     validate_sort_view(&group)?;
+    canonical_same_name(&mut group)?;
     for channel in &mut group.channels {
         restore_mode_source(channel, None);
     }
@@ -196,6 +251,8 @@ pub async fn create_group(
 }
 
 /// `PUT /api/panel/groups/{gid}`——局部更新。
+///
+/// 在事务内读取当前分组后合并请求字段，只改动实际提交的字段。
 pub async fn update_group(
     PanelAuth(_): PanelAuth,
     State(state): State<Arc<AppState>>,
@@ -205,47 +262,61 @@ pub async fn update_group(
     let current = state.snapshot();
     let group = current
         .group(&gid)
+        .cloned()
         .ok_or_else(|| ApiError::not_found("Group not found"))?;
-    let mut updated: Group = merge_into(group, &body)?;
-    validate_group_mode(&updated)?;
-    validate_group_channels(&updated)?;
-    validate_sort_view(&updated)?;
-    mark_group_channels_manual(group, &mut updated);
-    let offline_changed = group.offline_on_fail != updated.offline_on_fail;
-    let quality_changed = group.quality != updated.quality;
-    let group_playback_changed = group.mode != updated.mode || group.format != updated.format;
-    let group_probe_changed = group.headers != updated.headers
-        || group.proxy != updated.proxy
-        || group.extra.get("user_agent") != updated.extra.get("user_agent");
-    let old_channels = group.channels.clone();
-    let new_channels = updated.channels.clone();
+    let mut effects: Option<GroupUpdateEffects> = None;
 
     state
         .mutate(|config| {
-            if let Some(slot) = config.group_mut(&gid) {
-                *slot = updated;
-            } else {
-                anyhow::bail!("Group not found");
-            }
+            let before = config.group(&gid).cloned().ok_or(GroupMissing)?;
+            let mut updated: Group = merge_into(&before, &body).map_err(patch_error)?;
+            validate_group_mode(&updated).map_err(patch_error)?;
+            validate_group_channels(&updated).map_err(patch_error)?;
+            validate_sort_view(&updated).map_err(patch_error)?;
+            canonical_same_name(&mut updated).map_err(patch_error)?;
+            mark_group_channels_manual(&before, &mut updated);
+            let offline_changed = before.offline_on_fail != updated.offline_on_fail;
+            let quality_changed = before.quality != updated.quality;
+            let group_playback_changed =
+                before.mode != updated.mode || before.format != updated.format;
+            let group_probe_changed = before.headers != updated.headers
+                || before.proxy != updated.proxy
+                || before.extra.get("user_agent") != updated.extra.get("user_agent");
+            let old_channels = before.channels.clone();
+            let new_channels = updated.channels.clone();
+            let slot = config.group_mut(&gid).ok_or(GroupMissing)?;
+            *slot = updated;
+            effects = Some(GroupUpdateEffects {
+                offline_changed,
+                quality_changed,
+                group_playback_changed,
+                group_probe_changed,
+                old_channels,
+                new_channels,
+            });
             Ok(())
         })
         .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    if offline_changed || group_playback_changed || group_probe_changed {
+        .map_err(map_group_mutation)?;
+    let Some(effects) = effects else {
+        return Ok(Json(json!({ "ok": true })));
+    };
+    if effects.offline_changed || effects.group_playback_changed || effects.group_probe_changed {
         state.health.forget_group(&gid);
     }
-    if quality_changed {
+    if effects.quality_changed {
         let next = state.snapshot();
-        for old_channel in &old_channels {
-            if became_exempt(&current, group, old_channel, &next, &gid, &old_channel.id) {
+        for old_channel in &effects.old_channels {
+            if became_exempt(&current, &group, old_channel, &next, &gid, &old_channel.id) {
                 state.quality.forget(&gid, &old_channel.id);
                 forget_quality_results(&state, &gid, old_channel);
             }
         }
     }
     // 整组替换可能删除或改写频道。旧探测结果不再代表新配置。
-    for old_channel in &old_channels {
-        let changed = new_channels
+    for old_channel in &effects.old_channels {
+        let changed = effects
+            .new_channels
             .iter()
             .find(|channel| channel.id == old_channel.id)
             .is_none_or(|channel| {
@@ -313,6 +384,70 @@ pub async fn delete_sort_view(
         .map_err(map_group_mutation)?;
     tracing::info!(group = %gid, "删除排序视图");
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/panel/groups/{gid}/same-name`——读取同名规则（含未匹配项）。
+pub async fn get_same_name(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Path(gid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.snapshot();
+    let group = config
+        .group(&gid)
+        .ok_or_else(|| ApiError::not_found("Group not found"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "same_name": group.same_name,
+    })))
+}
+
+/// `PUT /api/panel/groups/{gid}/same-name`——替换同名规则。
+pub async fn set_same_name(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Path(gid): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.snapshot().group(&gid).is_none() {
+        return Err(ApiError::not_found("Group not found"));
+    }
+    let next = if body.is_null() {
+        None
+    } else {
+        let policy: SameNamePolicy = serde_json::from_value(body)
+            .map_err(|err| ApiError::bad_request(format!("同名规则字段不合法: {err}")))?;
+        canonical_policy(policy)?
+    };
+    let saved = next.clone();
+    state
+        .mutate(|config| {
+            let group = config.group_mut(&gid).ok_or(GroupMissing)?;
+            group.same_name = next;
+            Ok(())
+        })
+        .await
+        .map_err(map_group_mutation)?;
+    tracing::info!(group = %gid, "保存同名规则");
+    Ok(Json(json!({ "ok": true, "same_name": saved })))
+}
+
+/// `DELETE /api/panel/groups/{gid}/same-name`——清除同名规则。
+pub async fn delete_same_name(
+    PanelAuth(_): PanelAuth,
+    State(state): State<Arc<AppState>>,
+    Path(gid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .mutate(|config| {
+            let group = config.group_mut(&gid).ok_or(GroupMissing)?;
+            group.same_name = None;
+            Ok(())
+        })
+        .await
+        .map_err(map_group_mutation)?;
+    tracing::info!(group = %gid, "删除同名规则");
+    Ok(Json(json!({ "ok": true, "same_name": null })))
 }
 
 /// `DELETE /api/panel/groups/{gid}`。
@@ -660,6 +795,7 @@ async fn import(
         validate_group_mode(&group)?;
         validate_group_channels(&group)?;
         validate_sort_view(&group)?;
+        canonical_same_name(&mut group)?;
         match existing {
             Some(current) => mark_group_channels_manual(current, &mut group),
             None => {

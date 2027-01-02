@@ -338,11 +338,15 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | DELETE | `/api/panel/groups/{gid}` | — | `{"ok":true}`；缺组 → `404` | F-013 §5 |
 | PUT | `/api/panel/groups/{gid}/sort-view` | `{"items":[{"key","name","zone?":"top\|bottom"}]}` | `{"ok":true}`；空 `items` 清除视图；字段不合法 → `400`；缺组 → `404` | 本实现扩展 |
 | DELETE | `/api/panel/groups/{gid}/sort-view` | — | `{"ok":true}`；缺组 → `404` | 本实现扩展 |
+| GET | `/api/panel/groups/{gid}/same-name` | — | `{"ok":true,"same_name":{…}\|null}`；缺组 → `404` | 本实现扩展 |
+| PUT | `/api/panel/groups/{gid}/same-name` | `{"order":"base\|speed\|resolution","limit":0,"overrides":[{"key","name","order?","limit?"}]}` | `{"ok":true,"same_name":{…}\|null}`；空规则清除；字段不合法 → `400`；缺组 → `404` | 本实现扩展 |
+| DELETE | `/api/panel/groups/{gid}/same-name` | — | `{"ok":true,"same_name":null}`；缺组 → `404` | 本实现扩展 |
+| GET | `/api/panel/groups/{gid}/output` | 管理员；`user_id`（缺省当前用户）、`included_offset`、`included_limit`、`excluded_offset`、`excluded_limit`（默认 100，最大 200） | `{"ok":true,"group","user","config_revision","calculated_at","decision_fingerprint","archived","group_visible","included_total","excluded_total","reason_counts","included":[{…}],"excluded":[{…}],"metrics_requested","metrics_found","metrics_warning"}`；不返回地址、头、代理或令牌 | 本实现扩展 |
 | POST | `/api/panel/groups/{gid}/channels` | `{"id","name","url", …}` | `{"ok":true}` | F-004 |
 | PUT | `/api/panel/groups/{gid}/channels/{cid}` | 局部字段 | `{"ok":true}` | F-004 |
 | DELETE | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"ok":true}`；缺 → `404` `Channel not found` | F-013 §5 |
 | POST | `/api/panel/subs/{id}/backfill-mode` | — | `{"ok":true,"updated":n,"modes":{"<模式>":n}}`；只回填未设置模式且 `mode_source != "manual"` 的同步频道 | 本实现扩展 |
-| GET | `/api/panel/groups` | 可选筛选由前端处理分组织；无组级请求参数 | `{"meta":{"quality_enabled","health_enabled","last_quality_run_id","revision","play_token","sources":[{"id","name","enabled"}]},"items":[{分组配置（不含 `channels`）,"channel_total","quality_summary":{"tested","valid","exempt","exempt_layers"},"view_summary":{"has_view","item_count","matched_channels","remainder_channels","total_channels","unmatched_items"},"mode_summary":{"explicit"}}]}`；供分组管理页首屏 | 本实现扩展 |
+| GET | `/api/panel/groups` | 可选筛选由前端处理分组织；无组级请求参数 | `{"meta":{"quality_enabled","health_enabled","last_quality_run_id","revision","play_token","sources":[{"id","name","enabled"}]},"items":[{分组配置（不含 `channels` 与原始 `same_name`）,"channel_total","quality_summary":{"tested","valid","exempt","exempt_layers"},"view_summary":{"has_view","item_count","matched_channels","remainder_channels","total_channels","unmatched_items"},"same_name_summary":{"configured","order","limit","override_count","matched_overrides","unmatched_overrides"},"mode_summary":{"explicit"}}]}`；供分组管理页首屏 | 本实现扩展 |
 | GET | `/api/panel/channels` | `gid`、`q`、`probe`（`ok\|error\|exempt\|none`）、`source_id`、`access`（`public\|archived`）、`order`（`effective` 默认或 `base`）、`offset`（默认 0）、`limit`（默认 200，最大 500） | `{"items":[{"gid","id","cid","name","source_name","url","play_url","source_id","sync_follow","livestream","effective_mode","mode_differs","all_tracks","has_tvg_id","has_logo","prefetch","view_role","probe":{"state","source","exempt_layer","offline","quality","health"}}],"total","offset","limit","has_more","order","facets":{"groups":[{"id","matched"}],"total_groups"}}`；列表不返回完整编辑字段；`total` 是全部匹配数，不暗中截断 | 本实现扩展 |
 | GET | `/api/panel/groups/{gid}/channels/{cid}` | — | `{"channel":{完整频道配置},"effective":{生效质量设置}}`；仅编辑弹窗打开时调用 | 本实现扩展 |
 | POST | `/api/panel/groups/{gid}/order` | `{"action":"top\|up\|down\|before\|after","anchor":"<gid>"}`；`before`/`after` 需 `anchor` | `{"ok":true}`；缺组 → `404`；缺锚点 → `400` | 本实现扩展 |
@@ -377,6 +381,17 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 - `PUT /api/panel/groups/{gid}` 省略 `sort_view` 时保留原视图；`sort_view: null` 清除视图。`POST /groups`、`PUT /groups/{gid}`、`PUT /config` 与 JSON 导入都校验 `sort_view`。非法时返回 `400`，不改配置版本。
 - `PUT /config` 先校验原始输入。加载时的 `normalize` 只作为安全网：非法视图整体丢弃，重复项保留先出现的项。修复不改基础频道数组。
 - `/groups/export` 与 `/groups/{gid}/export` 保留基础频道顺序与 `sort_view`。JSON `force` 导入按请求体重置视图。M3U `replace` 用新组重建，视图清空；`merge` 保留目标组视图，新频道追加到基础顺序末尾。
+
+同名规则（`Group.same_name`）语义：
+
+- 可选对象：`order` 为 `base`（默认）、`speed` 或 `resolution`；`limit` 为 0（默认，不限）到 10000；`overrides` 最多 5000 项。
+- 覆盖项按 `key` 匹配，`key` 必须等于 `name` 的匹配键（规则同排序视图）。覆盖项缺省字段继承默认；显式 `limit: 0` 表示不限制；每项至少设置 `order` 或 `limit`。
+- 所有写路径（新建/更新分组、分组导入、专用接口、全量保存）在归一前校验；非法字段返回 `400`。`PUT /groups/{gid}` 省略该字段时保留事务内当前规则，`null` 清除。
+- 加载归一按字段修复：未知排序回落 `base`/继承，超限上限收敛到 10000，空键补键，重复键保留首个，无显式字段的覆盖项丢弃；未匹配项保留。默认空规则归一为 `null`。
+- 规则只在订阅输出与「实际输出」派生。`Group.channels`、排序视图预览与面板管理列表不变。规则不进入质量规划投影，不改变 `plan_hash`。
+- 输出顺序：先按排序视图/基础顺序排列槽位并执行现有过滤；同名候选再按规则排序并写回候选槽位；上限只保留前 N 个候选。过滤先于计数，后续可用副本自动补位。测速与分辨率取 `quality_results` 中最新且地址匹配的有效值；无测量、探测失败、质量关闭或免检按无测量排后。
+- `GET .../output` 的 `included` 项带 `position`、`channel_id`、`name`、`upstream_name`、`source`、`same_name`、`metric`；`excluded` 项带 `reason`（`group_archived`、`group_not_visible`、`channel_not_visible`、`hidden_from_output`、`offline`、`manual_hidden`、`same_name_limit`）等。`decision_fingerprint` 变化时前端重置分页。
+- 分组导出保留规则；M3U `merge` 保留目标组规则，`replace` 重建并清空（与排序视图一致）。全量订阅的聚合源去重不把仅因同名上限裁掉的本地 URL 当作已存在。
 
 ### 6.2.1 M3U 导入语义
 

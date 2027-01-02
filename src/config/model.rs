@@ -199,6 +199,7 @@ impl Config {
                 group.origin = "manual".to_string();
             }
             group.sort_view = crate::sort_view::repair(group.sort_view.take());
+            group.same_name = crate::same_name::repair(group.same_name.take());
         }
         for group in &mut self.groups {
             if group
@@ -1274,6 +1275,38 @@ impl ProxyCfg {
     }
 }
 
+/// 分组同名频道规则。只在订阅输出时派生，不修改基础频道数组。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SameNamePolicy {
+    /// `base` / `speed` / `resolution`。空值与非 `base` 的默认值共用。
+    #[serde(skip_serializing_if = "is_base_order")]
+    pub order: String,
+    /// 每个同名频道最多进入订阅的数量。`0` 表示不限。
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub limit: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<SameNameOverride>,
+}
+
+/// 按频道名键覆盖分组默认规则。缺省字段继承默认。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SameNameOverride {
+    pub key: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl SameNamePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.order == "base" && self.limit == 0 && self.overrides.is_empty()
+    }
+}
+
 /// 分组排序视图。只存名称项与区，频道顺序按名称在读取时派生。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1347,6 +1380,9 @@ pub struct Group {
     /// 分组排序视图；缺省表示按基础数组顺序输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_view: Option<SortView>,
+    /// 同名频道上限与排序规则；缺省表示不限制、保持原顺序。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_name: Option<SameNamePolicy>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -1373,6 +1409,7 @@ impl Default for Group {
             source_group: String::new(),
             channels: Vec::new(),
             sort_view: None,
+            same_name: None,
             extra: Extra::new(),
         }
     }
@@ -2166,6 +2203,14 @@ fn is_manual(value: &str) -> bool {
 
 fn is_top_zone(value: &str) -> bool {
     value == "top"
+}
+
+fn is_base_order(value: &str) -> bool {
+    value == "base" || value.is_empty()
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 fn is_true(value: &bool) -> bool {

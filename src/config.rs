@@ -69,6 +69,10 @@ pub fn validate(config: &Config) -> anyhow::Result<()> {
             crate::sort_view::validate(view)
                 .map_err(|err| anyhow::anyhow!("分组 {} 的排序视图无效：{err}", group.id))?;
         }
+        if let Some(policy) = &group.same_name {
+            crate::same_name::validate(policy)
+                .map_err(|err| anyhow::anyhow!("分组 {} 的同名规则无效：{err}", group.id))?;
+        }
     }
     validate_playlist(&config.playlist)?;
     validate_quality(&config.quality)?;
