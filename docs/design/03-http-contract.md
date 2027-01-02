@@ -401,6 +401,7 @@ http://<host>/api/play/token/<该用户的令牌>/<gid>/<cid>.<ext>
 | --- | --- |
 | `mode` | `append`（默认，同名分组跳过）｜`merge`（同名分组补新频道）｜`replace`（同名分组整体替换）。其它值 → `400` |
 | `group_mode` | `auto`（默认）或 `proxy`/`remux`/`dash`/`redirect`/`rewrite`/`passthrough`。其它值 → `400` |
+| `target_group` | 可选目标分组 id。非空时必须存在（否则 `404`）；所有频道归入该分组并忽略 `group-title`。`append` 与 `merge` 都只补入 id 不存在的频道；`replace` 保留目标组 id 与名称，替换频道并应用 `group_mode`；同步分组 `replace` 默认跳过。此时 `parsed_groups` 为 1 |
 | `auto` 判定 | 分组内有 `.mpd` 地址 → `mode=dash`、`format=mpd`；否则 `mode=rewrite`、`format=hls`（与 F-013 观测一致） |
 | 分组 id | `group-title` 去掉非 ASCII 字母数字与 `_`/`-`；结果为空 → `g-<6hex>` |
 | 频道 id | 有 `tvg-id` 用 `tvg-id`；否则 `g-<6hex>`（不幂等，与目标一致）。组内重复时追加 `-2`、`-3` |

@@ -4248,6 +4248,357 @@ async fn m3u_import_creates_groups_and_channels() {
 }
 
 #[tokio::test]
+async fn m3u_import_matches_existing_group_by_name() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[
+            {"id":"mycn","name":"央视","mode":"proxy","access":"open","channels":[
+                {"id":"old","name":"旧频道","url":"http://up/old.m3u8"}
+            ]},
+            {"id":"A","name":"其他组","mode":"proxy","access":"open","channels":[]}
+        ]}"#,
+    )
+    .await;
+    let token = login(&fixture).await;
+    let post = |body: &serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/groups/import/m3u", fixture.base))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(body.to_string())
+            .send()
+    };
+    let fetch_groups = || async {
+        let response = fixture
+            .client
+            .get(format!("{}/api/panel/config", fixture.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("取配置");
+        let config: serde_json::Value =
+            serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+        config["groups"].as_array().expect("分组数组").clone()
+    };
+
+    // append：同名分组跳过，不新建同名分组。
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"c1\" group-title=\"央视\",频道一\nhttp://up/1.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "append", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["added_groups"], 0);
+    assert_eq!(result["skipped_groups"], 1);
+    let groups = fetch_groups().await;
+    let matched: Vec<&serde_json::Value> = groups.iter().filter(|g| g["name"] == "央视").collect();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["id"], "mycn");
+    assert_eq!(matched[0]["channels"].as_array().expect("频道").len(), 1);
+
+    // merge：并入已有分组，保留原频道与分组 id。
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"c2\" group-title=\"央视\",频道二\nhttp://up/2.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "merge", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["merged_channels"], 1);
+    assert_eq!(result["added_groups"], 0);
+    let groups = fetch_groups().await;
+    let group = groups
+        .iter()
+        .find(|g| g["name"] == "央视")
+        .expect("央视分组");
+    assert_eq!(group["id"], "mycn");
+    let ids: Vec<&str> = group["channels"]
+        .as_array()
+        .expect("频道")
+        .iter()
+        .map(|channel| channel["id"].as_str().expect("频道 id"))
+        .collect();
+    assert_eq!(ids, vec!["old", "c2"]);
+
+    // replace：整体替换频道，保留分组 id。
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"c3\" group-title=\"央视\",频道三\nhttp://up/3.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "replace", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["replaced_groups"], 1);
+    assert_eq!(result["added_groups"], 0);
+    let groups = fetch_groups().await;
+    let group = groups
+        .iter()
+        .find(|g| g["name"] == "央视")
+        .expect("央视分组");
+    assert_eq!(group["id"], "mycn");
+    let channels = group["channels"].as_array().expect("频道");
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["id"], "c3");
+
+    // 新分组 id 与不同名分组冲突时追加后缀，不误判为同名。
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"x1\" group-title=\"导入A\",频道 X\nhttp://up/x.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "append", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["added_groups"], 1);
+    let groups = fetch_groups().await;
+    let other = groups.iter().find(|g| g["id"] == "A").expect("其他组");
+    assert_eq!(other["name"], "其他组");
+    let imported = groups
+        .iter()
+        .find(|g| g["name"] == "导入A")
+        .expect("导入A 分组");
+    assert_eq!(imported["id"], "A-2");
+}
+
+#[tokio::test]
+async fn m3u_import_reimports_chinese_group_without_duplicate() {
+    let fixture = fixture().await;
+    let token = login(&fixture).await;
+    let post = |body: &serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/groups/import/m3u", fixture.base))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(body.to_string())
+            .send()
+    };
+    let fetch_cn_groups = || async {
+        let response = fixture
+            .client
+            .get(format!("{}/api/panel/config", fixture.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("取配置");
+        let config: serde_json::Value =
+            serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+        config["groups"]
+            .as_array()
+            .expect("分组数组")
+            .iter()
+            .filter(|g| g["name"] == "电视剧")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // 纯中文分组标题首导生成随机 id；再次导入仍按名称命中同一分组。
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"tv1\" group-title=\"电视剧\",剧一\nhttp://up/1.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "append", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["added_groups"], 1);
+    let groups = fetch_cn_groups().await;
+    assert_eq!(groups.len(), 1);
+    let group_id = groups[0]["id"].as_str().expect("分组 id").to_string();
+    assert!(group_id.starts_with("g-"), "{group_id}");
+
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"tv2\" group-title=\"电视剧\",剧二\nhttp://up/2.m3u8\n";
+    let body = serde_json::json!({ "text": text, "mode": "append", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["skipped_groups"], 1);
+    assert_eq!(result["added_groups"], 0);
+    let groups = fetch_cn_groups().await;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["id"], group_id);
+
+    let body = serde_json::json!({ "text": text, "mode": "merge", "group_mode": "auto" });
+    let response = post(&body).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["merged_channels"], 1);
+    assert_eq!(result["added_groups"], 0);
+    let groups = fetch_cn_groups().await;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["id"], group_id);
+    assert_eq!(groups[0]["channels"].as_array().expect("频道").len(), 2);
+}
+
+#[tokio::test]
+async fn m3u_import_targets_specified_group() {
+    let fixture = fixture_with_extra(
+        r#"{"groups":[
+            {"id":"dest","name":"目标组","mode":"proxy","access":"open","channels":[
+                {"id":"old","name":"旧频道","url":"http://up/old.m3u8"}
+            ]},
+            {"id":"synced","name":"同步目标","mode":"proxy","access":"open",
+             "source_id":"s1","channels":[]}
+        ]}"#,
+    )
+    .await;
+    let token = login(&fixture).await;
+    let post = |body: &serde_json::Value| {
+        fixture
+            .client
+            .post(format!("{}/api/panel/groups/import/m3u", fixture.base))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(body.to_string())
+            .send()
+    };
+    let fetch_groups = || async {
+        let response = fixture
+            .client
+            .get(format!("{}/api/panel/config", fixture.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("取配置");
+        let config: serde_json::Value =
+            serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+        config["groups"].as_array().expect("分组数组").clone()
+    };
+
+    // 指定目标分组：不同 group-title 的频道都进目标组；已有频道 id 跳过。
+    let text = "#EXTM3U\n\
+        #EXTINF:-1 tvg-id=\"old\" group-title=\"源组 A\",重复频道\n\
+        http://up/dup.m3u8\n\
+        #EXTINF:-1 tvg-id=\"new\" group-title=\"源组 B\",新频道\n\
+        http://up/new.m3u8\n";
+    let body = serde_json::json!({
+        "text": text,
+        "mode": "merge",
+        "group_mode": "auto",
+        "target_group": "dest"
+    });
+    let response = post(&body).await.expect("请求");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["parsed_groups"], 1);
+    assert_eq!(result["parsed_channels"], 2);
+    assert_eq!(result["added_groups"], 0);
+    assert_eq!(result["merged_channels"], 1);
+    let groups = fetch_groups().await;
+    assert!(!groups
+        .iter()
+        .any(|g| g["name"] == "源组 A" || g["name"] == "源组 B"));
+    let dest = groups.iter().find(|g| g["id"] == "dest").expect("目标组");
+    assert_eq!(dest["name"], "目标组");
+    assert_eq!(dest["mode"], "proxy");
+    let ids: Vec<&str> = dest["channels"]
+        .as_array()
+        .expect("频道")
+        .iter()
+        .map(|channel| channel["id"].as_str().expect("频道 id"))
+        .collect();
+    assert_eq!(ids, vec!["old", "new"]);
+
+    // 指定目标分组时 append 也只补入缺少的频道。
+    let append = serde_json::json!({
+        "text": "#EXTM3U\n#EXTINF:-1 tvg-id=\"new2\" group-title=\"源组 C\",三号\nhttp://up/new2.m3u8\n",
+        "mode": "append",
+        "group_mode": "auto",
+        "target_group": "dest"
+    });
+    let response = post(&append).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["merged_channels"], 1);
+    assert_eq!(result["added_groups"], 0);
+    let groups = fetch_groups().await;
+    assert_eq!(groups.iter().filter(|g| g["id"] == "dest").count(), 1);
+    let dest = groups.iter().find(|g| g["id"] == "dest").expect("目标组");
+    assert_eq!(dest["channels"].as_array().expect("频道").len(), 3);
+
+    // replace 保留目标组 id 与名称，整体替换频道并应用所选模式。
+    let replace = serde_json::json!({
+        "text": "#EXTM3U\n#EXTINF:-1 tvg-id=\"r1\" group-title=\"别组\",替换频道\nhttp://up/r1.m3u8\n",
+        "mode": "replace",
+        "group_mode": "rewrite",
+        "target_group": "dest"
+    });
+    let response = post(&replace).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["replaced_groups"], 1);
+    assert_eq!(result["parsed_groups"], 1);
+    let groups = fetch_groups().await;
+    let dest = groups.iter().find(|g| g["id"] == "dest").expect("目标组");
+    assert_eq!(dest["name"], "目标组");
+    assert_eq!(dest["mode"], "rewrite");
+    let channels = dest["channels"].as_array().expect("频道");
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["id"], "r1");
+
+    // 同步分组默认不覆盖：replace 跳过。
+    let synced_replace = serde_json::json!({
+        "text": "#EXTM3U\n#EXTINF:-1 tvg-id=\"s2\" group-title=\"别组\",同步频道\nhttp://up/s2.m3u8\n",
+        "mode": "replace",
+        "group_mode": "auto",
+        "target_group": "synced"
+    });
+    let response = post(&synced_replace).await.expect("请求");
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["skipped_groups"], 1);
+    assert_eq!(result["replaced_groups"], 0);
+
+    // 目标分组不存在 → 404。
+    let missing = serde_json::json!({
+        "text": "#EXTM3U\n#EXTINF:-1 group-title=\"别组\",频道\nhttp://up/x.m3u8\n",
+        "mode": "merge",
+        "target_group": "missing"
+    });
+    let response = post(&missing).await.expect("请求");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn m3u_import_merges_case_variant_group_titles() {
+    let fixture = fixture().await;
+    let token = login(&fixture).await;
+    let text = "#EXTM3U\n\
+        #EXTINF:-1 tvg-id=\"c1\" group-title=\"News\",频道一\n\
+        http://up/1.m3u8\n\
+        #EXTINF:-1 tvg-id=\"c2\" group-title=\"news\",频道二\n\
+        http://up/2.m3u8\n";
+    let response = fixture
+        .client
+        .post(format!("{}/api/panel/groups/import/m3u", fixture.base))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(
+            serde_json::json!({
+                "text": text,
+                "mode": "append",
+                "group_mode": "auto"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("请求");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    assert_eq!(result["parsed_groups"], 1);
+    assert_eq!(result["parsed_channels"], 2);
+    assert_eq!(result["added_groups"], 1);
+    assert_eq!(result["skipped_groups"], 0);
+
+    let response = fixture
+        .client
+        .get(format!("{}/api/panel/config", fixture.base))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("取配置");
+    let config: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("读正文")).expect("解析 JSON");
+    let groups = config["groups"].as_array().expect("分组数组");
+    let matched: Vec<&serde_json::Value> = groups.iter().filter(|g| g["name"] == "News").collect();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["channels"].as_array().expect("频道").len(), 2);
+}
+
+#[tokio::test]
 async fn offline_switch_round_trips_through_group_api() {
     let fixture = fixture().await;
     let session = login(&fixture).await;

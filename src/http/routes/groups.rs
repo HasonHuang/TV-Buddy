@@ -886,10 +886,42 @@ struct Draft {
     channels: Vec<Channel>,
 }
 
+/// 按名称查找已有分组：先精确匹配显示名，再按名称键匹配。
+///
+/// 名称键折叠 ASCII 空白与大小写，与排序视图、同名规则的匹配键一致。
+fn find_group_by_name(groups: &[Group], name: &str) -> Option<usize> {
+    if let Some(index) = groups.iter().position(|group| group.name == name) {
+        return Some(index);
+    }
+    let key = crate::sort_view::key(name);
+    if key.is_empty() {
+        return None;
+    }
+    groups
+        .iter()
+        .position(|group| crate::sort_view::key(&group.name) == key)
+}
+
+/// 给新分组取不冲突的 id。冲突时追加 `-2`、`-3`。
+fn unique_group_id(groups: &[Group], base: &str) -> String {
+    if !groups.iter().any(|group| group.id == base) {
+        return base.to_string();
+    }
+    let mut suffix = 2;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !groups.iter().any(|group| group.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 /// `POST /api/panel/groups/import/m3u`——按 M3U 文本导入分组与频道。
 ///
 /// `mode`：`append`（默认，同名分组跳过）|`merge`（同名补频道）|`replace`（同名整体替换）。
 /// `group_mode`：`auto`（默认）或目标的工作模式。
+/// `target_group`：可选目标分组 id；指定后所有频道导入该分组。
 pub async fn import_m3u(
     PanelAuth(_): PanelAuth,
     State(state): State<Arc<AppState>>,
@@ -926,6 +958,23 @@ pub async fn import_m3u(
     ) {
         return Err(ApiError::bad_request("group_mode 不合法"));
     }
+    let target_group = body
+        .get("target_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let target = if target_group.is_empty() {
+        None
+    } else {
+        let snapshot = state.snapshot();
+        let group = snapshot
+            .group(&target_group)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("Target group not found"))?;
+        Some(group)
+    };
+    let target_id = target.as_ref().map(|group| group.id.clone());
 
     let entries = m3u::parse_auto(&text);
     if entries.is_empty() {
@@ -941,16 +990,34 @@ pub async fn import_m3u(
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "Default".to_string());
         let is_dash = crate::config::model::is_dash_url(&entry.url);
-        let index = match drafts.iter().position(|draft| draft.name == title) {
-            Some(index) => index,
-            None => {
+        let index = if let Some(group) = &target {
+            if drafts.is_empty() {
                 drafts.push(Draft {
-                    id: m3u::group_id(&title),
-                    name: title,
+                    id: group.id.clone(),
+                    name: group.name.clone(),
                     has_dash: false,
                     channels: Vec::new(),
                 });
-                drafts.len() - 1
+            }
+            0
+        } else {
+            // 同一清单里仅大小写或 ASCII 空白不同的标题归入同一草稿，
+            // 否则后续草稿会在落库时被名称键匹配到刚创建的分组。
+            let title_key = crate::sort_view::key(&title);
+            match drafts
+                .iter()
+                .position(|draft| crate::sort_view::key(&draft.name) == title_key)
+            {
+                Some(index) => index,
+                None => {
+                    drafts.push(Draft {
+                        id: m3u::group_id(&title),
+                        name: title,
+                        has_dash: false,
+                        channels: Vec::new(),
+                    });
+                    drafts.len() - 1
+                }
             }
         };
         let draft = &mut drafts[index];
@@ -1025,12 +1092,12 @@ pub async fn import_m3u(
         draft.channels.push(channel);
     }
     let parsed_groups = drafts.len();
-    let draft_ids: Vec<String> = drafts.iter().map(|draft| draft.id.clone()).collect();
 
     let mut added_groups = 0usize;
     let mut merged_channels = 0usize;
     let mut replaced_groups = 0usize;
     let mut skipped_groups = 0usize;
+    let mut touched_ids: Vec<String> = Vec::new();
     state
         .mutate(|config| {
             for draft in drafts {
@@ -1052,21 +1119,66 @@ pub async fn import_m3u(
                 } else {
                     (group_mode.as_str(), "hls")
                 };
-                let existing = config.groups.iter().position(|group| group.id == draft.id);
+                if let Some(target_id) = &target_id {
+                    let Some(index) = config
+                        .groups
+                        .iter()
+                        .position(|group| group.id == *target_id)
+                    else {
+                        return Err(anyhow::Error::new(GroupMissing));
+                    };
+                    if mode == "replace" {
+                        if !include_synced && !config.groups[index].source_id.is_empty() {
+                            skipped_groups += 1;
+                            continue;
+                        }
+                        // 保留目标分组 id 与名称，只替换频道与所选模式。
+                        let id = config.groups[index].id.clone();
+                        let name = config.groups[index].name.clone();
+                        config.groups[index] = Group {
+                            id,
+                            name,
+                            mode: group_mode.to_string(),
+                            format: format.to_string(),
+                            channels: draft.channels,
+                            ..Group::default()
+                        };
+                        touched_ids.push(config.groups[index].id.clone());
+                        replaced_groups += 1;
+                    } else {
+                        // 指定目标分组时，append 与 merge 都只补入缺少的频道。
+                        for channel in draft.channels {
+                            if !config.groups[index]
+                                .channels
+                                .iter()
+                                .any(|existing| existing.id == channel.id)
+                            {
+                                config.groups[index].channels.push(channel);
+                                merged_channels += 1;
+                            }
+                        }
+                        touched_ids.push(config.groups[index].id.clone());
+                    }
+                    continue;
+                }
+                let existing = find_group_by_name(&config.groups, &draft.name);
                 match existing {
                     Some(index) if mode == "replace" => {
                         if !include_synced && !config.groups[index].source_id.is_empty() {
                             skipped_groups += 1;
                             continue;
                         }
+                        // 保留既有分组 id，避免替换后引用失效。
+                        let id = config.groups[index].id.clone();
                         config.groups[index] = Group {
-                            id: draft.id,
+                            id,
                             name: draft.name,
                             mode: group_mode.to_string(),
                             format: format.to_string(),
                             channels: draft.channels,
                             ..Group::default()
                         };
+                        touched_ids.push(config.groups[index].id.clone());
                         replaced_groups += 1;
                     }
                     Some(index) if mode == "merge" => {
@@ -1080,17 +1192,20 @@ pub async fn import_m3u(
                                 merged_channels += 1;
                             }
                         }
+                        touched_ids.push(config.groups[index].id.clone());
                     }
                     Some(_) => skipped_groups += 1,
                     None => {
+                        let id = unique_group_id(&config.groups, &draft.id);
                         config.groups.push(Group {
-                            id: draft.id,
+                            id: id.clone(),
                             name: draft.name,
                             mode: group_mode.to_string(),
                             format: format.to_string(),
                             channels: draft.channels,
                             ..Group::default()
                         });
+                        touched_ids.push(id);
                         added_groups += 1;
                     }
                 }
@@ -1098,10 +1213,16 @@ pub async fn import_m3u(
             Ok(())
         })
         .await
-        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+        .map_err(|err| {
+            if err.downcast_ref::<GroupMissing>().is_some() {
+                ApiError::not_found("Target group not found")
+            } else {
+                ApiError::internal(format!("{err:#}"))
+            }
+        })?;
 
     // 替换导入会换掉频道地址与设置。丢掉旧探测结果。
-    for gid in &draft_ids {
+    for gid in &touched_ids {
         state.health.forget_group(gid);
         state.quality.forget_group(gid);
     }
