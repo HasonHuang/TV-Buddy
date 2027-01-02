@@ -186,6 +186,23 @@ const QUALITY_PRESETS: QualityPreset[] = [
     }),
   },
   {
+    id: 'full-accurate-speed',
+    label: '完整画质精准测速',
+    desc: '先精准测速，再用 ffprobe 识别分辨率。从最新切片开始顺序采样 3 个切片，每段最多 8 秒。适合需要准确速率与分辨率的场景。',
+    values: presetValues({
+      'quality.probe_mode': 'full',
+      'quality.timeout_secs': 34,
+      'quality.speed_timeout_secs': 13,
+      'quality.concurrency': 3,
+      'quality.sample_bytes_kb': 16384,
+      'quality.sample_secs': 8,
+      'quality.sample_segments': 3,
+      'quality.ffprobe': true,
+      'quality.probe_concurrency': 1,
+      'quality.max_ffprobe_per_run': 0,
+    }),
+  },
+  {
     id: 'large-source',
     label: '大源分批巡检',
     desc: '限制单轮流量、时限与频道数。适合几百个频道的大源。',
