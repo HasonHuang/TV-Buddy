@@ -162,8 +162,8 @@ fn validate_quality(quality: &crate::config::model::QualityCfg) -> anyhow::Resul
     if !(1..=32).contains(&quality.concurrency) {
         bail!("quality.concurrency 必须在 1–32 之间");
     }
-    if !(1..=8).contains(&quality.worker_count) {
-        bail!("quality.worker_count 必须在 1–8 之间");
+    if !(1..=32).contains(&quality.worker_count) {
+        bail!("quality.worker_count 必须在 1–32 之间");
     }
     if quality.probe_cache_ttl_secs > 600 {
         bail!("quality.probe_cache_ttl_secs 必须在 0–600 之间");
@@ -1146,9 +1146,9 @@ mod tests {
         let mut bad = config.clone();
         bad.quality.worker_count = 0;
         assert!(crate::config::validate(&bad).is_err());
-        bad.quality.worker_count = 9;
+        bad.quality.worker_count = 33;
         assert!(crate::config::validate(&bad).is_err());
-        bad.quality.worker_count = 8;
+        bad.quality.worker_count = 32;
         assert!(crate::config::validate(&bad).is_ok());
     }
 

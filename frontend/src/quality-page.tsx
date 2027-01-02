@@ -2240,12 +2240,12 @@ function RulesTab({
           <Field
             label="工作线程"
             tip="同时处理的检测任务数，例如并行处理多个订阅源。它不提高探测并发数；总探测数仍受校验并发限制。"
-            hint="1–8"
+            hint="1–32"
           >
             <NumberInput
               ariaLabel="工作线程"
               min={1}
-              max={8}
+              max={32}
               value={asNumber(draft, 'quality.worker_count')}
               onChange={(value) => update('quality.worker_count', value)}
             />

@@ -395,7 +395,7 @@ export type QualityCfg = {
   timeout_secs: number;
   speed_timeout_secs: number;
   concurrency: number;
-  /** 同时处理的槽任务数。1–8；有效值不超过 `concurrency`。 */
+  /** 同时处理的槽任务数。1–32；有效值不超过 `concurrency`。 */
   worker_count: number;
   /** 队列回滚开关。默认 true。 */
   queue_enabled: boolean;
