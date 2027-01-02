@@ -442,7 +442,7 @@ enqueue AdmissionTask(kind=admission_sync, source_id, incarnation, generation, b
 
 ### 8.2 worker 池、并发与时间片
 
-- `quality.worker_count` 默认 2，范围 1–8。有效 worker 数 = `min(worker_count, max(1, concurrency))`。
+- `quality.worker_count` 默认 2，范围 1–32。有效 worker 数 = `min(worker_count, max(1, concurrency))`。
 - `quality.concurrency` 是**所有 worker 合计**的同时探测数。语义从“单轮并发”改为“全局并发”。规则页提示同步修改。
 - 单源任务内并发：worker 对当前源任务可同时发起最多 `concurrency` 个探测。采用批量 futures + 全局信号量。单源独占系统时可达到 `concurrency` 并发，不低于现有引擎。
 - 进程级共享探测门（`ProbeRuntime`）：
@@ -725,7 +725,7 @@ worker 跳过规则：
 
 | 字段 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- |
-| `quality.worker_count` | 2 | 1–8 | 同时处理的槽任务数。有效值不超过 `concurrency` |
+| `quality.worker_count` | 2 | 1–32 | 同时处理的槽任务数。有效值不超过 `concurrency` |
 | `quality.concurrency` | 2 | 1–32 | **所有 worker 合计**的同时探测数。语义变更 |
 | `quality.probe_cache_enabled` | false | — | 测量缓存开关。缓存阶段验收通过后默认改为 true |
 | `quality.probe_cache_ttl_secs` | 120 | 0–600 | 正缓存窗口。0 = 关闭 |

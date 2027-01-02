@@ -17,7 +17,7 @@
 - 测量账本行用只拿连接锁的独立短事务。verdict、配置、结果、pending、源状态用同一事务提交。
 - 延时候选在判定通过前不得出现在配置与输出中。`sync_follow=false` 的既有频道只测量。
 - 不改变既有判定阈值、规则继承、速率映射、同步配对与分组语义。
-- 新字段默认值、范围、退避值按 Spec §10、§8.2、§8.5 精确取值：`worker_count` 默认 2、范围 1–8；退避 60 秒起、2 倍递增、上限 3600 秒；租约 180 秒；硬超时 600 秒；正文预算 16 MiB。
+- 新字段默认值、范围、退避值按 Spec §10、§8.2、§8.5 精确取值：`worker_count` 默认 2、范围 1–32；退避 60 秒起、2 倍递增、上限 3600 秒；租约 180 秒；硬超时 600 秒；正文预算 16 MiB。
 - 注释与文档用中文。遵守 80% ASD-STE100：短句、主动语态、一句一个意思。
 - 每个任务结束前运行 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`，全部通过。
 
@@ -198,9 +198,9 @@ fn quality_runtime_defaults_and_bounds() {
     let mut bad = config.clone();
     bad.quality.worker_count = 0;
     assert!(crate::config::validate(&bad).is_err());
-    bad.quality.worker_count = 9;
+    bad.quality.worker_count = 33;
     assert!(crate::config::validate(&bad).is_err());
-    bad.quality.worker_count = 8;
+    bad.quality.worker_count = 32;
     assert!(crate::config::validate(&bad).is_ok());
 }
 ```
@@ -231,7 +231,7 @@ SET measured_at = checked_at, cached = 0, source_generation = 0,
 WHERE measured_at IS NULL
 ```
 
-`QualityCfg` 增加 `worker_count` 与 `queue_enabled`。`Default` 设 `worker_count: 2`、`queue_enabled: false`。`validate_quality` 拒绝 `worker_count` 不在 `1..=8`，错误文案 `quality.worker_count 必须在 1–8 之间`。
+`QualityCfg` 增加 `worker_count` 与 `queue_enabled`。`Default` 设 `worker_count: 2`、`queue_enabled: false`。`validate_quality` 拒绝 `worker_count` 不在 `1..=32`，错误文案 `quality.worker_count 必须在 1–32 之间`。
 
 - [ ] **Step 4: 运行测试确认通过**
 

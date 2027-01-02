@@ -1080,7 +1080,7 @@ pub struct QualityCfg {
     pub gate_time_budget_secs: u64,
     pub timeout_secs: u64,
     pub concurrency: u32,
-    /// 同时处理的槽任务数。默认 2，范围 1–8。
+    /// 同时处理的槽任务数。默认 2，范围 1–32。
     pub worker_count: u32,
     /// 队列回滚开关。默认开启队列准入。
     pub queue_enabled: bool,
