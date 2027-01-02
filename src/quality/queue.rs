@@ -26,6 +26,8 @@ pub const AGING_AFTER_SECS: i64 = 300;
 pub const TERMINAL_RUN_RETENTION_SECS: i64 = 3_600;
 /// 终态父运行至少保留的最近数量。
 pub const TERMINAL_RUN_RETENTION_COUNT: usize = 64;
+/// 源在检测期间更新时，同一子任务最多自动重跑次数。
+pub const MAX_STALE_RETRIES: u32 = 2;
 
 /// 槽键。同步源与手动频道各自成槽。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -448,6 +450,10 @@ pub struct ChildState {
     pub task_id: Option<String>,
     pub state: ChildTaskState,
     pub samples: Vec<SampleSummary>,
+    /// 因源在检测期间更新而重跑的次数。
+    pub retries: u32,
+    /// 本子任务累计到父运行的统计。
+    pub stats: TaskStats,
 }
 
 /// 检测父运行。
@@ -475,6 +481,7 @@ pub struct ChildSnapshot {
     pub slot: SlotKey,
     pub state: ChildTaskState,
     pub task_id: Option<String>,
+    pub retries: u32,
 }
 
 /// 父运行快照。
@@ -651,6 +658,8 @@ fn new_pending_child() -> ChildState {
         task_id: None,
         state: ChildTaskState::Pending,
         samples: Vec::new(),
+        retries: 0,
+        stats: TaskStats::default(),
     }
 }
 
@@ -683,6 +692,20 @@ fn accumulate_stats(total: &mut TaskStats, delta: &TaskStats) {
     total.hidden = total.hidden.saturating_add(delta.hidden);
     total.bytes = total.bytes.saturating_add(delta.bytes);
     total.duration_ms = total.duration_ms.saturating_add(delta.duration_ms);
+}
+
+fn subtract_stats(total: &mut TaskStats, delta: &TaskStats) {
+    total.real_probes = total.real_probes.saturating_sub(delta.real_probes);
+    total.cache_reused = total.cache_reused.saturating_sub(delta.cache_reused);
+    total.host_reused = total.host_reused.saturating_sub(delta.host_reused);
+    total.tested = total.tested.saturating_sub(delta.tested);
+    total.admitted = total.admitted.saturating_sub(delta.admitted);
+    total.removed = total.removed.saturating_sub(delta.removed);
+    total.rejected = total.rejected.saturating_sub(delta.rejected);
+    total.skipped = total.skipped.saturating_sub(delta.skipped);
+    total.hidden = total.hidden.saturating_sub(delta.hidden);
+    total.bytes = total.bytes.saturating_sub(delta.bytes);
+    total.duration_ms = total.duration_ms.saturating_sub(delta.duration_ms);
 }
 
 fn cleanup_empty_slots(inner: &mut QueueInner) {
@@ -967,6 +990,7 @@ fn apply_child_finish_locked(
                 if let Some(child) = parent.children.get_mut(slot_key) {
                     child.state = child_state.clone();
                     child.task_id = Some(running_task_id.to_string());
+                    child.stats = report.stats.clone();
                     if child_state == ChildTaskState::Done {
                         child.samples = report.samples.clone();
                     } else {
@@ -1074,6 +1098,7 @@ fn build_parent_snapshot(inner: &QueueInner, parent: &ParentRun, now: i64) -> Pa
             slot: slot.clone(),
             state: child.state.clone(),
             task_id: child.task_id.clone(),
+            retries: child.retries,
         })
         .collect();
     ParentSnapshot {
@@ -1562,6 +1587,61 @@ impl QualityQueue {
             inner.paused_parent = None;
         }
         if was_active || (was_paused && inner.active_parent.is_none()) {
+            advance_parents_locked(&mut inner, now);
+        }
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    /// 把因源版本变化而作废的子任务改回待运行，并重新排队。
+    ///
+    /// 仅重置 Done 且未超过重跑上限的源子任务。保留其他子任务结果。
+    /// 返回是否至少重置了一个子任务。
+    pub fn retry_stale_children(&self, run_id: &str, source_ids: &[String], now: i64) -> bool {
+        let mut inner = lock_queue(&self.inner);
+        let Some(parent) = inner.parents.get(run_id) else {
+            return false;
+        };
+        if parent.state.is_terminal() {
+            return false;
+        }
+        let slots: Vec<SlotKey> = source_ids
+            .iter()
+            .filter_map(|source_id| {
+                let slot = SlotKey::Source(source_id.clone());
+                let child = inner.parents.get(run_id)?.children.get(&slot)?;
+                (child.state == ChildTaskState::Done && child.retries < MAX_STALE_RETRIES)
+                    .then_some(slot)
+            })
+            .collect();
+        if slots.is_empty() {
+            return false;
+        }
+        let mut removed_stats = TaskStats::default();
+        for slot in &slots {
+            if let Some(child) = inner
+                .parents
+                .get_mut(run_id)
+                .and_then(|parent| parent.children.get_mut(slot))
+            {
+                accumulate_stats(&mut removed_stats, &child.stats);
+                child.state = ChildTaskState::Pending;
+                child.task_id = None;
+                child.samples.clear();
+                child.stats = TaskStats::default();
+                child.retries = child.retries.saturating_add(1);
+            }
+        }
+        if let Some(parent) = inner.parents.get_mut(run_id) {
+            subtract_stats(&mut parent.stats, &removed_stats);
+        }
+        inner.parent_ready_sent.remove(run_id);
+        let parent_active = inner
+            .parents
+            .get(run_id)
+            .is_some_and(|parent| parent.state == ParentState::Active);
+        if parent_active {
             advance_parents_locked(&mut inner, now);
         }
         drop(inner);
@@ -2326,6 +2406,8 @@ mod tests {
                     task_id: None,
                     state: ChildTaskState::Pending,
                     samples: Vec::new(),
+                    retries: 0,
+                    stats: TaskStats::default(),
                 },
             );
         }

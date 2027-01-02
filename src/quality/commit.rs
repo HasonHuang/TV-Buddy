@@ -17,7 +17,7 @@ use crate::{
         identity::{self, PendingKind},
         queue::{
             SampleClass, SampleOutcome, SampleSummary, SlotKey, Task, TaskDisposition, TaskReport,
-            TaskStats,
+            TaskStats, MAX_STALE_RETRIES,
         },
         rules::{evaluate, EffectiveRules, Reason, Verdict},
         state::{Entry, RunScope},
@@ -292,11 +292,57 @@ pub async fn commit_single(
     }
 }
 
-/// 提交一个检测父运行的全部样本。
+/// 父运行提交结果。除报告外，给出需在源更新后重跑的源。
+#[derive(Debug, Clone)]
+pub struct ParentCommitOutcome {
+    pub report: TaskReport,
+    pub stale_sources: Vec<String>,
+}
+
+impl ParentCommitOutcome {
+    fn plain(report: TaskReport) -> Self {
+        Self {
+            report,
+            stale_sources: Vec::new(),
+        }
+    }
+}
+
+/// 找出检测期间源状态已变化的源。
+fn stale_sources_for_samples(
+    state: &AppState,
+    samples: &[SampleSummary],
+) -> anyhow::Result<Vec<String>> {
+    let mut cache: HashMap<String, Option<SourceState>> = HashMap::new();
+    let mut stale = Vec::new();
+    for sample in samples {
+        if sample.source_id.is_empty() {
+            continue;
+        }
+        if !cache.contains_key(&sample.source_id) {
+            let row = state.task_store.source_state(&sample.source_id)?;
+            cache.insert(sample.source_id.clone(), row);
+        }
+        if let Some(Some(row)) = cache.get(&sample.source_id) {
+            if row.incarnation != sample.incarnation || row.generation != sample.generation {
+                stale.push(sample.source_id.clone());
+            }
+        }
+    }
+    stale.sort();
+    stale.dedup();
+    Ok(stale)
+}
+
+/// 提交一个检测父运行的全部样本，并返回需要重跑的源。
 ///
 /// 取消与提交按 `admission_lock` 串行化。调用 `QualityQueue::cancel_parent` 的
 /// 钩子与接口路由必须先持有该锁，再调用取消方法。
-pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> TaskReport {
+pub async fn commit_parent_outcome(
+    state: &Arc<AppState>,
+    run_id: &str,
+    now: i64,
+) -> ParentCommitOutcome {
     let started = Instant::now();
     let config_snapshot = state.snapshot();
     let ffprobe_ready = if config_snapshot.quality.ffprobe {
@@ -306,7 +352,7 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
     };
     let _admission = state.admission_lock.lock().await;
     let Some(snapshot) = state.quality_queue.parent_snapshot(run_id, now) else {
-        return parent_failure_report(run_id, "父运行不存在");
+        return ParentCommitOutcome::plain(parent_failure_report(run_id, "父运行不存在"));
     };
     if !matches!(
         snapshot.state,
@@ -316,20 +362,20 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
             crate::quality::queue::ParentState::Queued => TaskDisposition::Yielded,
             _ => TaskDisposition::Failed,
         };
-        return TaskReport {
+        return ParentCommitOutcome::plain(TaskReport {
             task_id: run_id.to_string(),
             generation: 0,
             disposition,
             stats: TaskStats::default(),
             samples: Vec::new(),
             note: Some("父运行未处于活动或暂停状态".to_string()),
-        };
+        });
     }
     let Some(samples) = state.quality_queue.parent_done_samples(run_id) else {
-        return parent_failure_report(run_id, "父运行样本不存在");
+        return ParentCommitOutcome::plain(parent_failure_report(run_id, "父运行样本不存在"));
     };
     if samples.is_empty() {
-        return TaskReport {
+        return ParentCommitOutcome::plain(TaskReport {
             task_id: run_id.to_string(),
             generation: 0,
             disposition: TaskDisposition::Done,
@@ -339,6 +385,66 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
             },
             samples: Vec::new(),
             note: None,
+        });
+    }
+    let stale_sources = match stale_sources_for_samples(state, &samples) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(run_id = %run_id, %error, "读取源状态失败，中止父任务提交");
+            return ParentCommitOutcome::plain(parent_failure_report(
+                run_id,
+                &format!("读取源状态失败: {error}"),
+            ));
+        }
+    };
+    let retryable: Vec<String> = stale_sources
+        .iter()
+        .filter(|source_id| {
+            snapshot.children.iter().any(|child| {
+                matches!(&child.slot, SlotKey::Source(id) if id == *source_id)
+                    && child.retries < MAX_STALE_RETRIES
+            })
+        })
+        .cloned()
+        .collect();
+    let exhausted: Vec<String> = stale_sources
+        .iter()
+        .filter(|source_id| !retryable.contains(source_id))
+        .cloned()
+        .collect();
+    if !exhausted.is_empty() {
+        tracing::warn!(
+            run_id = %run_id,
+            sources = ?exhausted,
+            "检测期间源版本已变化，重试次数已达上限，放弃旧结果"
+        );
+    }
+    if !retryable.is_empty() {
+        if let Err(error) = state.task_store.with_tx(|tx| {
+            for source_id in &retryable {
+                TaskStore::release_source_pending_due_tx(tx, source_id, now)?;
+            }
+            Ok(())
+        }) {
+            tracing::warn!(run_id = %run_id, %error, "释放重跑源待决行失败");
+            return ParentCommitOutcome::plain(parent_failure_report(
+                run_id,
+                &format!("释放重跑源待决行失败: {error}"),
+            ));
+        }
+        return ParentCommitOutcome {
+            report: TaskReport {
+                task_id: run_id.to_string(),
+                generation: 0,
+                disposition: TaskDisposition::Yielded,
+                stats: TaskStats {
+                    duration_ms: elapsed_ms(started),
+                    ..TaskStats::default()
+                },
+                samples: Vec::new(),
+                note: Some("源在检测期间更新，等待重跑".to_string()),
+            },
+            stale_sources: retryable,
         };
     }
     let snapshot_measure_only = snapshot.measure_only;
@@ -383,7 +489,7 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
             for (gid, cid, entry) in output.manual_entries.drain(..) {
                 state.quality.put(&gid, &cid, entry);
             }
-            TaskReport {
+            ParentCommitOutcome::plain(TaskReport {
                 task_id: run_id.to_string(),
                 generation: 0,
                 disposition: TaskDisposition::Done,
@@ -392,14 +498,24 @@ pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> Tas
                     ..output.stats
                 },
                 samples: output.samples,
-                note: None,
-            }
+                note: (!exhausted.is_empty()).then(|| {
+                    format!(
+                        "源在检测期间更新且重跑次数已达上限，已放弃旧结果: {}",
+                        exhausted.join(", ")
+                    )
+                }),
+            })
         }
         Err(error) => {
             tracing::warn!(run_id = %run_id, %error, "父任务提交失败");
-            parent_failure_report(run_id, &format!("{error:#}"))
+            ParentCommitOutcome::plain(parent_failure_report(run_id, &format!("{error:#}")))
         }
     }
+}
+
+/// 提交一个检测父运行的全部样本。
+pub async fn commit_parent(state: &Arc<AppState>, run_id: &str, now: i64) -> TaskReport {
+    commit_parent_outcome(state, run_id, now).await.report
 }
 
 fn parent_failure_report(run_id: &str, note: &str) -> TaskReport {
@@ -1114,6 +1230,12 @@ fn validate_orphan_result(
     if !source.enabled || source.mode != "sync" {
         return Ok(Validation::Drop("source_inactive"));
     }
+    let Some(state_row) = TaskStore::source_state_tx(tx, &source.id)? else {
+        return Ok(Validation::Drop("source_state_missing"));
+    };
+    if state_row.incarnation != sample.incarnation || state_row.generation != sample.generation {
+        return Ok(Validation::Drop("identity_mismatch"));
+    }
     let exists = config.groups.iter().any(|group| {
         group.channels.iter().any(|channel| {
             channel.source_id == source.id && channel.source_key == result.source_key
@@ -1128,9 +1250,7 @@ fn validate_orphan_result(
         return Ok(Validation::Drop("candidate_missing"));
     };
     let (measurement, measurement_json) = measurement_from_ledger(sample, None)?;
-    let source_generation = TaskStore::source_state_tx(tx, &source.id)?
-        .map(|row| row.generation.max(result.source_generation))
-        .unwrap_or(result.source_generation);
+    let source_generation = state_row.generation;
     Ok(Validation::Sync(Box::new(ResolvedSync {
         kind: SyncKind::New,
         candidate,
@@ -5646,6 +5766,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_parent_aborts_when_source_generation_changes_during_detect() {
+        let fixture = Fixture::new(config_with_sources(&["s1", "s2"]));
+        let state1 = fixture.seed_state("s1", "inc", 1);
+        let state2 = fixture.seed_state("s2", "inc", 1);
+        let rows1 = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state1, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let rows2 = fixture.seed_pending(
+            "s2",
+            &[pending_new(&state2, "k2", "http://up/k2.m3u8", "组二")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples1 =
+            fixture.prepare_samples(&state1, &rows1, &[SampleOutcome::Pass], measured_at);
+        let samples2 =
+            fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
+        let run_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[
+                (
+                    SlotKey::Source("s1".into()),
+                    TaskDisposition::Done,
+                    samples1,
+                ),
+                (
+                    SlotKey::Source("s2".into()),
+                    TaskDisposition::Done,
+                    samples2,
+                ),
+            ],
+        );
+        fixture
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE quality_source_state SET generation = 2 WHERE source_id = 's2'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("模拟检测期间源升级");
+
+        let outcome = commit_parent_outcome(&fixture.state, &run_id, fixture.now).await;
+        assert_eq!(outcome.report.disposition, TaskDisposition::Yielded);
+        assert_eq!(outcome.stale_sources, vec!["s2".to_string()]);
+        assert!(fixture.result("sync:s1:k1").is_none(), "好源也不得先写入");
+        assert!(fixture.result("sync:s2:k2").is_none());
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s1")
+                .expect("查询 s1 pending")
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s2")
+                .expect("查询 s2 pending")
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture
+                .state
+                .quality_queue
+                .parent_snapshot(&run_id, fixture.now)
+                .expect("父运行")
+                .state,
+            ParentState::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_source_retry_is_capped_then_good_source_commits() {
+        let fixture = Fixture::new(config_with_sources(&["s1", "s2"]));
+        let state1 = fixture.seed_state("s1", "inc", 1);
+        let state2 = fixture.seed_state("s2", "inc", 1);
+        let rows1 = fixture.seed_pending(
+            "s1",
+            &[pending_new(&state1, "k1", "http://up/k1.m3u8", "组一")],
+        );
+        let rows2 = fixture.seed_pending(
+            "s2",
+            &[pending_new(&state2, "k2", "http://up/k2.m3u8", "组二")],
+        );
+        let measured_at = fixture.now - 3;
+        let samples1 =
+            fixture.prepare_samples(&state1, &rows1, &[SampleOutcome::Pass], measured_at);
+        let samples2 =
+            fixture.prepare_samples(&state2, &rows2, &[SampleOutcome::Pass], measured_at);
+        let run_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[
+                (
+                    SlotKey::Source("s1".into()),
+                    TaskDisposition::Done,
+                    samples1.clone(),
+                ),
+                (
+                    SlotKey::Source("s2".into()),
+                    TaskDisposition::Done,
+                    samples2.clone(),
+                ),
+            ],
+        );
+        fixture
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE quality_source_state SET generation = 2 WHERE source_id = 's2'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("模拟检测期间源升级");
+        let queue = &fixture.state.quality_queue;
+        let config = fixture.state.snapshot();
+        let budget_before = queue.parent_budget(&run_id, &config).expect("单轮预算");
+        for attempt in 0..crate::quality::queue::MAX_STALE_RETRIES {
+            let outcome = commit_parent_outcome(&fixture.state, &run_id, fixture.now).await;
+            assert_eq!(outcome.report.disposition, TaskDisposition::Yielded);
+            assert_eq!(outcome.stale_sources, vec!["s2".to_string()]);
+            assert!(
+                queue.retry_stale_children(&run_id, &outcome.stale_sources, fixture.now),
+                "第 {} 次应重置 s2",
+                attempt + 1
+            );
+            let dispatched = queue.try_dispatch(fixture.now).expect("重跑 s2 检测");
+            assert_eq!(dispatched.task.slot, SlotKey::Source("s2".into()));
+            let report = TaskReport {
+                task_id: dispatched.task.task_id.clone(),
+                generation: dispatched.task.generation,
+                disposition: TaskDisposition::Done,
+                stats: TaskStats::default(),
+                samples: samples2.clone(),
+                note: None,
+            };
+            let finished = queue.finish(
+                &dispatched.task.task_id,
+                dispatched.task.generation,
+                report,
+                fixture.now,
+            );
+            assert_eq!(finished.parent_ready.as_deref(), Some(run_id.as_str()));
+        }
+        let budget_after = queue.parent_budget(&run_id, &config).expect("单轮预算");
+        assert!(
+            Arc::ptr_eq(&budget_before, &budget_after),
+            "重跑不得重置单轮预算"
+        );
+        let snapshot = queue.parent_snapshot(&run_id, fixture.now).expect("父运行");
+        let child2 = snapshot
+            .children
+            .iter()
+            .find(|child| child.slot == SlotKey::Source("s2".into()))
+            .expect("s2 子任务");
+        assert_eq!(child2.retries, crate::quality::queue::MAX_STALE_RETRIES);
+
+        let outcome = commit_parent_outcome(&fixture.state, &run_id, fixture.now).await;
+        assert_eq!(outcome.report.disposition, TaskDisposition::Done);
+        assert!(outcome.stale_sources.is_empty());
+        let note = outcome.report.note.as_deref().unwrap_or_default();
+        assert!(note.contains("s2"), "放弃的源必须写入报告提示: {note}");
+        assert!(fixture.result("sync:s1:k1").is_some());
+        assert!(fixture.result("sync:s2:k2").is_none());
+        assert!(
+            fixture
+                .state
+                .task_store
+                .pending_for_source("s2")
+                .expect("查询 s2 pending")
+                .len()
+                == 1
+        );
+    }
+
+    #[tokio::test]
     async fn commit_parent_cancelled_while_waiting_for_lock_writes_nothing() {
         let fixture = Fixture::new(base_config());
         let state = fixture.seed_state("s1", "inc", 1);
@@ -6418,6 +6722,78 @@ mod tests {
         assert_eq!(channel.url, "http://up/k1.m3u8");
         assert_eq!(updated.gid, group.id);
         assert_eq!(updated.cid, channel.id);
+    }
+
+    #[tokio::test]
+    async fn orphan_result_stale_after_retry_cap_is_dropped() {
+        let fixture = Fixture::new(base_config());
+        let state = fixture.seed_state("s1", "inc", 1);
+        let previous = orphan_result_row("removed", fixture.now);
+        fixture.put_result(&previous);
+        let sample = orphan_sample(
+            &fixture,
+            &state,
+            &previous,
+            SampleOutcome::Pass,
+            fixture.now - 10,
+        );
+        let run_id = register_done_parent(
+            &fixture,
+            RunScope::All,
+            false,
+            &[(
+                SlotKey::Source("s1".into()),
+                TaskDisposition::Done,
+                vec![sample.clone()],
+            )],
+        );
+        fixture
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE quality_source_state SET generation = 2 WHERE source_id = 's1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("模拟检测期间源升级");
+        let queue = &fixture.state.quality_queue;
+        for _ in 0..crate::quality::queue::MAX_STALE_RETRIES {
+            let outcome = commit_parent_outcome(&fixture.state, &run_id, fixture.now).await;
+            assert_eq!(outcome.stale_sources, vec!["s1".to_string()]);
+            assert!(queue.retry_stale_children(&run_id, &outcome.stale_sources, fixture.now));
+            let dispatched = queue.try_dispatch(fixture.now).expect("重跑 s1 检测");
+            let report = TaskReport {
+                task_id: dispatched.task.task_id.clone(),
+                generation: dispatched.task.generation,
+                disposition: TaskDisposition::Done,
+                stats: TaskStats::default(),
+                samples: vec![sample.clone()],
+                note: None,
+            };
+            let finished = queue.finish(
+                &dispatched.task.task_id,
+                dispatched.task.generation,
+                report,
+                fixture.now,
+            );
+            assert_eq!(finished.parent_ready.as_deref(), Some(run_id.as_str()));
+        }
+        let outcome = commit_parent_outcome(&fixture.state, &run_id, fixture.now).await;
+        assert_eq!(outcome.report.disposition, TaskDisposition::Done);
+        assert!(outcome.stale_sources.is_empty());
+        assert!(outcome
+            .report
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("s1"));
+        assert!(
+            fixture.state.snapshot().groups.is_empty(),
+            "旧孤儿结果不得恢复频道"
+        );
+        let updated = fixture.result("sync:s1:k1").expect("原结果行");
+        assert_eq!(updated.action, "removed");
+        assert_eq!(updated.source_generation, 1);
     }
 
     #[tokio::test]

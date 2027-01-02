@@ -742,6 +742,23 @@ impl TaskStore {
         Ok(())
     }
 
+    /// 释放指定源待决行的到期时间，使重跑任务立即看到这些行。
+    ///
+    /// 只处理探测租约与重试退避中的行，不改变状态与尝试次数。
+    pub fn release_source_pending_due_tx(
+        tx: &Transaction<'_>,
+        source_id: &str,
+        now: i64,
+    ) -> Result<usize> {
+        let updated = tx.execute(
+            "UPDATE quality_pending SET next_due = ?1, updated_at = ?1 \
+             WHERE source_id = ?2 AND state IN ('awaiting_probe', 'awaiting_retry') \
+             AND next_due > ?1",
+            params![now, source_id],
+        )?;
+        Ok(updated)
+    }
+
     pub fn renew_lease_tx(
         tx: &Transaction<'_>,
         ids: &[i64],
