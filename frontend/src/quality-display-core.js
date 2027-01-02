@@ -1,5 +1,22 @@
 /** 频道质量生效显示状态。供分组页与纯函数测试共用。 */
 
+/**
+ * 质量调度的展示文案。
+ *
+ * @param {{ mode?: string, interval_hours?: number, cron?: string, daily_times?: string[] }} schedule
+ * @returns {string}
+ */
+export function qualityScheduleText(schedule) {
+  if (schedule.mode === 'cron') return `cron ${schedule.cron ?? ''}`;
+  if (schedule.mode === 'daily') {
+    const times = schedule.daily_times ?? [];
+    if (times.length === 0) return '每天定时';
+    if (times.length <= 2) return `每天 ${times.join('、')}`;
+    return `每天 ${times[0]} 等 ${times.length} 个时间点`;
+  }
+  return `每 ${schedule.interval_hours} 小时`;
+}
+
 /** 免检来源层的展示名。未知值原样显示。 */
 export function exemptLayerLabel(layer) {
   switch (layer) {

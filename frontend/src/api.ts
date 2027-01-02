@@ -298,9 +298,10 @@ export type QualityStatus = {
   running: boolean;
   run: QualityRun | null;
   schedule: {
-    mode: 'interval' | 'cron' | string;
+    mode: 'interval' | 'cron' | 'daily' | string;
     interval_hours: number;
     cron: string;
+    daily_times: string[];
     next_run_at: number;
   };
   counts: {
@@ -586,11 +587,12 @@ export function cancelQuality(
   );
 }
 
-/** 预览 cron 或按小时周期的未来 3 次运行时间。 */
+/** 预览 cron、按小时周期或每天时间的未来 3 次运行时间。 */
 export function previewQualitySchedule(input: {
-  mode: 'interval' | 'cron';
+  mode: 'interval' | 'cron' | 'daily';
   interval_hours?: number;
   cron?: string;
+  daily_times?: string[];
 }): Promise<{ times: number[] }> {
   return api<{ times: number[] }>('POST', '/quality/schedule/preview', input);
 }

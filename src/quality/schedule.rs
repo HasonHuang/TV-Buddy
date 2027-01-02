@@ -972,6 +972,19 @@ pub fn build_detect_work(
     Ok(slots.into_iter().collect())
 }
 
+/// `HH:MM` 字符串转当天分钟数。升序去重。
+pub(crate) fn daily_minutes(times: &[String]) -> Vec<u32> {
+    let mut minutes: Vec<u32> = times
+        .iter()
+        .filter_map(|value| {
+            crate::subscription::parse_hhmm(value).map(|(hour, minute)| hour * 60 + minute)
+        })
+        .collect();
+    minutes.sort_unstable();
+    minutes.dedup();
+    minutes
+}
+
 /// 下一次计划运行时间。关闭或配置非法时返回 `None`。
 pub fn next_run_at(config: &Config, last_run: i64, now: i64) -> Option<i64> {
     if !config.quality.enabled {
@@ -986,6 +999,19 @@ pub fn next_run_at(config: &Config, last_run: i64, now: i64) -> Option<i64> {
         )
         .ok()
         .and_then(|times| times.first().copied()),
+        "daily" => {
+            let minutes = daily_minutes(&config.quality.daily_times);
+            if minutes.is_empty() {
+                return None;
+            }
+            let base = if last_run > 0 { last_run } else { now };
+            let next = crate::subscription::next_daily_after(
+                base.max(0) as u64,
+                config.server.timezone_offset_hours,
+                &minutes,
+            );
+            Some(next as i64)
+        }
         "interval" => {
             if last_run <= 0 {
                 return Some(now.saturating_add(60));
@@ -1011,7 +1037,7 @@ fn schedule_due(config: &Config, last_run: i64, now: i64) -> bool {
             config.server.timezone_offset_hours as i64,
             last_run,
         ),
-        "interval" => next_run_at(config, last_run, now).is_some_and(|next| now >= next),
+        "daily" | "interval" => next_run_at(config, last_run, now).is_some_and(|next| now >= next),
         _ => false,
     }
 }
@@ -2261,6 +2287,41 @@ mod tests {
         config.quality.cron = "0 * * * *".into();
         let next = next_run_at(&config, 0, 1_700_000_000).expect("next");
         assert!(next > 1_700_000_000);
+    }
+
+    #[test]
+    fn daily_schedule_next_run_and_due() {
+        let mut config = Config::default();
+        config.quality.enabled = true;
+        config.quality.schedule = "daily".into();
+        config.quality.daily_times = vec!["18:00".into(), "03:30".into()];
+        config.server.timezone_offset_hours = 0;
+
+        let day = 1_699_920_000i64;
+        let t0330 = day + 3 * 3600 + 30 * 60;
+        let t1800 = day + 18 * 3600;
+
+        assert_eq!(
+            next_run_at(&config, 0, day),
+            Some(t0330),
+            "从未运行时应取当前之后最近的每天时间"
+        );
+        assert_eq!(
+            next_run_at(&config, t0330, t0330),
+            Some(t1800),
+            "03:30 之后的下一次是当天 18:00"
+        );
+        assert_eq!(
+            next_run_at(&config, t1800, t1800),
+            Some(t0330 + 86_400),
+            "18:00 之后的下一次是次日 03:30"
+        );
+        assert!(!schedule_due(&config, t0330, t0330 + 60), "未到下一时间点");
+        assert!(schedule_due(&config, t0330, t1800), "到达 18:00 应到期");
+        assert!(
+            schedule_due(&config, t1800, t0330 + 86_400),
+            "到达次日 03:30 应到期"
+        );
     }
 
     #[test]

@@ -69,7 +69,8 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `schedule` | string | `interval` | `interval` 或 `cron`。 |
+| `schedule` | string | `interval` | `interval`、`cron` 或 `daily`。 |
+| `daily_times` | Vec\<String\> | `["03:30"]` | 每天时间点，`HH:MM`，服务器本地时区。1–24 个；保存时排序去重。 |
 | `interval_hours` | u64 | `6` | 1–8760。 |
 | `cron` | string | `0 */6 * * *` | 5 段表达式。 |
 | `guard_enabled` | bool | `true` | 安全阀开关。 |
@@ -103,6 +104,7 @@
 
 - `interval_hours` 范围 1–8760。
 - `cron` 必须能解析。
+- `schedule=daily` 时 `daily_times` 至少 1 个且不超过 24 个，值必须是 `HH:MM`。
 - `max_remove_ratio` 范围 `(0, 1]`。
 - `min_remove_count` 范围 1–100000。
 - `result_retention_days` 范围 0–3650。
@@ -405,6 +407,13 @@ EPG 保持现有公开函数行为，内部改为调用共享模块。质量调�
 - 启动时若错过触发，执行一次，然后计算下一次。
 - `next_run_at = cron_preview(..., 1)`。
 
+`daily`：
+
+- 到期条件：`now >= next_daily_after(last_run_at, offset_hours, daily_times)`。
+- `last_run_at` 为空时，启动后执行一次首轮。
+- `next_run_at` 从现在或上次完成时间计算下一次时间点。
+- 时间点按服务器时区解释；排序去重后最多 24 个。与订阅源使用同一计算函数。
+
 ### 6.3 调度循环
 
 - 启动后等待 60 秒。
@@ -460,7 +469,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
 | GET | `/api/panel/quality/runs/:run_id` | 任务进度。 |
 | POST | `/api/panel/quality/cancel` | 取消当前任务。 |
 | POST | `/api/panel/quality/preview` | 按最近结果预览将移出频道。不写状态。 |
-| POST | `/api/panel/quality/schedule/preview` | 校验 cron，返回未来 3 次运行时间。 |
+| POST | `/api/panel/quality/schedule/preview` | 校验 cron、每天时间或按小时周期，返回未来 3 次运行时间。 |
 | POST | `/api/panel/playlist/sources/:id/disable` | 停用源，body `{keep_channels}`。 |
 | POST | `/api/panel/playlist/sources/:id/enable` | 启用源，可触发同步。 |
 | DELETE | `/api/panel/playlist/sources/:id` | 现有删除，`keep_content=0|1`。 |
@@ -475,6 +484,7 @@ sync_lock → admission_lock → config.write_lock → SharedConn
     "mode": "cron",
     "interval_hours": 6,
     "cron": "0 */6 * * *",
+    "daily_times": ["03:30"],
     "next_run_at": 1793510000
   },
   "running": false,

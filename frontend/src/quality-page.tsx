@@ -31,6 +31,8 @@ import {
   type QualityStatus,
 } from './api';
 import { Icon } from './icons';
+import { DailyTimesInput } from './daily-times';
+import { qualityScheduleText } from './quality-display-core.js';
 import { sha256Hex } from './sha256';
 import { BypassCacheOption, manualRunMessage } from './quality-manual';
 import {
@@ -411,8 +413,7 @@ function runPercent(run: QualityRun): number | null {
 }
 
 function scheduleText(status: QualityStatus): string {
-  if (status.schedule.mode === 'cron') return `cron ${status.schedule.cron}`;
-  return `每 ${status.schedule.interval_hours} 小时`;
+  return qualityScheduleText(status.schedule);
 }
 
 function sourcePhaseText(phase: string): string {
@@ -604,6 +605,16 @@ function asText(root: Cfg, path: string): string {
 
 function asBool(root: Cfg, path: string): boolean {
   return getPath(root, path) === true;
+}
+
+function asStringList(root: Cfg, path: string): string[] {
+  const value = getPath(root, path);
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function cleanDailyTimes(times: string[]): string[] {
+  return [...new Set(times.map((value) => value.trim()).filter(Boolean))].sort();
 }
 
 type SpeedRow = { resolution: string; speed: string; custom: boolean };
@@ -1701,11 +1712,13 @@ function RulesTab({
     setBusy('preview');
     setPreviewError('');
     try {
-      const mode = asText(draft, 'quality.schedule') === 'cron' ? 'cron' : 'interval';
+      const raw = asText(draft, 'quality.schedule');
+      const mode = raw === 'cron' || raw === 'daily' ? raw : 'interval';
       const result = await previewQualitySchedule({
         mode,
         cron: asText(draft, 'quality.cron'),
         interval_hours: asNumber(draft, 'quality.interval_hours'),
+        daily_times: asStringList(draft, 'quality.daily_times'),
       });
       setPreview(result.times ?? []);
     } catch (error) {
@@ -1718,10 +1731,20 @@ function RulesTab({
 
   const save = async () => {
     if (!draft) return;
+    const rawSchedule = asText(draft, 'quality.schedule');
+    const dailyTimes = cleanDailyTimes(asStringList(draft, 'quality.daily_times'));
+    if (rawSchedule === 'daily' && dailyTimes.length === 0) {
+      err('每天定时至少需要一个时间点');
+      return;
+    }
     setBusy('save');
     try {
-      const revision = await putConfig(draft);
-      const saved = { ...draft, revision };
+      const payload =
+        rawSchedule === 'daily'
+          ? setPath(draft, 'quality.daily_times', dailyTimes)
+          : draft;
+      const revision = await putConfig(payload);
+      const saved = { ...payload, revision };
       setDraft(saved);
       setOriginal(saved);
       ok('质量规则已保存');
@@ -1841,7 +1864,10 @@ function RulesTab({
     );
   }
 
-  const scheduleMode = asText(draft, 'quality.schedule') === 'cron' ? 'cron' : 'interval';
+  const rawSchedule = asText(draft, 'quality.schedule');
+  const scheduleMode =
+    rawSchedule === 'cron' || rawSchedule === 'daily' ? rawSchedule : 'interval';
+  const dailyTimes = asStringList(draft, 'quality.daily_times');
   const configuredProbe = asText(draft, 'quality.probe_mode');
   const ffprobeEnabled = asBool(draft, 'quality.ffprobe');
   const speedRule =
@@ -1989,7 +2015,7 @@ function RulesTab({
               label="质量校验"
             />
           </Field>
-          <Field label="调度方式" tip="按固定小时数或 cron 表达式运行。">
+          <Field label="调度方式" tip="按固定小时数、cron 表达式或每天固定时间运行。">
             <Select
               ariaLabel="调度方式"
               value={scheduleMode}
@@ -1997,9 +2023,16 @@ function RulesTab({
               options={[
                 { value: 'interval', label: '按小时', desc: '每 N 小时运行一次。' },
                 { value: 'cron', label: 'cron', desc: '按 5 段 cron 表达式运行。' },
+                { value: 'daily', label: '每天定时', desc: '每天在固定时间运行，可添加多个时间点。' },
               ]}
               onChange={(next) => {
                 update('quality.schedule', next);
+                if (
+                  next === 'daily' &&
+                  asStringList(draft, 'quality.daily_times').length === 0
+                ) {
+                  update('quality.daily_times', ['03:30']);
+                }
                 setPreview([]);
                 setPreviewError('');
               }}
@@ -2016,6 +2049,19 @@ function RulesTab({
                 max={8760}
                 value={asNumber(draft, 'quality.interval_hours')}
                 onChange={(value) => update('quality.interval_hours', value)}
+              />
+            </Field>
+          ) : scheduleMode === 'daily' ? (
+            <Field
+              className="quality-field-wide"
+              label="每天时间"
+              tip="每天运行的时间，使用服务器时区；可添加多个。"
+            >
+              <DailyTimesInput
+                value={dailyTimes}
+                onChange={(next) => update('quality.daily_times', next)}
+                ariaLabel="每天时间"
+                emptyHint="至少添加一个时间点。"
               />
             </Field>
           ) : (

@@ -3317,7 +3317,7 @@ pub fn backoff_secs(attempts: u32) -> u64 {
     60u64.saturating_mul(1u64 << shift).min(3600)
 }
 
-fn parse_hhmm(value: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_hhmm(value: &str) -> Option<(u32, u32)> {
     let (hour, minute) = value.trim().split_once(':')?;
     let hour = hour.parse::<u32>().ok()?;
     let minute = minute.parse::<u32>().ok()?;
